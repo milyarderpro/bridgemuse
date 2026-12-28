@@ -1,0 +1,9 @@
+# 003 — Jendela berlebih, M1 / Xfce :90
+
+28 Desember 2026. **Lulus untuk jalur riset satu halaman.** Pengguna melihat 5 jendela. Reproduksi terpisah: 6 jendela sebelum bootstrap termasuk 7 tab kosong, 7 jendela setelah openProfilePage. SDK 0.2.0 memakai browser.newPage untuk bootstrap; openProfilePage memanggil Browser.createWindowForProfile setiap kali. Pada startup tanpa tab awal, satu pembukaan M1 masih memulihkan halaman Muse duplikat dan chrome://one-browser-auth/ meski autentikasi valid. Tidak dapat merekonstruksi asal tiap jendela lama.
+
+Pembersihan satu kali: hanya tab kosong, halaman internal tanpa isian dan duplikat home Muse tanpa draf. Tidak menghapus profil, tidak memanggil logout. `baseline.cjs`, `single.cjs`, `inspect.cjs` dan `verify.cjs` hanya bukti eksperimen. Jangan dijalankan ulang. Khususnya verify bukan rutinitas pembersihan umum.
+
+Jalur aktif `launch-m1.cjs`: Puppeteer headed tanpa about:blank awal, CDP tingkat browser lalu konstruktor SDK 0.2.0 (bukan API stabil OneBrowser.launch). Validasi auth dahulu. Buka profil sekali, pakai kembali halaman, tutup pemilih profil lewat WM_DELETE_WINDOW hanya jika jendela teridentifikasi sebelum M1 dibuka. Verifikasi PID di X11, jumlah page dan editor. Jika timbul halaman tak dikenal, hentikan riset alih-alih membersihkan otomatis. Jangan panggil openProfilePage untuk chat tambahan. Pemilih dapat terlihat sesaat saat startup.
+
+Uji setelah perbaikan: tiga peluncuran langsung dan satu lewat `002-sidechat/observe.cjs` → tiap kali satu jendela, satu halaman Muse, textarea tersedia. Keluar normal tanpa proses atau lock tertinggal. Tidak mengirim prompt. Belum membuktikan tidak ada kilatan startup, tata letak saat multiakun, ataupun kompatibilitas SDK versi berikutnya. `001-session/desktop-session.cjs` juga diarahkan ke launcher yang sama; sintaks lulus. Jangan pakai `001-session/observe.cjs` lama.

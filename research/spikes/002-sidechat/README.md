@@ -1,0 +1,10 @@
+# Uji side chat M1 — 28 Desember 2026
+
+Riset interaktif SDK + Puppeteer di Xfce :90. `observe.cjs` adalah konsol uji lokal sementara, bukan tes otomatis. Jangan gunakan untuk layanan. Hanya chat uji berbahasa Inggris; tidak ada penghapusan. Tidak ada pesan ke M2.
+
+- **Navigasi:** Chats → New side chat membuka `/thread/new`. Setelah kirim, URL berubah ke `/thread/<id>` secara asinkron. A dapat dibuka ulang lintas halaman dengan ID tetap. B menjawab `COBALT-7`, tetapi URL yang dicatat terlalu awal masih `/thread/new`; kembali ke URL itu tidak memulihkan B. Tidak mengulang kiriman. X menunggu ID nyata dan penanda pesan sebelum dicatat, berhasil.
+- **Progres:** ada `Stop` saat berjalan. A menghasilkan `ORCHID-8` dan orchid.csv. Revisi meminta doubled; berpindah halaman ketika Stop aktif, kembali menemukan `TULIP-16` dan orchid2.csv. Editor dan pesan bisa muncul lebih dulu daripada kartu lampiran. Activity menampilkan ringkasan pekerjaan CSV; nama file muncul juga di halaman B. Jangan gunakan pencarian seluruh halaman untuk mengaitkan file ke chat. Belum terbukti semua tugas selalu memakai subagent.
+- **File:** kartu orchid2.csv → More actions → Download. [CSV aktual](csv-LxwXHP/orchid2.csv) diperiksa dengan Python: pen 3→6; pad 5→10; total 16. Upload ke chat X memberi jawaban `pen:10` sesuai isi. Belum diuji jenis lain.
+- **Pertanyaan:** saat diminta bertanya, Muse menawarkan tombol Text dan CSV walaupun Stop sudah tidak aktif. Klik Text pada chat uji memicu proses baru. Belum terbukti semua klarifikasi memakai tombol.
+- **Paralelisme:** dua halaman SDK pada profil sama, A meminta CSV baru, X memilih Text. Dua sampel berturut-turut melihat Stop bersamaan, X selesai lebih awal, A menghasilkan VIOLET-34 dan orchid3.csv. Bukan bukti jadwal internal server atau kapasitas maksimum. Kehadiran dua halaman tidak wajib untuk mengambil hasil A setelah pindah chat.
+- **Belum diuji:** biaya RAM/CPU, profil lain, gangguan proses penuh, reboot, pemulihan pengiriman, Telegram dan callback Hermes. Tidak lakukan uji destruktif.

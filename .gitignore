@@ -1,0 +1,22 @@
+# Local secrets and application state
+.env
+.env.*
+!.env.example
+storage/
+*.db
+*.db-*
+*.sqlite*
+*.log
+
+# Generated output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local research: keep project reports, not private artifacts or SDK clones
+/research/**
+!/research/README.md
+!/research/spikes/
+!/research/spikes/*/
+!/research/spikes/*/README.md
