@@ -33,7 +33,7 @@ Buat folder saat ada isinya. `tests/` mengikuti area fitur; skrip eksperimen tid
 
 ## M1 · Fondasi lokal dan sesi — P01, P03, R03, R04
 
-- [ ] **M1-T01 · Konfigurasi lokal.** Siapkan Git lokal, aturan kerja, TypeScript dan tes lokal tanpa koneksi. Validasi pemetaan bot–akun–profil satu-ke-satu; tolak ID kosong dan bentrok. Jangan gunakan token, akun nyata atau SDK. Lulus: konfigurasi sah terbaca dan konfigurasi ambigu ditolak lewat tes otomatis.
+- [x] **M1-T01 · Konfigurasi lokal.** Siapkan Git lokal, aturan kerja, TypeScript dan tes lokal tanpa koneksi. Validasi pemetaan bot–akun–profil satu-ke-satu; tolak ID kosong dan bentrok. Jangan gunakan token, akun nyata atau SDK. Lulus: konfigurasi sah terbaca dan konfigurasi ambigu ditolak lewat tes otomatis.
 - [ ] **M1-T02 · SQLite.** Kunci runtime dan dependensi minimum. Buat migrasi versi pertama untuk rute, tugas, pesan, tindakan dan pengiriman. Uji dua bot bernomor topik sama, input ganda dan buka ulang database sementara. Pastikan file privat dikecualikan dari Git.
 - [ ] **M1-T03 · Browser.** Gunakan [temuan launcher](../research/spikes/003-windows/README.md), bukan skrip pembersihan. Cek lock, sesi terautentikasi, profil tepat dan satu handle per profil. Uji penanganan tab hilang, sesi kedaluwarsa, lock asing dan keluar normal tanpa logout.
 
@@ -84,4 +84,4 @@ Setiap task selesai: centang di atas dan catat perintah, hasil serta batas di ba
 
 ### Catatan pelaksanaan
 
-- Dokumen awal dibuat dari [PRD](PRD.md) dan riset. Belum ada milestone yang lulus.
+- 28 Desember 2026 · **M1-T01 selesai, bukan seluruh M1.** `validateAccountBindings` memvalidasi ID lokal, belum membuktikan identitas eksternal. OpenCode: tes gagal sebelum implementasi; Devo: `npm test` 9/9 lulus di Node v26.15.1, `tsc --strict --noEmit --target es2022 --module nodenext src/config/account-bindings.ts` lulus. Uji tambahan menolak nilai warisan dan tidak menampilkan data tak dikenal. Tes awal tanpa batas sempat mengambil tes riset SDK; skrip sekarang hanya memilih tes konfigurasi. Saat menambah suite, batasi pencarian ke `tests/`. Selanjutnya M1-T02: SQLite dan validasi runtime target.
