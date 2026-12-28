@@ -1,6 +1,6 @@
 # BridgeMuse — konteks proyek
 
-**Mulai sesi:** baca [blueprint produk](BLUEPRINT.md) untuk keputusan MVP dan [buku kerja Devo](../research/README.md) untuk status, batas izin, bukti eksperimen dan titik lanjut. Perbarui hanya dokumen yang relevan. Riset kelayakan 9/9 selesai. Tidak perlu bot tambahan untuk riset. Baca [PRD](PRD.md) untuk perilaku dan [rencana implementasi](MVP_IMPLEMENTATION_PLAN.md) untuk status task. Awal M1 terbatas pada fondasi lokal. Muse4AI tetap terpisah.
+**Mulai sesi:** baca [blueprint produk](BLUEPRINT.md) untuk keputusan MVP dan [buku kerja Devo](../research/README.md) untuk status, batas izin, bukti eksperimen dan titik lanjut. Perbarui hanya dokumen yang relevan. Riset kelayakan 9/9 selesai. Tidak perlu bot tambahan untuk riset. Baca [PRD](PRD.md) untuk perilaku dan [rencana implementasi](MVP_IMPLEMENTATION_PLAN.md) untuk status task. Tahap saat ini: review dokumen. Development tetap dihentikan sampai ada instruksi eksplisit pemilik. Muse4AI tetap terpisah.
 
 **Penamaan:** BridgeMuse untuk produk; `bridgemuse` untuk repo, paket, CLI dan MCP; `bridgemuse.service`, `bridgemuse.db`, awalan `BRIDGEMUSE_`. Bot: BridgeMuse + nama akun. Jangan ubah nama sistem Virtual-Desktop.
 
@@ -10,7 +10,7 @@ Gunakan `/home/admin/Workspace/Projects/bridgemuse/` sebagai satu-satunya root k
 
 ## Workflow development MVP
 
-Pemilik menyetujui alur per milestone: Devo menyusun PRD dan rencana, OpenCode mengimplementasikan per tugas, Devo meninjau perubahan dan menguji hasil secara mandiri sebelum mencatat progres dan commit. Jaga waktu dan token: ringkas hasil tes, buka log rinci hanya untuk kegagalan, hindari pengulangan uji live tanpa perubahan relevan. Integrasi layanan nyata dan deployment tidak termasuk langkah lokal awal.
+Setelah development dibuka, gunakan Hybrid Parallel Development dan review independen berbasis risiko sesuai [AGENTS.md §9–12](../AGENTS.md) serta [rencana](MVP_IMPLEMENTATION_PLAN.md). OpenCode mengimplementasikan dan menguji, subagent meninjau aspek teknis sesuai risiko, Devo memeriksa kesesuaian dengan PRD dan memutuskan integrasi. Gunakan kembali bukti tes lulus yang masih berlaku; jangan ulangi tes hanya karena pergantian reviewer. Persetujuan workflow bukan izin coding, integrasi nyata, commit atau deployment.
 
 ### Standar keterbacaan untuk OpenCode dan review Devo
 

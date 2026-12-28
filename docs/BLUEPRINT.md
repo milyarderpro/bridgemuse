@@ -1,7 +1,7 @@
 # BridgeMuse — Blueprint MVP
 
 **Status: Acuan keputusan MVP · [PRD](PRD.md) dan [status per task](MVP_IMPLEMENTATION_PLAN.md)**
-**Pembaruan terakhir: 28 Desember 2026 · Revisi 22**
+**Pembaruan terakhir: 28 Desember 2026 · Revisi 23**
 
 BridgeMuse menghubungkan pemilik lewat Telegram dan para agen Hermes lewat MCP langsung ke Meta Muse AI. Pemilik menyiapkan akun di 1Browser. Bridge mengirim instruksi, memantau pekerjaan, lalu mengembalikan jawaban dan file ke pihak yang meminta.
 
@@ -44,12 +44,20 @@ Agen asal  ← notifikasi hasil ────────┘
 5. Saat hasil siap, Bridge menyimpan teks dan file sebelum memberi tahu pemohon. Pertanyaan lanjutan dikembalikan ke pemohon yang sama, bukan dijawab sembarang agen.
 6. Pemohon bisa melanjutkan atau merevisi pekerjaan di percakapan yang sama.
 
+### Pengamanan alur yang disepakati (R23)
+
+- **F01 — Akun yang benar.** Profil benar dan editor siap belum membuktikan akun Muse sesuai. Cocokkan identitas native yang stabil bila tersedia, terutama setelah login ulang. Jika berbeda atau belum dapat dipastikan, tahan pekerjaan pada profil itu, beri tahu pemilik dan jangan mengikat ulang riwayat secara otomatis. Login tetap manual.
+- **F02 — Satu pelaksana per aksi.** Jika dua penangan menerima permintaan yang sama bersamaan, hanya satu boleh membuat chat, mengirim prompt, memilih atau mengirim hasil. Klaim lokal harus atomik. Konfirmasi eksternal yang hilang tetap perlu dicocokkan sebelum pengulangan.
+- **F04 — Klarifikasi.** Telegram mengikuti kemampuan editor dan pilihan native tanpa AI penafsir. Hermes menjawab pertanyaan aktif secara eksplisit; tugas baru dan revisi tidak dihitung sebagai jawaban.
+- **F05 — Berkas MCP.** Pertukaran dua arah memakai ID file privat dan pemeriksaan hak akses saat penyerahan, pemakaian serta pengambilan. Jangan memberi akses bebas ke filesystem VPS.
+- **F06 — Sesi agen.** Bedakan pemilik tugas dari sesi dan tujuan notifikasi. Bila sesi asal tak tersedia, pertahankan hasil untuk pengambilan sah. Jangan mengalihkan ke sesi terakhir, sekalipun agennya sama.
+
 ### Navigasi Telegram pribadi
 
 **1 bot = 1 akun Muse = 1 profil 1Browser.** Pemilik menyediakan bot untuk setiap akun. Satu layanan Bridge menangani semua bot. Untuk berpindah akun, buka bot lain, tanpa menu pemilih akun. Batas ini tidak berlaku untuk MCP Hermes.
 
-- Chat utama bot ↔ main chat Muse. Satu topik baru yang dibuat pemilik ↔ satu side chat baru. Jika ID permanen baru tersedia setelah pesan pertama, simpan ikatan sementara lalu konfirmasi tanpa mengirim ulang.
-- `/new` — buat topik baru dan satu side chat, bukan dua ketika notifikasi pembuatan topik tiba.
+- **F03 — Pembuatan saat pesan pertama.** General ↔ main chat Muse. Topik baru pemilik dicatat sebagai calon side chat. Topik kosong tidak memicu pembuatan chat Muse. Saat pesan atau lampiran pertama siap dikirim, buat satu side chat, kirim sekali lalu cocokkan pesan dan ID permanen. Simpan ikatan sementara sebelum bertindak; jika konfirmasi tidak jelas, jangan kirim ulang.
+- `/new` — buat satu topik Telegram dan ikuti F03. Notifikasi pembuatan topik bukan pesan pertama. `/chats` yang menautkan chat lama tidak mengikuti jalur pembuatan baru.
 - `/chats` — hanya tampilkan side chat pribadi pemilik yang teridentifikasi pada akun bot. Buka topik yang sudah ada atau tautkan ke chat pribadi lama tanpa membuat side chat Muse baru. Jangan tampilkan chat agen atau chat yang asalnya belum jelas.
 - `/main` — arahkan ke chat utama, tanpa mengubah ikatan topik mana pun.
 
@@ -121,7 +129,7 @@ Dahulukan (1) interaksi langsung pemilik, (2) jawaban atas pertanyaan Muse, (3) 
 ## 5. Validasi saat pengembangan — bukan prasyarat riset
 
 1. **Hasil akhir:** bagaimana membedakan laporan progres subagent, pertanyaan, hasil sementara, dan jawaban akhir dengan file yang mungkin menyusul?
-2. **Identitas dan akses:** validasi asal chat termasuk chat lama dari web. Jika belum jelas, jangan tampilkan atau tautkan otomatis.
+2. **Identitas dan akses:** validasi asal chat termasuk chat lama dari web. Jika belum jelas, jangan tampilkan atau tautkan otomatis. Tentukan sinyal identitas akun Muse yang dapat diverifikasi sesudah login ulang; jangan menyamakan ID profil dengan ID akun.
 3. **Callback Hermes:** bagaimana agen asal menerima kembali konteks setelah giliran berakhir? Perlu notifikasi per tugas, per kelompok, atau keduanya?
 4. **Kapasitas:** berapa batas pekerjaan aktif yang andal per profil dan lintas profil? Uji prioritas, waktu tunggu pemantauan dan pembatalan.
 5. **Pemulihan:** bagaimana melanjutkan pemantauan setelah restart, koneksi putus, atau login kedaluwarsa tanpa menggandakan instruksi maupun hasil? Berapa lama file disimpan?
@@ -131,7 +139,7 @@ Dahulukan (1) interaksi langsung pemilik, (2) jawaban atas pertanyaan Muse, (3) 
 - Pastikan pesan pemilik didahulukan pada kesempatan aman berikutnya tanpa mengganggu unggahan, dan hasil agen tetap diambil. Uji pemilihan otomatis saat profil paling ringan tidak siap serta pengikatan akun manual.
 - Pastikan chat agen tidak muncul di `/chats` dan tidak menghasilkan topik atau pesan Telegram, termasuk setelah restart atau jika judul sama dengan chat pribadi. Uji judul sementara, judul manual, dan Muse tanpa judul otomatis.
 - Simulasikan tab hilang, direktori sedang dipakai, koneksi putus, kontrol ambigu serta unduhan dan pengiriman gagal. Pastikan tidak ada tab tambahan, salah klik, pengiriman prompt ganda, atau kehilangan file.
-- Dengan dua bot dan beberapa topik, pastikan setiap topik buatan pemilik menghasilkan tepat satu side chat, termasuk saat restart. Uji impor chat lama tanpa duplikasi dan hasil terlambat tetap kembali ke topik asal.
+- Dengan dua bot dan beberapa topik, pastikan topik kosong tetap tanpa side chat, dan topik baru yang menerima pesan pertama menghasilkan tepat satu side chat meski restart. Uji penautan chat lama tanpa duplikasi dan hasil terlambat tetap kembali ke topik asal.
 - Dari Telegram, mulai side chat, pilih side chat lama lalu kembali ke main chat. Periksa tujuan setiap pesan dan lampiran, termasuk saat perpindahan gagal. Perintah lokal tidak muncul di Muse.
 
 - Bandingkan chat Muse dan Telegram pesan demi pesan: teks, urutan, caption, gambar, video, dokumen dan pilihan cocok, tanpa tambahan atau duplikasi. Klik pilihan di Telegram setelah berpindah side chat tetap menargetkan pesan asli jika masih valid. Uji sambung ulang tanpa klik atau pengiriman ganda.
@@ -175,6 +183,8 @@ Satu aplikasi modular di VPS, satu layanan Bridge. Pekerjaan berjalan paralel se
 - **Perlu diperiksa:** jika status akhir atau penerimaan prompt tidak jelas, tampilkan status terakhir dan opsi periksa, bukan mengirim ulang secara otomatis.
 
 ## Riwayat keputusan
+
+- **28 Desember 2026 · R23** — Pemilik menyetujui F01–F06 untuk mencegah salah akun, aksi ganda, chat kosong dan salah tujuan. Pembuatan side chat saat pesan pertama memperjelas R17. Persetujuan ini hanya untuk spesifikasi; kemampuan native tetap perlu dibuktikan.
 
 - **28 Desember 2026 · R22** — Nama produk BridgeMuse, folder dan identitas teknis `bridgemuse`.
 
