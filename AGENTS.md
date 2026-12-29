@@ -94,21 +94,19 @@ Ini sinyal review, bukan batas otomatis. Jangan memecah alur lurus menjadi banya
 
 ## 9. Pengujian berbasis risiko
 
-- Mulai dari bukti terakhir yang berlaku. Uji perilaku yang berubah dan batas integrasi yang belum terbukti. Untuk bug, gunakan kegagalan yang sudah terekam dan tes regresi terarah; jangan mereproduksi efek nyata yang meragukan. Saat mengubah perilaku, buat tes kecil yang gagal karena alasan yang benar, perbaiki lalu rapikan.
-- Uji keberhasilan dan risiko terkait, bukan urutan internal yang kebetulan terjadi. Untuk akun, rute atau pengiriman, pastikan kasus salah tujuan dan duplikasi ditolak. Simulasi tidak menggantikan integrasi wajib. Pengujian nyata hanya oleh Devo dalam izin, melalui jalur aplikasi yang sama, tanpa data pribadi. Jangan buka sesi baru demi tes lokal.
-- OpenCode laporkan revisi, perintah, hasil dan tes yang dilewati. Devo verifikasi kesesuaian dengan diff akhir dan PRD. Ulangi hanya jika perilaku, lingkungan atau bukti berubah; pergantian reviewer maupun penutupan milestone bukan alasan mengulang.
+Pakai hasil yang masih valid. Revisi lokal sederhana cukup diperiksa pada hasil yang berubah. Untuk fitur dan integrasi, uji jalur utama dan kegagalan relevan. Pilih tes sebelum implementasi bila membantu, terutama untuk regresi mahal. Bug dengan penyebab jelas tidak perlu direproduksi ulang jika sudah terekam. Jangan ulang aksi luar yang hasilnya tidak pasti.
 
 ## 10. Pemeriksaan kualitas
 
-Dokumen: cek isi, tautan dan diff. Kode: tinjau diff termasuk file baru, jalankan pemeriksaan tipe strict bila relevan serta tes terdampak di `tests/` dengan Node proyek. Cek skrip di `package.json`; jangan pakai `node --test` tanpa path yang dapat menjangkau riset. Gunakan lint dan format yang sudah dikonfigurasi, tanpa menambah alat atau memformat seluruh repo. Bedakan lulus, gagal, dilewati dan belum diuji. Periksa `git diff --check`.
+Cek diff dan file baru. Dokumen: cek isi dan tautan. Kode: gunakan pemeriksaan tipe strict bila relevan dan tes eksplisit di `tests/`, bukan `node --test` tanpa path. Gunakan data sintetis. Simulasi bukan bukti integrasi nyata. Akses nyata hanya oleh Devo sesuai izin tahap, bukan untuk perubahan lokal.
 
 ## 11. Koordinasi dan review
 
-Satu folder kerja di root proyek, satu penulis OpenCode dan satu hasil terukur. Gunakan branch Git biasa. Amankan perubahan sebelum berpindah branch. Jangan membuat salinan repo atau worktree tambahan. Devo memberi ID kebutuhan, referensi, batas file dan kriteria lulus. Jangan jalankan dua pengendali pada profil yang sama. Bersihkan file sementara milik tugas setelah selesai; `storage/` hanya untuk data runtime dan konfigurasi privat.
+Satu folder, satu penulis, branch Git biasa. Amankan perubahan sebelum pindah branch. Jangan membuat worktree, salinan repo atau pengendali profil kedua. `storage/` hanya untuk runtime dan data privat; bersihkan file sementara milik tugas.
 
-Devo menilai perubahan logis yang sudah stabil, bukan tiap percobaan. Untuk risiko rendah cukup Devo; risiko sedang minta pendapat kedua bila ada pertanyaan spesifik. Untuk akses, sesi browser, routing, transaksi, konkurensi dan pemulihan berisiko tinggi, wajib satu reviewer independen. Berikan diff tersaring dan bukti, tanpa layanan nyata, penulisan atau tes duplikat. Revisi ditinjau pada bagian terdampak. Hanya Devo menerima dan mengintegrasikan perubahan.
+Devo menangani revisi kecil yang aman dalam mandat. Untuk implementasi substansial, berikan satu OpenCode target, batas file, referensi dan cek terarah. Minta ringkasan hasil dan celah, bukan transkrip. Devo memeriksa perubahan stabil terhadap PRD dan memverifikasi bagian yang belum tercakup.
 
-Periksa alur input → hasil atau kegagalan → tes dapat ditelusuri junior. Pastikan cakupan, izin, integritas data dan perilaku saat terputus sesuai kebutuhan; tidak ada abstraksi berlebih, kebocoran data atau efek ganda. Tahan penerimaan bila masalah kritis/tinggi, review wajib atau bukti utama belum tuntas.
+Nilai risiko dari dampaknya. Wajib satu reviewer independen bila ada risiko tinggi seperti akses tanpa izin, kehilangan data, salah tujuan atau aksi ganda. Berikan diff tersaring tanpa rahasia; tinjau ulang hanya bagian terdampak. Tahan penerimaan jika risiko serius, review wajib atau hasil utama belum tuntas. Hanya Devo yang mengintegrasikan.
 
 ## 12. Kriteria selesai (Definition of Done)
 
@@ -122,7 +120,7 @@ Petakan langkah ke hasil, task dan referensi. Devo perbarui status, jumlah diter
 
 Catat waktu WIB bukti terakhir dan jumlah percobaan sejak diagnosis. Setelah **dua percobaan tanpa kemajuan atau 15 menit tanpa bukti baru**, mana yang lebih dulu, hentikan pendekatan buntu tanpa mematikan sesi browser. Jangan mengulang input identik atau mereset batas dengan berganti sesi, agen atau reviewer. Lanjutkan alternatif aman berbasis bukti dalam mandat. Tandai seluruh milestone `Blocked` hanya jika tidak ada langkah aman dan produktif yang tersisa; laporkan penyebab dan syarat lanjut.
 
-Gunakan satu jalur aplikasi untuk fungsi yang sama. Ambil mekanisme riset yang terbukti, bukan konsol uji. Saat gagal, bandingkan titik pertama yang berbeda. Tambah diagnosis hanya bila membedakan penyebab dan mengubah keputusan. Jangan buat jalur startup atau script permanen lain untuk tiap pengujian. Bedakan bukti jendela terlihat, kendali, akun, editor dan pengiriman.
+Gunakan satu jalur aplikasi untuk fungsi yang sama. Ambil mekanisme riset yang terbukti, bukan konsol uji. Saat gagal, bandingkan titik pertama yang berbeda. Tambah diagnosis hanya bila membedakan penyebab dan mengubah keputusan. Jangan buat jalur startup atau script permanen lain untuk tiap pengujian. Bedakan jendela terlihat, kendali, status login, editor dan pengiriman.
 
 ## 14. Git lokal — mandat tetap pemilik
 
