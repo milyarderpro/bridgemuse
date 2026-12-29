@@ -1,6 +1,6 @@
 # BridgeMuse · Tahap A — Partial Rewrite M1 saja
 
-**R25 · A.5 dibuka kembali untuk penyederhanaan; implementasi menunggu mandat.** Hanya `refactor/phase-a`. A.1–A.4 tidak diulang tanpa dampak. Verifikasi hanya bagian A.6–A.8 yang berubah. Tidak ada merge atau uji nyata.
+**R25 · checkpoint parsial lokal (29 Desember 2026, 20:05 WIB).** A.5 belum diterima penuh: sinyal login Muse saat ini belum terbukti bila status berubah tanpa navigasi. Hanya `refactor/phase-a`; A.1–A.4 tidak diulang, tanpa merge atau uji nyata.
 
 **Satu-satunya tracker Tahap A:** dokumen ini di `/home/admin/Workspace/Projects/bridgemuse/docs/`. Baca [referensi sesi 001](../research/spikes/001-session/desktop-session.cjs) dan [launcher 003](../research/spikes/003-windows/launch-m1.cjs) dari repo yang sama. Jangan jalankan skrip riset atau menyalin profil.
 
@@ -18,16 +18,18 @@ Hanya pemeriksaan lokal terarah dengan simulasi dan data sintetis. Jangan membuk
 | A.2 | Seleksi | Telusuri jalur M1 dari konfigurasi hingga sesi siap. Tentukan bagian yang dipertahankan atau disederhanakan berdasarkan kegunaan, bukan jumlah file. | Done · 29 Des 17:53 WIB |
 | A.3 | Pembukaan profil | Satu jalur peluncuran dan pemilihan profil. Hanya picker startup yang teridentifikasi boleh ditangani. Lindungi sesi asing. | Done · lokal |
 | A.4 | Sesi persisten | Gunakan kembali sesi valid. Simulasi pembukaan bersamaan tidak menggandakan jendela atau tab kerja. Jangan menutup draf atau browser per operasi. | Done · lokal |
-| A.5 | Status sesi Muse | [P01.1, P01.3 dan R04.1](PRD.md): profil tepat, Muse login dan editor siap. Ketepatan akun tanggung jawab pemilik. | Menunggu implementasi lokal R25 |
-| A.6 | Pemulihan M1 | Pertahankan kontrak pemulihan. Bedakan kontrol terputus dari proses mati; jangan menghapus lock atau membuka ulang bila tidak pasti. | Lulus R24 · cek dampak A.5 |
-| A.7 | Pembersihan dan review | Hapus duplikasi jalur aktif setelah memeriksa pemanggil. Tinjau perubahan berisiko tinggi saat stabil sesuai [AGENTS](../AGENTS.md). | Review R24 selesai · delta R25 tertunda |
-| A.8 | Penyerahan lokal | Cek tipe, regresi terdampak dan diff; dokumentasikan perubahan, batas bukti dan commit terverifikasi. | Checkpoint R24 · penyerahan R25 tertunda |
+| A.5 | Status sesi Muse | [P01.1, P01.3 dan R04.1](PRD.md): profil tepat, Muse login dan editor siap. Ketepatan akun tanggung jawab pemilik. | Parsial · logout eksplisit dan editor diuji; freshness login setelah perubahan tanpa navigasi belum terbukti |
+| A.6 | Pemulihan M1 | Pertahankan kontrak pemulihan. Bedakan kontrol terputus dari proses mati; jangan menghapus lock atau membuka ulang bila tidak pasti. | Dampak R25 lokal diuji; penerimaan penuh bergantung A.5 |
+| A.7 | Pembersihan dan review | Hapus duplikasi jalur aktif setelah memeriksa pemanggil. Tinjau perubahan berisiko tinggi saat stabil sesuai [AGENTS](../AGENTS.md). | Delta R25 direview; satu blocker A.5 terbuka |
+| A.8 | Penyerahan lokal | Cek tipe, regresi terdampak dan diff; dokumentasikan perubahan, batas bukti dan commit terverifikasi. | Checkpoint parsial R25 tanpa tag; Tahap A belum ditutup |
 
 ### Kriteria lokal A.5 · R25
 
-- [ ] Profil tepat + Muse login + editor siap menghasilkan `ready` tanpa ID native atau email. Pertahankan pemetaan internal, izin pemohon, isolasi, lock, draf dan pencegahan duplikasi.
-- [ ] Profil salah, login tidak jelas atau editor belum siap menahan tindakan. Logout menahan profil terkait dan memberi tahu pemilik. Setelah jeda login maupun pemulihan, cek status sekarang; hasil lama tidak cukup.
-- [ ] Hapus ketergantungan yang hanya untuk membandingkan identitas akun, termasuk sidik identitas dan heuristik waktu/ukuran jaringan. Jangan menggantinya dengan asumsi editor terlihat berarti login. Uji simulasi positif dan negatif yang terdampak saja.
+- [x] Profil tepat, sinyal Muse `isAuthenticated: true` dan editor siap menghasilkan `ready` pada simulasi tanpa ID native atau email. Pemetaan internal, izin pemohon, lock, draf dan klaim antiduplikasi dipertahankan. Sinyal tersebut berasal dari bootstrap dokumen, jadi belum membuktikan status login terkini setelah perubahan tanpa navigasi.
+- [x] Profil salah, status tidak jelas atau editor belum siap menahan tindakan dalam simulasi. Logout eksplisit menahan profil dan memberi tahu pemilik bahkan saat draf tak aman; pemulihan mengecek ulang profil, status dan editor. Perubahan logout tanpa navigasi masih belum punya sinyal terkini yang terbukti.
+- [x] Ketergantungan pencocokan ID native, sidik identitas dan heuristik waktu/ukuran jaringan dihapus. Tes lokal terdampak dijalankan tanpa browser nyata.
+
+**Handoff implementasi R25 · 29 Desember 2026, 19:51 WIB:** satu OpenCode mengubah alur readiness menjadi profil tepercaya → Muse `logged-in`/`logged-out`/`unknown` → editor siap. ID akun internal tetap untuk pemetaan, hak akses dan rute, bukan bukti native. Logout menahan profil terkait dan memberi tahu pemilik; `unknown` menahan tanpa menyebut logout. Jeda login dan recheck recovery tetap mempertahankan epoch tanpa membuka tab atau menavigasi draf. Modul identitas dan tes khusus ID native dihapus/diganti `muse-session`; timing dokumen, ukuran transfer dan isolated realm untuk identitas dihilangkan. Hasil worker: 85/85 tes terdampak, typecheck Node proyek dan diff check lulus; belum ada klaim integrasi browser nyata. Review independen delta berisiko tinggi menemukan dua risiko: Flight awal `isAuthenticated` dapat basi saat logout tanpa navigasi, dan draf tak aman dapat menutup jalur observasi logout sehingga owner tak diberi tahu. Koreksi draf dilakukan: halaman owned yang draft-unsafe hanya boleh menjalankan probe logout baca-saja; logout eksplisit memberi satu alert dan menjeda profil, tab/jendela asing tetap diblokir. Pencarian sumber lokal tidak menemukan sinyal terkini untuk logout tanpa navigasi; Flight bootstrap dapat tetap `true`. Devo menjalankan 86 tes terdampak dengan Node proyek, typecheck strict dan diff check lulus pada 20:05 WIB. Dua upaya implementasi memberi bukti/kemajuan pada jalur draf, tetapi tidak mengatasi freshness bootstrap. Tanpa browser nyata atau sinyal baru, jangan klaim A.5 lulus; simpan checkpoint parsial tanpa tag, lalu berhenti sesuai batas mandat. Langkah aman berikutnya adalah validasi sinyal login terkini ketika izin browser nyata diberikan, bukan mengulang simulasi yang sama.
 
 ### Riwayat R24 — bukan kriteria R25
 

@@ -83,7 +83,7 @@ export class OwnedBrowserGeneration<Page> {
     if (this.busy || !snapshot || !this.isCurrentInventory(snapshot)) return false;
     const current = this.surface(profileId, snapshot);
     return expected.status === 'missing' ? current.status === 'missing' :
-      current.status === 'present' && current.page === expected.page && !snapshot.picker;
+      current.status === expected.status && current.page === expected.page && !snapshot.picker;
   }
 
   private surface(profileId: string, snapshot: WindowInventory): ProfileSurface<Page> {
@@ -99,7 +99,14 @@ export class OwnedBrowserGeneration<Page> {
         (work.pendingPreparation || work.pickerCloseUnconfirmed) && this.getPageTarget(snapshot, work.page.targetId));
       return { status: hasPendingPage ? 'unsafe' : 'missing' };
     }
-    if (!isMusePage(target.url) || !this.browser.isLivePage(record.page) || !record.draftIsSafe?.()) {
+    if (!isMusePage(target.url) || !this.browser.isLivePage(record.page)) {
+      return { status: 'unsafe' };
+    }
+    if (!record.draftIsSafe?.()) {
+      if (record.draftIsSafe && !record.pendingPreparation && !record.pickerCloseUnconfirmed &&
+          !snapshot.picker && this.isCurrentMusePage(snapshot, record.page)) {
+        return { status: 'draft-unsafe', page: record.page };
+      }
       return { status: 'unsafe' };
     }
     return { status: 'present', page: record.page };
@@ -208,7 +215,7 @@ export class OwnedBrowserGeneration<Page> {
         await this.completePreparation(record, verified);
         if (record.pendingPreparation === 'prepare') return undefined;
         record.pendingPreparation = 'prepare';
-        // Preparation or closing the picker can change the account on the same page.
+        // Preparation or closing the picker can change readiness on the same page.
         verified = await this.refresh();
         if (!verified || !this.isCurrentMusePage(verified, page) ||
             (record.pickerCloseUnconfirmed && !this.hasOnlyWorkWindow(verified, record))) {

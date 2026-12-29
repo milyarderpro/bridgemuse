@@ -18,6 +18,7 @@ export interface ProfileControlSdk<Page> extends Omit<ProfileSdk<Page>, 'openPro
 export type ProfileSurface<Page> =
   | { status: 'missing' }
   | { status: 'unsafe' }
+  | { status: 'draft-unsafe'; page: ProfilePage<Page> }
   | {
       status: 'preparation-pending';
       /** Use a read-only F01/editor probe; publish only after the final probe and current draft-safety proof. */
@@ -50,7 +51,7 @@ export type BrowserObservation<Page> =
 export interface ExpectedProfile<Page> {
   processId: string;
   sdk: ProfileControlSdk<Page>;
-  surface: Extract<ProfileSurface<Page>, { status: 'missing' | 'present' }>;
+  surface: Extract<ProfileSurface<Page>, { status: 'missing' | 'present' | 'draft-unsafe' }>;
 }
 
 interface BrowserLocation {
@@ -64,13 +65,14 @@ export interface BrowserProcessControl<Page> {
    * identity (not a reusable PID), one SDK adapter per control connection, and event-based peaks.
    * `present` requires a proven Bridge-owned window with one page for this exact profile. `missing`
    * requires affirmative absence of both. A confirmed first-open page awaiting Muse preparation
-   * can be probed through `preparation-pending`; it is not usable. Report foreign surfaces,
+   * can be probed through `preparation-pending`; it is not usable. `draft-unsafe` permits only
+   * a logout probe on the already-owned page. Report foreign surfaces,
    * residual windows, duplicate tabs or other unproven surfaces as `unsafe`.
    */
   observe(location: BrowserLocation, profileId: string): Promise<BrowserObservation<Page>>;
   /**
    * Synchronously check current ownership, generation, control connection and profile surface.
-   * Prove the profile is still missing or still has the same safe page without the picker.
+   * Prove the profile is still missing or still has the same page and reported draft status without the picker.
    * Return false if any fact is stale or unknown. Use current control and inventory state.
    */
   isCurrent(location: BrowserLocation, profileId: string, expected: ExpectedProfile<Page>): boolean;
@@ -78,28 +80,22 @@ export interface BrowserProcessControl<Page> {
   relaunchIfStillDead(location: BrowserLocation, processId: string): Promise<void>;
 }
 
-export interface MuseDocumentEvidence {
-  startedAtMs: number;
-  observedAtMs: number;
-  /** A top-level navigation with a full network response, not a history/cache restore. */
-  networkNavigation: boolean;
-}
+export type MuseReadiness =
+  | { login: 'logged-in'; editorReady: boolean }
+  | { login: 'logged-out' | 'unknown' };
 
-export type MuseReadiness = (
-  | { status: 'editor-ready' | 'editor-not-ready'; nativeAccountId: unknown }
-  | { status: 'login-required' | 'unavailable' }
-) & { document?: MuseDocumentEvidence };
+export type MuseObservationMode = 'logout-only';
 
 export interface OwnerAlert {
   profileId: string;
-  reason: 'sdk-login-required' | 'muse-login-required' | 'account-unverified' | 'account-mismatch';
+  reason: 'sdk-login-required' | 'muse-login-required';
 }
 
 export interface BrowserSessionOptions<Page> {
   bindings: ReadonlyArray<{ profileId: string; museAccountId: string }>;
   processControl: BrowserProcessControl<Page>;
-  /** Observe only login, the stable native ID and editor readiness; no chats or drafts. */
-  observeMuse(page: ProfilePage<Page>, mode?: 'document-only'): Promise<MuseReadiness>;
+  /** Observe without navigating. A logout-only probe must not inspect the editor. */
+  observeMuse(page: ProfilePage<Page>, mode?: MuseObservationMode): Promise<MuseReadiness>;
   /** Delivery may continue after the caller stops waiting for it. */
   alertOwner(alert: OwnerAlert): Promise<void>;
 }
@@ -107,7 +103,7 @@ export interface BrowserSessionOptions<Page> {
 export type BlockReason = OwnerAlert['reason'] | 'profile-unbound' | 'profile-unavailable' |
   'control-disconnected' | 'control-unavailable' | 'foreign-process' | 'directory-locked' |
   'ownership-unknown' | 'surface-unsafe' | 'open-uncertain' | 'relaunch-uncertain' | 'editor-not-ready' |
-  'manual-login-paused';
+  'muse-login-unknown' | 'manual-login-paused';
 
 export interface BlockedProfile {
   status: 'blocked';

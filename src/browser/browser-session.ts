@@ -4,6 +4,7 @@ import type {
   BrowserObservation,
   BrowserSessionOptions,
   ExpectedProfile,
+  MuseObservationMode,
   MuseReadiness,
   Occupancy,
   OwnerAlert,
@@ -21,17 +22,8 @@ const OWNER_ALERT_TIMEOUT_MS = 5_000;
 type ConnectedBrowser<Page> = Extract<BrowserObservation<Page>, { status: 'owned-connected' }>;
 type PendingPreparation<Page> = Extract<ProfileSurface<Page>, { status: 'preparation-pending' }>;
 type ProfileCheck<Page> = ReadyResult<Page> | { status: 'notify-owner'; alert: OwnerAlert };
-type IdentityWorkspace<Page> = Pick<ExpectedProfile<Page>, 'processId' | 'sdk'> & {
-  status: 'present' | 'preparation-pending';
-  page: ProfilePage<Page>;
-};
-interface ProfileIdentity<Page> {
-  manualLogin: boolean;
-  wasReady?: boolean;
-  continuityLost?: boolean;
-  // A null cutoff means the manual pause could not establish one; undefined is for automatic renewal.
-  renewal?: { afterMs?: number | null; workspace?: IdentityWorkspace<Page>; verifiedStartMs?: number };
-  minimumDocumentStartMs?: number;
+interface LoginEpoch {
+  mode: 'active' | 'paused' | 'resuming';
 }
 const UNAVAILABLE_CONTROL_REASONS = {
   'owned-disconnected': 'control-disconnected',
@@ -40,21 +32,11 @@ const UNAVAILABLE_CONTROL_REASONS = {
   unknown: 'ownership-unknown',
 } satisfies Record<string, BlockReason>;
 
-function positiveAccountId(value: unknown): string | undefined {
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
-    return String(value);
-  }
-  if (typeof value === 'string' && /^[1-9]/u.test(value) && !/[^0-9]/u.test(value)) {
-    return value;
-  }
-  return undefined;
-}
-
 /** One controller per Bridge-owned browser. */
 export class BrowserSession<Page> {
   private readonly options: BrowserSessionOptions<Page>;
   private readonly accountIds = new Map<string, string>();
-  private readonly identities = new Map<string, ProfileIdentity<Page>>();
+  private readonly loginEpochs = new Map<string, LoginEpoch>();
   private readonly pending = new Map<string, Promise<ReadyResult<Page>>>();
   private readonly uncertainOpens = new Map<string, Set<string>>();
   private readonly attemptedRelaunches = new Set<string>();
@@ -64,103 +46,89 @@ export class BrowserSession<Page> {
   constructor(options: BrowserSessionOptions<Page>) {
     this.options = options;
     for (const { profileId, museAccountId } of options.bindings) {
-      const accountId = positiveAccountId(museAccountId);
-      if (!accountId || this.accountIds.has(profileId)) {
-        throw new Error('Browser session requires unique profile bindings with positive Muse account IDs');
-      }
-      this.accountIds.set(profileId, accountId);
-      this.identities.set(profileId, { manualLogin: false });
+      if (this.accountIds.has(profileId)) throw new Error('Browser session requires unique profile bindings');
+      this.accountIds.set(profileId, museAccountId);
+      this.loginEpochs.set(profileId, { mode: 'active' });
     }
   }
 
   /** Await before using the profile manually. This drains the current readiness check. */
   pauseForManualLogin(profileId: string): Promise<void> {
-    if (!this.accountIds.has(profileId)) throw new Error('Profile is not bound');
-    const previousRenewal = this.identities.get(profileId)?.renewal;
-    const renewal: NonNullable<ProfileIdentity<Page>['renewal']> = { afterMs: null };
+    if (!this.loginEpochs.has(profileId)) throw new Error('Profile is not bound');
     // Replace the epoch synchronously so queued and in-flight checks cannot publish their old proof.
-    const identity = { manualLogin: true, renewal };
-    this.identities.set(profileId, identity);
+    this.loginEpochs.set(profileId, { mode: 'paused' });
     this.pending.delete(profileId);
-    const paused = this.queue.then(async () => {
-      if (this.identities.get(profileId) !== identity) return;
-      const browser = await this.observeBrowser(profileId);
-      if (browser.status !== 'owned-connected') return;
-      const { processId, sdk, surface } = browser;
-      if (surface.status === 'preparation-pending') {
-        const workspace = previousRenewal?.workspace;
-        if (workspace?.status === 'preparation-pending' && workspace.processId === processId && workspace.sdk === sdk) {
-          renewal.workspace = workspace;
-          renewal.afterMs = previousRenewal?.afterMs ?? null;
-        }
-        return;
-      }
-      if (surface.status !== 'present') return;
-      const expected = { processId, sdk, surface };
-      if (!this.isCurrent(profileId, expected)) return;
-      const { document } = await this.observeMuse(surface.page, 'document-only');
-      if (!this.isCurrent(profileId, expected)) return;
-      renewal.workspace = { processId, sdk, status: 'present', page: surface.page };
-      renewal.afterMs = document?.observedAtMs ?? null;
-    }).catch(() => { this.invalidateCurrentCounts(); });
-    this.queue = paused;
-    return paused;
+    return this.queue;
   }
 
-  /** The owner has finished manual login. Only readiness verification can release the hold. */
+  /** Verify the existing workspace after manual login without opening or navigating a page. */
   async resumeAfterManualLogin(profileId: string): Promise<ReadyResult<Page>> {
-    const identity = this.identities.get(profileId);
+    const epoch = this.loginEpochs.get(profileId);
     await this.queue;
-    if (this.identities.get(profileId) === identity && identity) identity.manualLogin = false;
-    return this.ensureReady(profileId);
+    if (!epoch) return { status: 'blocked', reason: 'profile-unbound' };
+    if (this.loginEpochs.get(profileId) !== epoch) return { status: 'blocked', reason: 'manual-login-paused' };
+    if (epoch.mode === 'paused') epoch.mode = 'resuming';
+    return this.requestReadiness(profileId, {});
   }
 
   /** Invalidate work that crosses a manual login pause, even if the profile has since resumed. */
   captureManualLoginGuard(profileId: string): () => boolean {
-    const identity = this.identities.get(profileId);
-    const wasActive = identity?.manualLogin === false;
-    return () => wasActive && this.identities.get(profileId) === identity;
+    const epoch = this.loginEpochs.get(profileId);
+    const wasActive = epoch?.mode === 'active';
+    return () => wasActive && this.loginEpochs.get(profileId) === epoch;
+  }
+
+  hasBinding(profileId: string, museAccountId: string): boolean {
+    return this.accountIds.get(profileId) === museAccountId;
   }
 
   /** Callers must recheck readiness before browser effects. A ready result is not a lease. */
   ensureReady(profileId: string): Promise<ReadyResult<Page>> {
-    const accountId = this.accountIds.get(profileId);
-    const identity = this.identities.get(profileId);
-    if (!accountId || !identity) return Promise.resolve({ status: 'blocked', reason: 'profile-unbound' });
-    if (identity.manualLogin) return Promise.resolve({ status: 'blocked', reason: 'manual-login-paused' });
+    return this.requestReadiness(profileId);
+  }
+
+  /** Recovery must recheck the same page without reopening or switching workspaces. */
+  recheckReadyPage(page: ProfilePage<Page>): Promise<ReadyResult<Page>> {
+    return this.requestReadiness(page.profileId, { page });
+  }
+
+  private requestReadiness(profileId: string, existingOnly?: { page?: ProfilePage<Page> }): Promise<ReadyResult<Page>> {
+    const epoch = this.loginEpochs.get(profileId);
+    if (!epoch) return Promise.resolve({ status: 'blocked', reason: 'profile-unbound' });
+    if (epoch.mode === 'paused') return Promise.resolve({ status: 'blocked', reason: 'manual-login-paused' });
     const existing = this.pending.get(profileId);
-    if (existing) return existing;
+    if (!existingOnly && existing) return existing;
 
     // Serialize across profiles too: ownership, startup picker and relaunch are process-wide.
     const check = this.queue
-      .then(() => this.identities.get(profileId) === identity
-        ? this.prepareProfile(profileId, accountId, identity)
+      .then(() => this.loginEpochs.get(profileId) === epoch
+        ? this.prepareProfile(profileId, epoch, existingOnly ?? (epoch.mode === 'resuming' ? {} : undefined))
         : { status: 'blocked', reason: 'manual-login-paused' } satisfies BlockedProfile)
       .catch((): BlockedProfile => {
         this.invalidateCurrentCounts();
         return { status: 'blocked', reason: 'control-unavailable' };
       });
-    // Owner notification must not hold the process queue for other profiles.
+    const request = check.then((result): ReadyResult<Page> | Promise<BlockedProfile> => {
+      if (this.loginEpochs.get(profileId) !== epoch) return { status: 'blocked', reason: 'manual-login-paused' };
+      if (result.status === 'notify-owner') {
+        if (result.alert.reason === 'muse-login-required') {
+          this.loginEpochs.set(profileId, { mode: 'paused' });
+          this.pending.delete(profileId);
+        }
+        return this.notifyOwner(result.alert);
+      }
+      if (result.status === 'ready') epoch.mode = 'active';
+      return result;
+    }).then(result => {
+      if (this.pending.get(profileId) === request) this.pending.delete(profileId);
+      if (result.status === 'ready' && this.loginEpochs.get(profileId) !== epoch) {
+        return { status: 'blocked', reason: 'manual-login-paused' } satisfies BlockedProfile;
+      }
+      return result;
+    });
+    // Apply the login decision before the next check, without holding the queue for notification.
     this.queue = check.then(() => undefined);
-    const request = check
-      .then((result): ReadyResult<Page> | Promise<BlockedProfile> => {
-        if (this.identities.get(profileId) !== identity) return { status: 'blocked', reason: 'manual-login-paused' };
-        if (result.status !== 'ready') {
-          if (result.status === 'notify-owner' || result.reason !== 'editor-not-ready') identity.continuityLost = true;
-        }
-        if (result.status === 'notify-owner') return this.notifyOwner(result.alert);
-        if (result.status === 'ready') {
-          identity.wasReady = true;
-          identity.continuityLost = false;
-          if (identity.renewal) {
-            identity.minimumDocumentStartMs = identity.renewal.verifiedStartMs;
-            identity.renewal = undefined;
-          }
-        }
-        return result;
-      })
-      .finally(() => { if (this.pending.get(profileId) === request) this.pending.delete(profileId); });
-    this.pending.set(profileId, request);
+    if (!existingOnly) this.pending.set(profileId, request);
     return request;
   }
 
@@ -170,14 +138,12 @@ export class BrowserSession<Page> {
   }
 
   private async prepareProfile(
-    profileId: string, accountId: string, identity: ProfileIdentity<Page>,
+    profileId: string, epoch: LoginEpoch, existingOnly?: { page?: ProfilePage<Page> },
   ): Promise<ProfileCheck<Page>> {
     let browser = await this.observeBrowser(profileId);
-    const renewalBlocked = (): ProfileCheck<Page> => ({
-      status: 'notify-owner', alert: { profileId, reason: 'account-unverified' },
-    });
-    if (identity.renewal && browser.status !== 'owned-connected') return renewalBlocked();
+    if (this.loginEpochs.get(profileId) !== epoch) return { status: 'blocked', reason: 'manual-login-paused' };
     if (browser.status === 'owned-dead') {
+      if (existingOnly) return { status: 'blocked', reason: 'control-unavailable' };
       const recovery = await this.recoverBrowser(browser, profileId);
       if (recovery.status === 'blocked') return recovery;
       browser = recovery;
@@ -198,23 +164,23 @@ export class BrowserSession<Page> {
     if (!this.isSameControl(browser, current)) {
       return { status: 'blocked', reason: 'control-unavailable' };
     }
-    if (this.identities.get(profileId) !== identity) return { status: 'blocked', reason: 'manual-login-paused' };
-    if (identity.renewal && (current.surface.status === 'missing' || current.surface.status === 'unsafe')) {
-      return renewalBlocked();
+    if (this.loginEpochs.get(profileId) !== epoch) return { status: 'blocked', reason: 'manual-login-paused' };
+    if (existingOnly && current.surface.status === 'missing') return { status: 'blocked', reason: 'surface-unsafe' };
+    const expectedPage = existingOnly?.page;
+    if (expectedPage && (current.surface.status !== 'present' || !this.hasSamePage(expectedPage, current.surface.page))) {
+      return { status: 'blocked', reason: 'surface-unsafe' };
     }
-    if (identity.wasReady && identity.continuityLost && current.surface.status === 'present') identity.renewal ??= {};
     const workspace = current.surface.status === 'missing'
       ? await this.openMissingPage(current, profileId)
       : current;
+    if (this.loginEpochs.get(profileId) !== epoch) return { status: 'blocked', reason: 'manual-login-paused' };
     if (workspace.status === 'blocked') return workspace;
     const { surface, processId, sdk } = workspace;
-    const anchored = identity.renewal?.workspace;
-    if (anchored && (anchored.processId !== processId || anchored.sdk !== sdk || anchored.status !== surface.status ||
-        (surface.status === 'present' && !this.hasSamePage(anchored.page, surface.page)))) return renewalBlocked();
     if (surface.status === 'preparation-pending') {
-      return this.resumePreparation(surface, profileId, accountId, workspace, identity);
+      return this.resumePreparation(surface, profileId, workspace, epoch);
     }
-    if (surface.status !== 'present' || surface.page.profileId !== profileId || !surface.page.targetId ||
+    const canProbeLogout = !existingOnly && surface.status === 'draft-unsafe';
+    if ((surface.status !== 'present' && !canProbeLogout) || surface.page.profileId !== profileId || !surface.page.targetId ||
         workspace.occupancy.startupPickerWindows !== 0) {
       return { status: 'blocked', reason: 'surface-unsafe' };
     }
@@ -224,28 +190,21 @@ export class BrowserSession<Page> {
     // CDP WindowID can change without a target event while the previous inventory is being verified.
     const verified = await this.observeBrowser(profileId);
     if (!this.isSameControl(workspace, verified)) return { status: 'blocked', reason: 'control-unavailable' };
-    if (verified.surface.status !== 'present' || !this.hasSamePage(surface.page, verified.surface.page) ||
+    if (verified.surface.status !== surface.status || !this.hasSamePage(surface.page, verified.surface.page) ||
         verified.occupancy.startupPickerWindows !== 0) {
       return { status: 'blocked', reason: 'surface-unsafe' };
     }
     if (!this.isCurrent(profileId, expected)) return { status: 'blocked', reason: 'control-unavailable' };
 
-    // Identity must be the last asynchronous check: the account can change on the same target.
     const page = surface.page;
-    const readiness = await this.observeMuse(page);
-    const currentAfterVerification = this.isCurrent(profileId, expected);
-    const resultAfterVerification = this.checkMuseReadiness(page, accountId, readiness, identity);
-    if (currentAfterVerification) {
-      this.uncertainOpens.get(processId)?.delete(profileId);
-    } else if (resultAfterVerification.status === 'ready') {
-      return { status: 'blocked', reason: 'control-unavailable' };
-    }
-    return resultAfterVerification;
+    const readiness = await this.checkMuseReadiness(page, epoch, canProbeLogout ? 'logout-only' : undefined);
+    if (!this.isCurrent(profileId, expected)) return { status: 'blocked', reason: 'control-unavailable' };
+    if (!canProbeLogout) this.uncertainOpens.get(processId)?.delete(profileId);
+    return readiness;
   }
 
   private async resumePreparation(
-    pending: PendingPreparation<Page>, profileId: string, accountId: string, browser: ConnectedBrowser<Page>,
-    identity: ProfileIdentity<Page>,
+    pending: PendingPreparation<Page>, profileId: string, browser: ConnectedBrowser<Page>, epoch: LoginEpoch,
   ): Promise<ProfileCheck<Page>> {
     const probe: { result?: ProfileCheck<Page> } = {};
     const { processId, sdk } = browser;
@@ -256,17 +215,7 @@ export class BrowserSession<Page> {
         probe.result = { status: 'blocked', reason: 'surface-unsafe' };
         return false;
       }
-      const anchored = identity.renewal?.workspace;
-      if (anchored && !this.hasSamePage(anchored.page, page)) {
-        probe.result = { status: 'notify-owner', alert: { profileId, reason: 'account-unverified' } };
-        return false;
-      }
-      const observed = await this.observeMuse(page);
-      probe.result = this.checkMuseReadiness(page, accountId, observed, identity);
-      if (probe.result.status === 'notify-owner' && probe.result.alert.reason === 'muse-login-required' &&
-          observed.document && identity.renewal) {
-        identity.renewal.workspace ??= { processId, sdk, status: 'preparation-pending', page };
-      }
+      probe.result = await this.checkMuseReadiness(page, epoch);
       return probe.result.status === 'ready';
     });
     const result = probe.result;
@@ -280,14 +229,6 @@ export class BrowserSession<Page> {
     this.recordOccupancy(occupancy);
     this.uncertainOpens.get(processId)?.delete(profileId);
     return result;
-  }
-
-  private async observeMuse(page: ProfilePage<Page>, mode?: 'document-only'): Promise<MuseReadiness> {
-    try {
-      return await this.options.observeMuse(page, mode);
-    } catch {
-      return { status: 'unavailable' };
-    }
   }
 
   private async observeBrowser(profileId: string): Promise<BrowserObservation<Page>> {
@@ -387,49 +328,25 @@ export class BrowserSession<Page> {
     return previous.targetId === page.targetId && previous.profileId === page.profileId && previous.page === page.page;
   }
 
-  private checkMuseReadiness(
-    page: ProfilePage<Page>, accountId: string, readiness: MuseReadiness, identity: ProfileIdentity<Page>,
-  ): ProfileCheck<Page> {
+  private async checkMuseReadiness(
+    page: ProfilePage<Page>, epoch: LoginEpoch, mode?: MuseObservationMode,
+  ): Promise<ProfileCheck<Page>> {
     const { profileId } = page;
-    if (this.identities.get(profileId) !== identity) return { status: 'blocked', reason: 'manual-login-paused' };
-    if (readiness.status === 'login-required') {
-      this.invalidateMuseIdentity(identity, readiness);
+    if (this.loginEpochs.get(profileId) !== epoch) return { status: 'blocked', reason: 'manual-login-paused' };
+    let readiness: MuseReadiness;
+    try {
+      readiness = await this.options.observeMuse(page, mode);
+    } catch {
+      readiness = { login: 'unknown' };
+    }
+    if (this.loginEpochs.get(profileId) !== epoch) return { status: 'blocked', reason: 'manual-login-paused' };
+    if (readiness.login === 'logged-out') {
       return { status: 'notify-owner', alert: { profileId, reason: 'muse-login-required' } };
     }
-    const actualId = 'nativeAccountId' in readiness ? positiveAccountId(readiness.nativeAccountId) : undefined;
-    if (!actualId) {
-      if (identity.wasReady && !identity.renewal) this.invalidateMuseIdentity(identity, readiness);
-      return { status: 'notify-owner', alert: { profileId, reason: 'account-unverified' } };
-    }
-    if (actualId !== accountId) {
-      if (identity.wasReady || identity.renewal) this.invalidateMuseIdentity(identity, readiness);
-      return { status: 'notify-owner', alert: { profileId, reason: 'account-mismatch' } };
-    }
-    const document = readiness.document;
-    const renewal = identity.renewal;
-    if (renewal) {
-      const afterMs = renewal.afterMs;
-      // Automatic continuity loss can sample on reconnection. Manual login must use its pause evidence.
-      if (afterMs === undefined) renewal.afterMs = document?.observedAtMs;
-      if (afterMs === undefined || afterMs === null || !document?.networkNavigation || document.startedAtMs <= afterMs) {
-        return { status: 'notify-owner', alert: { profileId, reason: 'account-unverified' } };
-      }
-    }
-    const minimum = identity.minimumDocumentStartMs;
-    if (minimum !== undefined && (!document || document.startedAtMs < minimum)) {
-      return { status: 'notify-owner', alert: { profileId, reason: 'account-unverified' } };
-    }
-    if (readiness.status !== 'editor-ready') return { status: 'blocked', reason: 'editor-not-ready' };
-    if (renewal) renewal.verifiedStartMs = document?.startedAtMs;
+    if (mode === 'logout-only') return { status: 'blocked', reason: 'surface-unsafe' };
+    if (readiness.login !== 'logged-in') return { status: 'blocked', reason: 'muse-login-unknown' };
+    if (!readiness.editorReady) return { status: 'blocked', reason: 'editor-not-ready' };
     return { status: 'ready', page };
-  }
-
-  private invalidateMuseIdentity(identity: ProfileIdentity<Page>, readiness: MuseReadiness): void {
-    const renewal = identity.renewal ??= {};
-    const observedAtMs = readiness.document?.observedAtMs;
-    if (observedAtMs !== undefined && renewal.afterMs !== null) {
-      renewal.afterMs = Math.max(renewal.afterMs ?? 0, observedAtMs);
-    }
   }
 
   private async notifyOwner(alert: OwnerAlert): Promise<BlockedProfile> {

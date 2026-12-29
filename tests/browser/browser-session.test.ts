@@ -5,7 +5,6 @@ import { BrowserSession } from '../../src/browser/browser-session.ts';
 import type {
   BrowserObservation,
   ExpectedProfile,
-  MuseDocumentEvidence,
   OwnerAlert,
   ProfileSurface,
   MuseReadiness,
@@ -13,9 +12,6 @@ import type {
 
 const page = { profileId: 'profile-a', targetId: 'target-a', page: 'page-a' };
 const otherPage = { profileId: 'profile-b', targetId: 'target-b', page: 'page-b' };
-const oldDocument: MuseDocumentEvidence = { startedAtMs: 100, observedAtMs: 200, networkNavigation: true };
-const freshDocument: MuseDocumentEvidence = { startedAtMs: 300, observedAtMs: 350, networkNavigation: true };
-
 function fixture() {
   const surfaces = new Map<string, ProfileSurface<string>>();
   const readiness = new Map<string, MuseReadiness>();
@@ -104,7 +100,7 @@ function fixture() {
     async observeMuse(opened) {
       calls.push(`verify:${opened.profileId}`);
       const observed = readiness.get(opened.profileId) ?? {
-        status: 'editor-ready', nativeAccountId: opened === page ? 101 : '202',
+        login: 'logged-in', editorReady: true,
       } satisfies MuseReadiness;
       await state.afterMuseSnapshot?.();
       return observed;
@@ -117,10 +113,9 @@ function fixture() {
   return { session, state, surfaces, readiness, calls, alerts, occupancy };
 }
 
-test('pending identity cannot cross profiles or switch page handles on the same target', async () => {
+test('pending Muse check cannot cross profiles or switch page handles on the same target', async () => {
   for (const replacement of [otherPage, { ...page, page: 'replacement' }]) {
-    const { session, surfaces, occupancy, readiness, calls } = fixture();
-    readiness.set(replacement.profileId, { status: 'editor-ready', nativeAccountId: '101' });
+    const { session, surfaces, occupancy, calls } = fixture();
     surfaces.set(page.profileId, {
       status: 'preparation-pending',
       async resumePreparation(verify) {
@@ -134,7 +129,7 @@ test('pending identity cannot cross profiles or switch page handles on the same 
   }
 });
 
-test('a pending account proof expires if control changes before the page is published', async () => {
+test('a pending Muse check expires if control changes before the page is published', async () => {
   const { session, state, surfaces, occupancy } = fixture();
   surfaces.set(page.profileId, {
     status: 'preparation-pending',
@@ -148,22 +143,22 @@ test('a pending account proof expires if control changes before the page is publ
   assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'control-unavailable' });
 });
 
-test('review: verifies native identity after the final browser snapshot even on the same target', async () => {
+test('review: verifies Muse login after the final browser snapshot even on the same target', async () => {
   const { session, state, readiness, alerts } = fixture();
   assert.equal((await session.ensureReady('profile-a')).status, 'ready');
   let snapshots = 0;
   state.afterBrowserSnapshot = () => {
     snapshots += 1;
     if (snapshots === 3) {
-      readiness.set('profile-a', { status: 'editor-ready', nativeAccountId: '202' });
+      readiness.set('profile-a', { login: 'logged-out' });
     }
   };
-  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'account-mismatch' });
-  assert.equal(snapshots, 3, 'reuse refreshes the resolved workspace before identity');
-  assert.deepEqual(alerts, [{ profileId: 'profile-a', reason: 'account-mismatch' }]);
+  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'muse-login-required' });
+  assert.equal(snapshots, 3, 'reuse refreshes the resolved workspace before Muse login');
+  assert.deepEqual(alerts, [{ profileId: 'profile-a', reason: 'muse-login-required' }]);
 });
 
-test('review: rejects generation change or disconnect while the identity observer is pending', async () => {
+test('review: rejects generation change or disconnect while the Muse observer is pending', async () => {
   for (const change of ['generation-change', 'disconnect']) {
     const { session, state, calls } = fixture();
     state.afterBrowserSnapshot = (_profileId, surface) => { calls.push(`snapshot:${surface.status}`); };
@@ -204,24 +199,24 @@ test('review: a hung owner alert allows another profile through and times out fo
   const { session, state, readiness, alerts } = fixture();
   const delivery = Promise.withResolvers<void>();
   state.sendAlert = () => delivery.promise;
-  readiness.set('profile-a', { status: 'editor-ready', nativeAccountId: '202' });
+  readiness.set('profile-a', { login: 'logged-out' });
 
   let blockedResult: unknown;
   const blocked = session.ensureReady('profile-a').then((result) => { blockedResult = result; });
   let healthyResult: unknown;
   const healthy = session.ensureReady('profile-b').then((result) => { healthyResult = result; });
   await nextTurn();
-  assert.deepEqual(alerts, [{ profileId: 'profile-a', reason: 'account-mismatch' }]);
+  assert.deepEqual(alerts, [{ profileId: 'profile-a', reason: 'muse-login-required' }]);
   assert.deepEqual(healthyResult, { status: 'ready', page: otherPage });
   assert.equal(blockedResult, undefined);
 
   context.mock.timers.tick(60_000);
   await nextTurn();
-  assert.deepEqual(blockedResult, { status: 'blocked', reason: 'account-mismatch', ownerAlertFailed: true });
+  assert.deepEqual(blockedResult, { status: 'blocked', reason: 'muse-login-required', ownerAlertFailed: true });
   delivery.reject(new Error('synthetic late delivery failure'));
   await Promise.all([blocked, healthy]);
-  readiness.set('profile-a', { status: 'editor-ready', nativeAccountId: '101' });
-  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'ready', page });
+  readiness.set('profile-a', { login: 'logged-in', editorReady: true });
+  assert.deepEqual(await session.resumeAfterManualLogin('profile-a'), { status: 'ready', page });
 });
 
 test('coalesces same-profile requests and records picker and peaks separately from steady counts', async () => {
@@ -241,31 +236,23 @@ test('coalesces same-profile requests and records picker and peaks separately fr
   });
 });
 
-test('blocks wrong and unverified native accounts on reuse and keeps the trusted binding', async () => {
+test('reuse holds unknown login and an unready editor, then checks the same page again', async () => {
   const { session, readiness, calls, alerts } = fixture();
-  assert.equal((await session.ensureReady('profile-a')).status, 'ready');
-  readiness.set('profile-a', { status: 'editor-ready', nativeAccountId: '999', document: oldDocument });
-  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'account-mismatch' });
-  for (const nativeAccountId of [undefined, 0, -1, Number.MAX_SAFE_INTEGER + 1, 'profile-a', '101\n']) {
-    readiness.set('profile-a', { status: 'editor-ready', nativeAccountId });
-    assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'account-unverified' });
-  }
-  readiness.set('profile-a', { status: 'editor-ready', nativeAccountId: '101', document: oldDocument });
-  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'account-unverified' });
-  readiness.set('profile-a', { status: 'editor-ready', nativeAccountId: '101', document: freshDocument });
-  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'ready', page });
-  assert.equal(calls.filter((call) => call === 'open:profile-a').length, 1);
-  assert.deepEqual(alerts.slice(0, 2), [
-    { profileId: 'profile-a', reason: 'account-mismatch' },
-    { profileId: 'profile-a', reason: 'account-unverified' },
-  ]);
+  assert.equal((await session.ensureReady(page.profileId)).status, 'ready');
+  readiness.set(page.profileId, { login: 'unknown' });
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'muse-login-unknown' });
+  readiness.set(page.profileId, { login: 'logged-in', editorReady: false });
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'editor-not-ready' });
+  readiness.delete(page.profileId);
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'ready', page });
+  assert.equal(calls.filter(call => call === 'open:profile-a').length, 1);
+  assert.deepEqual(alerts, []);
 });
 
-test('manual pause discards an in-flight identity check and leaves the other profile available', async () => {
-  const { session, state, readiness, calls, alerts, surfaces } = fixture();
+test('manual pause discards an in-flight Muse check and leaves the other profile available', async () => {
+  const { session, state, calls, alerts, surfaces } = fixture();
   const probing = Promise.withResolvers<void>();
   const finishProbe = Promise.withResolvers<void>();
-  readiness.set(page.profileId, { status: 'editor-ready', nativeAccountId: '101', document: oldDocument });
   state.afterMuseSnapshot = async () => {
     probing.resolve();
     await finishProbe.promise;
@@ -280,34 +267,25 @@ test('manual pause discards an in-flight identity check and leaves the other pro
   assert.deepEqual(await session.ensureReady(otherPage.profileId), { status: 'ready', page: otherPage });
 
   surfaces.delete(page.profileId);
-  assert.deepEqual(await session.resumeAfterManualLogin(page.profileId), { status: 'blocked', reason: 'account-unverified' });
+  assert.deepEqual(await session.resumeAfterManualLogin(page.profileId), { status: 'blocked', reason: 'surface-unsafe' });
   state.process = { status: 'owned-dead', processId: 'generation-1', directory: 'free' };
-  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'account-unverified' });
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'control-unavailable' });
   assert.equal(calls.filter(call => call === 'open:profile-a').length, 1);
   assert.ok(!calls.some(call => call.startsWith('relaunch:')));
-  assert.ok(alerts.every(alert => alert.profileId === page.profileId));
+  assert.deepEqual(alerts, []);
 });
 
-test('a reconnected existing page cannot reuse the old Flight proof after loss of control', async () => {
-  const { session, state, readiness } = fixture();
-  readiness.set(page.profileId, { status: 'editor-ready', nativeAccountId: '101', document: oldDocument });
+test('a reconnected workspace must prove current Muse readiness before it is reused', async () => {
+  const { session, state, readiness, calls } = fixture();
   assert.equal((await session.ensureReady(page.profileId)).status, 'ready');
   state.process = { status: 'owned-disconnected' };
   assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'control-disconnected' });
   state.process = { status: 'owned-connected', processId: 'generation-1' };
-  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'account-unverified' });
-  readiness.set(page.profileId, { status: 'editor-ready', nativeAccountId: '101', document: freshDocument });
-  assert.equal((await session.ensureReady(page.profileId)).status, 'ready');
-});
-
-test('validates F01 before returning a newly opened or recovered page', async () => {
-  const { session, readiness, surfaces, calls } = fixture();
-  readiness.set('profile-a', { status: 'editor-ready', nativeAccountId: null });
-  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'account-unverified' });
-  surfaces.clear();
-  readiness.set('profile-a', { status: 'editor-ready', nativeAccountId: '202' });
-  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'account-mismatch' });
-  assert.equal(calls.filter((call) => call === 'open:profile-a').length, 2);
+  readiness.set(page.profileId, { login: 'unknown' });
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'muse-login-unknown' });
+  readiness.delete(page.profileId);
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'ready', page });
+  assert.equal(calls.filter(call => call === 'open:profile-a').length, 1);
 });
 
 test('recovers a confirmed missing tab but leaves a control disconnect alone', async () => {
@@ -320,6 +298,17 @@ test('recovers a confirmed missing tab but leaves a control disconnect alone', a
   state.process = { status: 'owned-connected', processId: 'generation-1' };
   assert.deepEqual(await session.ensureReady('profile-a'), { status: 'ready', page });
   assert.equal(calls.filter((call) => call === 'open:profile-a').length, 2);
+});
+
+test('rechecking a ready page for recovery cannot open a missing page or use a replacement', async () => {
+  const { session, surfaces, calls } = fixture();
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'ready', page });
+  surfaces.delete(page.profileId);
+  assert.deepEqual(await session.recheckReadyPage(page), { status: 'blocked', reason: 'surface-unsafe' });
+  surfaces.set(page.profileId, { status: 'present', page: { ...page, page: 'replacement' } });
+  assert.deepEqual(await session.recheckReadyPage(page), { status: 'blocked', reason: 'surface-unsafe' });
+  assert.equal(calls.filter(call => call === 'open:profile-a').length, 1);
+  assert.equal(calls.filter(call => call === 'verify:profile-a').length, 1);
 });
 
 test('holds foreign, unknown and locked process states without invoking the SDK', async () => {
@@ -339,11 +328,15 @@ test('SDK expiry stops profile lookup; Muse expiry blocks only its own profile',
   assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'sdk-login-required' });
   assert.deepEqual(calls, ['auth']);
   state.sdkAuth = 'authenticated';
-  readiness.set('profile-a', { status: 'login-required' });
+  readiness.set('profile-a', { login: 'logged-out' });
   const requests = await Promise.all([session.ensureReady('profile-a'), session.ensureReady('profile-b')]);
   assert.deepEqual(requests, [
     { status: 'blocked', reason: 'muse-login-required' }, { status: 'ready', page: otherPage },
   ]);
+  readiness.delete(page.profileId);
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'manual-login-paused' });
+  assert.deepEqual(await session.resumeAfterManualLogin(page.profileId), { status: 'ready', page });
+  assert.equal(calls.filter(call => call === 'open:profile-a').length, 1);
   assert.ok(calls.indexOf('verify:profile-a') < calls.indexOf('lookup:profile-b'));
   assert.deepEqual(alerts, [
     { profileId: 'profile-a', reason: 'sdk-login-required' },
@@ -356,9 +349,9 @@ test('relaunches one confirmed dead owned generation with a free directory and r
   await session.ensureReady('profile-a');
   occupancy.peakPages = 3;
   state.process = { status: 'owned-dead', processId: 'generation-1', directory: 'free' };
-  readiness.set('profile-a', { status: 'editor-ready', nativeAccountId: '202' });
+  readiness.set('profile-a', { login: 'unknown' });
   assert.deepEqual(await Promise.all([session.ensureReady('profile-a'), session.ensureReady('profile-a')]), [
-    { status: 'blocked', reason: 'account-mismatch' }, { status: 'blocked', reason: 'account-mismatch' },
+    { status: 'blocked', reason: 'muse-login-unknown' }, { status: 'blocked', reason: 'muse-login-unknown' },
   ]);
   assert.deepEqual(calls.slice(4), ['relaunch:generation-1', 'auth', 'lookup:profile-a', 'open:profile-a', 'verify:profile-a']);
   assert.equal(session.getOccupancy()?.peakPages, 3);
@@ -439,5 +432,7 @@ test('holds unbound requests, missing profiles and unsafe profile surfaces', asy
   state.hasProfile = true;
   surfaces.set('profile-a', { status: 'unsafe' });
   assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'surface-unsafe' });
-  assert.deepEqual(calls, ['auth', 'lookup:profile-a', 'auth', 'lookup:profile-a']);
+  surfaces.set('profile-a', { status: 'present', page: otherPage });
+  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'surface-unsafe' });
+  assert.deepEqual(calls, ['auth', 'lookup:profile-a', 'auth', 'lookup:profile-a', 'auth', 'lookup:profile-a']);
 });

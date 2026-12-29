@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import type { Page } from 'puppeteer-core';
-import type { BrowserSessionOptions } from '../../src/browser/session-control.ts';
-import { observeMuse, type MuseEvaluationRealm, type MuseWindow } from '../../src/muse/muse-identity.ts';
+import type { BrowserSessionOptions, MuseObservationMode } from '../../src/browser/session-control.ts';
+import { observeMuse, type MuseEvaluationPage, type MuseWindow } from '../../src/muse/muse-session.ts';
 
 const provider = 'a:"AuthContextProvider"\n';
 const moduleRow = 'b:I[42,[],"$a"]\n';
@@ -49,35 +49,34 @@ function textarea(isComposer: boolean) {
   return editor;
 }
 
-function observe(scope: MuseWindow) {
+function observe(scope: MuseWindow, mode?: MuseObservationMode) {
   const observer = observeMuse satisfies BrowserSessionOptions<Page>['observeMuse'];
   return observer({
     profileId: 'profile', targetId: 'target',
-    page: evaluationPage(async (inspect, mode) => inspect(mode, scope)),
-  });
+    page: { evaluate: async (inspect, probeMode) => inspect(probeMode, scope) },
+  }, mode);
 }
 
-type EvaluationPage = Parameters<typeof observeMuse>[0]['page'];
-function evaluationPage(evaluate: MuseEvaluationRealm['evaluate']): EvaluationPage {
-  return { mainFrame: () => ({ isolatedRealm: () => ({ evaluate }) }) };
+const signedIn = { isAuthenticated: true };
+const editorReady = { login: 'logged-in', editorReady: true };
+const unknownLogin = { login: 'unknown' };
+
+function profile(evaluate: MuseEvaluationPage['evaluate']) {
+  return { profileId: 'profile', targetId: 'target', page: { evaluate } };
 }
 
-test('only direct linked auth props establish the exact decimal ID across chunks', async () => {
-  const viewerId = '90071992547409931234';
-  const row = element({ viewerId, children: { viewerId }, isAuthenticated: true });
+test('direct active provider auth props establish login across chunks', async () => {
+  const row = element(signedIn);
   const scope = snapshot(push(links + row.slice(0, 12)), push(row.slice(12)));
-  assert.deepEqual(await observe(scope), { status: 'editor-ready', nativeAccountId: viewerId });
+  assert.deepEqual(await observe(scope), editorReady);
 });
-
-const signedIn = { viewerId: '12345', isAuthenticated: true };
-const unavailable = { status: 'unavailable' };
 
 function textFrame(rowId: string, text: string) {
   return `${rowId}:T${Buffer.byteLength(text, 'utf8').toString(16)},${text}`;
 }
 
 test('four UTF-8 text frames across five chunks hide fake rows and end exactly before real rows', async () => {
-  const fakeRows = links + element({ ...signedIn, viewerId: '9' });
+  const fakeRows = links + element({ isAuthenticated: false });
   const first = textFrame('1', `é水🪴\n${fakeRows}end`);
   const emoji = first.indexOf('🪴');
   const scope = snapshot(
@@ -87,10 +86,10 @@ test('four UTF-8 text frames across five chunks hide fake rows and end exactly b
     push(textFrame('3', '\n🪴') + textFrame('4', 'á\nend')),
     push(element(signedIn)),
   );
-  assert.deepEqual(await observe(scope), { status: 'editor-ready', nativeAccountId: signedIn.viewerId });
+  assert.deepEqual(await observe(scope), editorReady);
 });
 
-test('hints and framed text cannot supply identity or mask duplicate or conflicting rows', async () => {
+test('hints and framed text cannot establish login or mask duplicate or conflicting rows', async () => {
   const auth = links + element(signedIn);
   const cases = {
     hintOnly: links + element(signedIn).replace('c:', 'c:HL'),
@@ -98,25 +97,25 @@ test('hints and framed text cannot supply identity or mask duplicate or conflict
     duplicateId: textFrame('a', 'x') + auth,
     duplicateFrame: auth + textFrame('d', 'x') + textFrame('d', 'y'),
     duplicateProvider: auth + textFrame('1', 'é') + 'd:"AuthContextProvider"\n',
-    conflict: auth + textFrame('1', 'x') + element({ ...signedIn, viewerId: '9' }).replace('c:', 'd:'),
-    paddedConflict: auth + element({ ...signedIn, viewerId: '9' }).replace('c:', 'd: '),
+    conflict: auth + textFrame('1', 'x') + element({ isAuthenticated: false }).replace('c:', 'd:'),
+    paddedConflict: auth + element({ isAuthenticated: false }).replace('c:', 'd: '),
     malformedHint: auth + ':HL[\n',
   };
   for (const [name, stream] of Object.entries(cases)) {
-    assert.deepEqual(await observe(snapshot(push(stream))), unavailable, name);
+    assert.deepEqual(await observe(snapshot(push(stream))), unknownLogin, name);
   }
 });
 
 test('invalid or incomplete text frames invalidate even previously verified rows', async () => {
   for (const frame of ['T,x', 'T-1,x', 'T1g,x', 'T 1,x', 'T1', 'T3,é', 'T1,é',
     'T20000000000000,x', 'T1,x\n', 'T1,xz', 'T2,x\nextra']) {
-    assert.deepEqual(await observe(snapshot(push(links + element(signedIn) + `d:${frame}`))), unavailable, frame);
+    assert.deepEqual(await observe(snapshot(push(links + element(signedIn) + `d:${frame}`))), unknownLogin, frame);
   }
 });
 
 test('Flight async iterable accepts an empty X then C pair alongside real auth rows', async () => {
   const scope = snapshot(push('2f:X\n:HC"/assets"\n' + links), push('2f:C\n' + element(signedIn)));
-  assert.deepEqual(await observe(scope), { status: 'editor-ready', nativeAccountId: signedIn.viewerId });
+  assert.deepEqual(await observe(scope), editorReady);
 });
 
 test('Flight async iterable reserves its ID and rejects incomplete pairs or payloads', async () => {
@@ -140,39 +139,42 @@ test('Flight async iterable reserves its ID and rejects incomplete pairs or payl
     closeWithPayload: `d:X\nd:C${fakeElement}`,
   };
   for (const [name, stream] of Object.entries(cases)) {
-    assert.deepEqual(await observe(snapshot(push(auth + stream))), unavailable, name);
+    assert.deepEqual(await observe(snapshot(push(auth + stream))), unknownLogin, name);
   }
-  assert.deepEqual(await observe(snapshot(push(links + `c:X\nc:C${fakeElement}`))), unavailable);
-  assert.deepEqual(await observe(snapshot(push(links + 'c:X\nc:C\n'))), unavailable);
+  assert.deepEqual(await observe(snapshot(push(links + `c:X\nc:C${fakeElement}`))), unknownLogin);
+  assert.deepEqual(await observe(snapshot(push(links + 'c:X\nc:C\n'))), unknownLogin);
 });
 
 test('the observer serializes on its own and accepts a push without a semicolon', async () => {
   const scope = snapshot(push(links + element(signedIn)).slice(0, -1));
   let evaluations = 0;
-  const result = await observeMuse({
-    profileId: 'profile', targetId: 'target',
-    page: evaluationPage(async inspect => {
-      evaluations += 1;
-      // Execute only the trusted application callback; the synthetic page is input data.
-      return runInNewContext(`(${inspect.toString()})()`, { window: scope }, {
-        contextCodeGeneration: { strings: false, wasm: false },
-      });
-    }),
-  });
+  const result = await observeMuse(profile(async inspect => {
+    evaluations += 1;
+    // Execute only the trusted application callback; the synthetic page is input data.
+    return runInNewContext(`(${inspect.toString()})()`, { window: scope }, {
+      contextCodeGeneration: { strings: false, wasm: false },
+    });
+  }));
   assert.equal(evaluations, 1);
-  assert.equal(JSON.stringify(result), JSON.stringify({ status: 'editor-ready', nativeAccountId: '12345' }));
+  assert.equal(JSON.stringify(result), JSON.stringify(editorReady));
 });
 
 test('only explicit signed-out auth props report login required', async () => {
-  assert.deepEqual(await observe(snapshot(push(links + element({
-    viewerId: null, isAuthenticated: false,
-  })))), { status: 'login-required' });
-  assert.deepEqual(await observe(snapshot(push(links + element({
-    viewerId: '12345', isAuthenticated: false,
-  })))), unavailable);
+  const scope = snapshot(push(links + element({ isAuthenticated: false })));
+  assert.deepEqual(await observe(scope), { login: 'logged-out' });
+  assert.deepEqual(await observe(scope, 'logout-only'), { login: 'logged-out' });
+
+  const signedInScope = snapshot(push(links + element(signedIn)));
+  let editorQueries = 0;
+  signedInScope.document.querySelectorAll = () => {
+    editorQueries += 1;
+    return signedInScope.editors;
+  };
+  assert.deepEqual(await observe(signedInScope, 'logout-only'), unknownLogin);
+  assert.equal(editorQueries, 0);
 });
 
-test('unlinked, nested-only, malformed, ambiguous and inconsistent evidence is unavailable', async () => {
+test('unlinked, nested-only, malformed or ambiguous auth props leave login unknown', async () => {
   const cases = {
     missing: '',
     unlinked: links + element(signedIn, 'dead'),
@@ -180,25 +182,22 @@ test('unlinked, nested-only, malformed, ambiguous and inconsistent evidence is u
     wrappedElement: links + `c:${JSON.stringify(['$', '$Ldead', null, {
       children: ['$', '$Lb', null, signedIn],
     }])}\n`,
-    missingState: links + element({ viewerId: '12345' }),
-    unknownState: links + element({ ...signedIn, isAuthenticated: 'true' }),
-    malformed: links + 'c:["$","$Lb",null,{"viewerId":"12345"\n',
+    missingState: links + element({}),
+    unknownState: links + element({ isAuthenticated: 'true' }),
+    malformed: links + 'c:["$","$Lb",null,{"isAuthenticated":true\n',
     lengthFramedText: `d:T${(`\n${links}${element(signedIn)}`).length.toString(16)},\n${links}${element(signedIn)}`,
-    duplicateProp: links + 'c:["$","$Lb",null,{"viewerId":"9","viewer\\u0049d":"12345","isAuthenticated":true}]\n',
+    duplicateProp: links + 'c:["$","$Lb",null,{"isAuthenticated":false,"is\\u0041uthenticated":true}]\n',
     duplicateElement: links + element(signedIn) + element(signedIn).replace(/^c:/, 'd:'),
     duplicateModule: links + 'd:I[42,[],"$a"]\n' + element(signedIn),
     duplicateProvider: links + 'd:"AuthContextProvider"\n' + element(signedIn),
-    conflictingProvider: links + element(signedIn) + element({ ...signedIn, viewerId: '9' }).replace(/^c:/, 'd:'),
+    conflictingProvider: links + element(signedIn) + element({ isAuthenticated: false }).replace(/^c:/, 'd:'),
   };
   for (const [name, chunk] of Object.entries(cases)) {
-    assert.deepEqual(await observe(snapshot(push(chunk))), unavailable, name);
-  }
-  for (const viewerId of ['0', '01', '-2', '1\n', 12345]) {
-    assert.deepEqual(await observe(snapshot(push(links + element({ ...signedIn, viewerId })))), unavailable);
+    assert.deepEqual(await observe(snapshot(push(chunk))), unknownLogin, name);
   }
 });
 
-test('identity requires the exact active root path and genuine import metadata', async () => {
+test('login requires the active root path and genuine AuthContextProvider import metadata', async () => {
   const auth = authLinks + element(signedIn);
   const cases = {
     orphan: auth,
@@ -217,30 +216,25 @@ test('identity requires the exact active root path and genuine import metadata',
     fakeImport: rootLinks + provider + 'b:I["fake","$a"]\n' + element(signedIn),
   };
   for (const [name, stream] of Object.entries(cases)) {
-    assert.deepEqual(await observe(snapshot(push(stream))), unavailable, name);
+    assert.deepEqual(await observe(snapshot(push(stream))), unknownLogin, name);
   }
 });
 
-test('unrelated chat viewer IDs neither override auth nor supply it', async () => {
-  const children = [{ viewerId: '9', isAuthenticated: false }];
-  assert.deepEqual(await observe(snapshot(push(links + element({ ...signedIn, children })))), {
-    status: 'editor-ready', nativeAccountId: signedIn.viewerId,
-  });
-  assert.deepEqual(await observe(snapshot(push(links + element({ isAuthenticated: false, children })))), {
-    status: 'login-required',
-  });
-  assert.deepEqual(await observe(snapshot(push(links + element({ children })))), unavailable);
+test('unrelated chat auth fields neither override auth nor supply it', async () => {
+  const children = [{ isAuthenticated: false }];
+  assert.deepEqual(await observe(snapshot(push(links + element({ ...signedIn, children })))), editorReady);
+  assert.deepEqual(await observe(snapshot(push(links + element({ children })))), unknownLogin);
 });
 
 test('unrelated textareas neither establish readiness nor compete with the Muse composer', async () => {
   const scope = snapshot(push(links + element(signedIn)));
   scope.editors.push(textarea(false));
-  assert.deepEqual(await observe(scope), { status: 'editor-ready', nativeAccountId: signedIn.viewerId });
+  assert.deepEqual(await observe(scope), editorReady);
   scope.editors.shift();
-  assert.deepEqual(await observe(scope), { status: 'editor-not-ready', nativeAccountId: signedIn.viewerId });
+  assert.deepEqual(await observe(scope), { login: 'logged-in', editorReady: false });
 });
 
-test('only an inline JSON envelope on the Muse top frame can establish identity', async () => {
+test('only an inline JSON envelope on the Muse top frame can establish login', async () => {
   const script = push(links + element(signedIn));
   const wrongOrigin = snapshot(script);
   wrongOrigin.location.origin = 'https://muse.ai.example';
@@ -249,11 +243,11 @@ test('only an inline JSON envelope on the Muse top frame can establish identity'
   external.document.scripts[0].hasAttribute = name => name === 'src';
   for (const scope of [wrongOrigin, subframe, external, snapshot(`// ${script}`),
     snapshot(`${script} arbitraryCode()`), snapshot(script, 'self.__next_f.push([1,broken]);')]) {
-    assert.deepEqual(await observe(scope), unavailable);
+    assert.deepEqual(await observe(scope), unknownLogin);
   }
 });
 
-test('a verified account remains editor-not-ready with no usable empty editor', async () => {
+test('confirmed login remains editor-not-ready with no usable empty editor', async () => {
   for (const condition of ['missing', 'disabled', 'hidden', 'zero-size', 'readonly', 'draft', 'multiple']) {
     const scope = snapshot(push(links + element(signedIn)));
     const [editor] = scope.editors;
@@ -267,38 +261,11 @@ test('a verified account remains editor-not-ready with no usable empty editor', 
     if (condition === 'readonly') editor.readOnly = true;
     if (condition === 'draft') editor.value = ' ';
     if (condition === 'multiple') scope.editors.push(textarea(true));
-    assert.deepEqual(await observe(scope), { status: 'editor-not-ready', nativeAccountId: '12345' }, condition);
+    assert.deepEqual(await observe(scope), { login: 'logged-in', editorReady: false }, condition);
   }
 });
 
-test('evaluation failure returns only unavailable', async () => {
-  let evaluations = 0;
-  const result = await observeMuse({
-    profileId: 'profile', targetId: 'target',
-    page: evaluationPage(async () => { evaluations += 1; throw new Error('private error'); }),
-  });
-  assert.equal(evaluations, 1);
-  assert.deepEqual(result, unavailable);
-});
-
-test('document-only sampling needs the isolated realm and does not inspect Flight or the editor', async () => {
-  const scope: MuseWindow = {
-    ...snapshot(),
-    get top() { return this; },
-    get document(): never { throw new Error('must not inspect Muse content'); },
-    performance: {
-      timeOrigin: 100, now: () => 50,
-      getEntriesByType: () => [{ type: 'reload', activationStart: 0, workerStart: 0,
-        responseStatus: 200, transferSize: 1300, encodedBodySize: 1000 }],
-    },
-  };
-  const page = evaluationPage(async (inspect, mode) => runInNewContext(`(${inspect.toString()})(mode)`, {
-    window: scope, mode,
-  }));
-  const profile = { profileId: 'profile', targetId: 'target', page };
-  const result = await observeMuse(profile, 'document-only');
-  assert.equal(JSON.stringify(result), JSON.stringify({ status: 'unavailable', document: {
-    startedAtMs: 100, observedAtMs: 150, networkNavigation: true,
-  } }));
-  assert.deepEqual(await observeMuse({ ...profile, page: { mainFrame: () => ({}) } }), unavailable);
+test('evaluation failure returns unknown login', async () => {
+  const result = await observeMuse(profile(async () => { throw new Error('private error'); }));
+  assert.deepEqual(result, unknownLogin);
 });

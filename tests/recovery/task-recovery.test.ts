@@ -8,7 +8,7 @@ import type { BrowserSessionOptions, ProfileSdk } from '../../src/browser/sessio
 import { compileAccountAccess, type AccountAccess } from '../../src/config/account-access.ts';
 import { openBridgeStore } from '../../src/database/bridge-store.ts';
 import type { Principal, TelegramPrincipal } from '../../src/database/conversation-routes.ts';
-import { observeMuse, type MuseEvaluationRealm, type MuseWindow } from '../../src/muse/muse-identity.ts';
+import { observeMuse, type MuseEvaluationPage, type MuseWindow } from '../../src/muse/muse-session.ts';
 import { planTaskRecovery } from '../../src/recovery/task-recovery.ts';
 
 const profileId = 'fixture-profile';
@@ -44,56 +44,44 @@ function persistTask(store: Store, principal: Principal = topicOwner) {
   });
 }
 
-function museDocument(viewerId: string, timing?: {
-  startedAtMs: number; observedAtMs: number; type?: 'navigate' | 'back_forward'; transferSize?: number;
-}): MuseWindow {
+function museDocument(isAuthenticated: boolean | null = true, editorReady = true): MuseWindow {
+  const props = isAuthenticated === null ? {} : { isAuthenticated };
   const rows = [
     '0:{"t":{"t":{"c":"$Q1"}}}',
     '1:[["route",{"d":{"r":["$","div",null,{"children":[null,"$L2"]}]}}]]',
     '2:[null,null,"$L3"]',
-    `3:["$","$L4",null,${JSON.stringify({ isAuthenticated: true, viewerId })}]`,
+    `3:["$","$L4",null,${JSON.stringify(props)}]`,
     '4:I[42,[],"$5"]',
     '5:"AuthContextProvider"',
   ].join('\n') + '\n';
   return {
     get top() { return this; },
     location: { origin: 'https://muse.ai' },
-    ...(timing && { performance: {
-      timeOrigin: timing.startedAtMs,
-      now: () => timing.observedAtMs - timing.startedAtMs,
-      getEntriesByType: () => [{
-        type: timing.type ?? 'navigate', activationStart: 0, workerStart: 0,
-        responseStatus: 200, transferSize: timing.transferSize ?? 1300, encodedBodySize: 1000,
-      }],
-    } }),
     document: {
       scripts: [{ textContent: `self.__next_f.push(${JSON.stringify([1, rows])});`, hasAttribute: () => false }],
-      querySelectorAll: () => [{
+      querySelectorAll: () => editorReady ? [{
         value: '', readOnly: false, matches: selector => selector === ':enabled', closest: () => null,
         checkVisibility: () => true, getBoundingClientRect: () => ({ width: 100, height: 20 }),
-      }],
+      }] : [],
     },
   };
 }
 
-type EvaluationPage = Parameters<typeof observeMuse>[0]['page'];
-
-function browserFixture({ sessionAccountId = museAccountId, readDocument = () => museDocument(sessionAccountId) }: {
+function browserFixture({ sessionAccountId = museAccountId, readDocument = () => museDocument() }: {
   sessionAccountId?: string;
   readDocument?: () => MuseWindow | Promise<MuseWindow>;
 } = {}) {
   const requestedProfiles: string[] = [];
   const alerts: unknown[] = [];
-  const realm: MuseEvaluationRealm = {
+  const page: MuseEvaluationPage = {
     async evaluate(inspect, mode) { return inspect(mode, await readDocument()); },
   };
-  const page: EvaluationPage = { mainFrame: () => ({ isolatedRealm: () => realm }) };
-  const sdk: ProfileSdk<EvaluationPage> = {
+  const sdk: ProfileSdk<MuseEvaluationPage> = {
     authenticate: async () => 'authenticated',
     hasExactProfile: async requestedProfileId => requestedProfileId === profileId,
     openProfilePage: async () => assert.fail('Existing profile page should be reused'),
   };
-  const processControl: BrowserSessionOptions<EvaluationPage>['processControl'] = {
+  const processControl: BrowserSessionOptions<MuseEvaluationPage>['processControl'] = {
     async observe(_location, requestedProfileId) {
       requestedProfiles.push(requestedProfileId);
       return {
@@ -126,7 +114,7 @@ test('manual pause during recovery’s second Muse read blocks recovery before t
         secondRead.resolve();
         await releaseRead.promise;
       }
-      return museDocument(museAccountId, { startedAtMs: 100, observedAtMs: 200 });
+      return museDocument();
     },
   });
   const recovery = planTaskRecovery({ browser, store: {
@@ -138,53 +126,36 @@ test('manual pause during recovery’s second Muse read blocks recovery before t
   } }, { principal: topicOwner, taskId });
 
   await secondRead.promise;
-  await browser.pauseForManualLogin(profileId);
+  const paused = browser.pauseForManualLogin(profileId);
+  const resumed = browser.resumeAfterManualLogin(profileId);
   releaseRead.resolve();
+  await paused;
+  assert.equal((await resumed).status, 'ready');
   assert.deepEqual(await recovery, { status: 'blocked', reason: 'manual-login-paused' });
   assert.equal(snapshotReads, 0);
 });
 
-test('manual login blocks recovery on the old Flight document even with its editor ready', async context => {
+test('recovery after manual login requires current Muse login and editor on the existing page', async context => {
   using store = openBridgeStore(databasePath(context), access);
   persistTask(store);
   store.bindThread(topicOwner, conversationId, 'original-thread');
-  const { browser, alerts } = browserFixture({
-    readDocument: () => museDocument(museAccountId, { startedAtMs: 100, observedAtMs: 200 }),
-  });
+  let document = museDocument(false);
+  const { browser, alerts } = browserFixture({ readDocument: () => document });
   const recover = () => planTaskRecovery({ store, browser }, { principal: topicOwner, taskId });
-  assert.equal((await recover()).status, 'ready');
-  await browser.pauseForManualLogin(profileId);
-  assert.equal((await recover()).status, 'blocked');
-  assert.deepEqual(await browser.resumeAfterManualLogin(profileId), { status: 'blocked', reason: 'account-unverified' });
-  assert.deepEqual(await recover(), { status: 'blocked', reason: 'account-unverified' });
-  assert.ok(alerts.length > 0);
-  assert.ok(alerts.every(alert => JSON.stringify(alert) === JSON.stringify({ profileId, reason: 'account-unverified' })));
-});
-
-test('manual login permits recovery only with a fresh document for the fixed account', async context => {
-  using store = openBridgeStore(databasePath(context), access);
-  persistTask(store);
-  store.bindThread(topicOwner, conversationId, 'original-thread');
-  let document = museDocument(museAccountId, { startedAtMs: 100, observedAtMs: 200 });
-  const { browser } = browserFixture({ readDocument: () => document });
-  await browser.pauseForManualLogin(profileId);
-  // The owner finished login in this document before resuming automation.
-  document = museDocument(museAccountId, { startedAtMs: 210, observedAtMs: 240 });
+  assert.deepEqual(await recover(), { status: 'blocked', reason: 'muse-login-required' });
+  assert.deepEqual(alerts, [{ profileId, reason: 'muse-login-required' }]);
+  document = museDocument(null);
+  assert.deepEqual(await recover(), { status: 'blocked', reason: 'manual-login-paused' });
+  assert.deepEqual(await browser.resumeAfterManualLogin(profileId), { status: 'blocked', reason: 'muse-login-unknown' });
+  document = museDocument(true, false);
+  assert.deepEqual(await browser.resumeAfterManualLogin(profileId), { status: 'blocked', reason: 'editor-not-ready' });
+  document = museDocument();
   assert.equal((await browser.resumeAfterManualLogin(profileId)).status, 'ready');
-  document = museDocument('999', { startedAtMs: 250, observedAtMs: 300 });
-  assert.deepEqual(await browser.ensureReady(profileId), { status: 'blocked', reason: 'account-mismatch' });
-  document = museDocument(museAccountId);
-  assert.deepEqual(await browser.ensureReady(profileId), { status: 'blocked', reason: 'account-unverified' });
-  document = museDocument(museAccountId, { startedAtMs: 310, observedAtMs: 340, type: 'back_forward' });
-  assert.deepEqual(await browser.ensureReady(profileId), { status: 'blocked', reason: 'account-unverified' });
-  document = museDocument(museAccountId, { startedAtMs: 350, observedAtMs: 370, transferSize: 0 });
-  assert.deepEqual(await browser.ensureReady(profileId), { status: 'blocked', reason: 'account-unverified' });
-  document = museDocument('', { startedAtMs: 375, observedAtMs: 390 });
-  assert.deepEqual(await browser.ensureReady(profileId), { status: 'blocked', reason: 'account-unverified' });
-  document = museDocument(museAccountId, { startedAtMs: 400, observedAtMs: 450 });
-  assert.equal((await planTaskRecovery({ store, browser }, { principal: topicOwner, taskId })).status, 'ready');
-  document = museDocument(museAccountId, { startedAtMs: 100, observedAtMs: 460 });
-  assert.deepEqual(await browser.ensureReady(profileId), { status: 'blocked', reason: 'account-unverified' });
+  const recovery = await recover();
+  assert.equal(recovery.status, 'ready');
+  assert.equal(recovery.route.profileId, profileId);
+  assert.equal(recovery.route.museAccountId, museAccountId);
+  assert.deepEqual(recovery.route.navigation, { kind: 'side', binding: 'permanent', museThreadId: 'original-thread' });
 });
 
 test('recovers a permanent topic after reopen with the original destination, checkpoint and unresolved prompt', async context => {
@@ -249,7 +220,7 @@ test('returns one recovery snapshot when another worker claims a prompt and adva
   const { browser } = browserFixture({
     readDocument() {
       writeOnAuthorization = true;
-      return museDocument(museAccountId);
+      return museDocument();
     },
   });
 
@@ -307,16 +278,15 @@ test('holds a pending side route before browser readiness with no main fallback'
   assert.deepEqual(store.getAction(topicOwner, claim.action.actionId), claim.action);
 });
 
-test('recovers main only when the ready profile also proves the persisted Muse account', async context => {
+test('recovers main only with the matching internal route binding', async context => {
   using store = openBridgeStore(databasePath(context), access);
   const principal: TelegramPrincipal = { ...topicOwner, location: { kind: 'main' } };
   persistTask(store, principal);
-  const { browser } = browserFixture({ sessionAccountId: '802' });
-
-  assert.equal((await browser.ensureReady(profileId)).status, 'ready');
+  const { browser, requestedProfiles } = browserFixture({ sessionAccountId: '802' });
   assert.deepEqual(await planTaskRecovery({ store, browser }, { principal, taskId }), {
-    status: 'blocked', reason: 'account-mismatch',
+    status: 'blocked', reason: 'route-binding-mismatch',
   });
+  assert.deepEqual(requestedProfiles, []);
   const recovery = await planTaskRecovery({ store, browser: browserFixture().browser }, { principal, taskId });
   assert.equal(recovery.status, 'ready');
   assert.deepEqual(recovery.route.navigation, { kind: 'main' });
@@ -334,7 +304,7 @@ test('rechecks route authorization if the account binding is revoked during read
   const { browser } = browserFixture({
     readDocument() {
       isAuthorized = false;
-      return museDocument(museAccountId);
+      return museDocument();
     },
   });
 
@@ -359,7 +329,7 @@ test('holds a changed permanent thread even when both route reads are authorized
           .run('replacement-thread', conversationId);
         changed = true;
       }
-      return museDocument(museAccountId);
+      return museDocument();
     },
   });
 
@@ -368,7 +338,7 @@ test('holds a changed permanent thread even when both route reads are authorized
   });
 });
 
-test('a changed account on the same target supersedes a shared readiness check during recovery', async context => {
+test('logout on the same target supersedes a shared readiness check during recovery', async context => {
   using store = openBridgeStore(databasePath(context), access);
   persistTask(store);
   store.bindThread(topicOwner, conversationId, 'original-thread');
@@ -376,17 +346,18 @@ test('a changed account on the same target supersedes a shared readiness check d
   const { browser } = browserFixture({
     readDocument() {
       observations += 1;
-      return museDocument(observations === 1 ? museAccountId : '802');
+      return museDocument(observations === 1);
     },
   });
   const concurrent = browser.ensureReady(profileId);
   const recovery = planTaskRecovery({ store, browser }, { principal: topicOwner, taskId });
   assert.equal((await concurrent).status, 'ready');
-  assert.deepEqual(await recovery, { status: 'blocked', reason: 'account-mismatch' });
+  assert.deepEqual(await recovery, { status: 'blocked', reason: 'muse-login-required' });
+  assert.deepEqual(await browser.ensureReady(profileId), { status: 'blocked', reason: 'manual-login-paused' });
   assert.equal(observations, 2);
 });
 
-test('fails closed when identity becomes unavailable after session readiness', async context => {
+test('fails closed when login becomes unknown after session readiness', async context => {
   using store = openBridgeStore(databasePath(context), access);
   persistTask(store);
   store.bindThread(topicOwner, conversationId, 'original-thread');
@@ -395,11 +366,11 @@ test('fails closed when identity becomes unavailable after session readiness', a
     readDocument() {
       if (hasObserved) throw new Error('Evaluation interrupted');
       hasObserved = true;
-      return museDocument(museAccountId);
+      return museDocument();
     },
   });
 
   assert.deepEqual(await planTaskRecovery({ store, browser }, { principal: topicOwner, taskId }), {
-    status: 'blocked', reason: 'account-unverified',
+    status: 'blocked', reason: 'muse-login-unknown',
   });
 });

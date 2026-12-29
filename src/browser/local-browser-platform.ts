@@ -50,8 +50,8 @@ export interface LocalBrowserOptions<Page> {
   profileIds: readonly string[];
   platform: LocalBrowserPlatform<Page>;
   /**
-   * Verify the exact profile's trusted Muse account identity (F01) and editor readiness before
-   * returning a synchronous, live draft-safety predicate. Return undefined if identity or readiness
+   * Verify the exact profile's Muse login (F01) and editor readiness before
+   * returning a synchronous, live draft-safety predicate. Return undefined if login or readiness
    * is unproven. Check stillCurrent before using the page, including after awaits. Never read draft
    * text or chat history here. The session controller repeats its own checks before use.
    */
