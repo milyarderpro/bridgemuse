@@ -1,6 +1,6 @@
 # BridgeMuse · Buku kerja riset Devo
 
-**28 Desember 2026 · Fase 9/9 — riset kelayakan selesai.** Baca [evaluasi akhir](spikes/006-final/README.md) dan [blueprint](../docs/BLUEPRINT.md). Lihat [konteks proyek](../docs/CONTEXT.md) untuk mandat dan penunjuk progres aktif.
+**28 Desember 2026 · Fase 9/9 — riset kelayakan selesai.** Baca [evaluasi akhir](spikes/006-final/README.md) dan [spesifikasi produk](../docs/PRD.md). Lihat [konteks proyek](../docs/CONTEXT.md) untuk mandat dan penunjuk progres aktif.
 
 ## Titik lanjut
 

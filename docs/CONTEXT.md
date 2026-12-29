@@ -1,43 +1,54 @@
-# BridgeMuse — konteks proyek
+# BridgeMuse · v0.1 — Chat teks pribadi
 
-**R25 · Tahap A selesai pada `refactor/phase-a`, 29 Desember 2026.** Dari `/home/admin/Workspace/Projects/bridgemuse`, `npm run open-profile -- 01` membuka profil 1Browser `01` melalui jalur `BrowserSession` yang sama dengan recovery. Profil tepat, satu jendela/tab, login dan editor Muse siap serta penutupan normal terverifikasi. Pemilik tetap memastikan akun Muse yang benar. [Tracker Tahap A](TAHAP_A_PARTIAL_REWRITE.md) menyimpan bukti dan batas penerimaan; [M1](milestones/M1.md) (`milestone-m1`) tetap baseline produk. `main` tidak diubah; tidak ada integrasi percakapan, M2, multiakun, merge, rilis atau deployment. Tahap lanjut menunggu keputusan pemilik.
+**Rencana disetujui · 0/3 slice diterima · development belum dimulai.** 29 Desember 2026, WIB. Fondasi M1 + Tahap A sudah di `main` (`597b7b1`). Pembukaan profil `01` terbukti; percakapan Telegram ↔ Muse belum terbukti di aplikasi.
 
-Gunakan [Blueprint R25](BLUEPRINT.md) untuk konsep, [PRD](PRD.md) untuk kebutuhan, [rencana](MVP_IMPLEMENTATION_PLAN.md) untuk urutan dan [buku riset](../research/README.md) untuk bukti terdahulu. Riset kelayakan selesai; tidak perlu bot riset tambahan. Baseline dokumentasi `a43f3b7` dibuka 28 Desember 2026. Git mengikuti [AGENTS §14](../AGENTS.md), bukan izin publikasi atau deployment.
+**Mulai di sini.** Dokumen ini satu-satunya roadmap dan catatan progres. [PRD](PRD.md) menetapkan perilaku produk. [Riwayat](HISTORY.md) menyimpan keputusan dan bukti lama. [Aturan kerja](../AGENTS.md) berlaku untuk kontributor.
 
-**Untuk integrasi percakapan nyata setelah Tahap A, bukan observasi M1 yang kini diizinkan:** izin tetap pengujian integrasi BridgeMuse di akun/profil Muse proyek berlaku sejak 28 Desember 2026. Devo saja menangani sesi nyata, profil M1 pada Xfce `:90`, chat sintetis berbahasa Inggris. Jangan ganggu sesi lain, ganti login atau buka chat pribadi. Pemilik menangani verifikasi manual bila diminta platform. Tidak ada izin biaya baru, perubahan konsep atau deployment. Muse4AI tetap terpisah.
+## Hasil yang dituju
 
-**Penamaan:** BridgeMuse untuk produk; `bridgemuse` untuk repo, paket, CLI dan MCP; `bridgemuse.service`, `bridgemuse.db`, awalan `BRIDGEMUSE_`. Bot: BridgeMuse + nama akun. Jangan ubah nama sistem Virtual-Desktop.
+Pemilik mengetik di **General bot privat → main chat Muse → General bot yang sama**. Bisa bertanya lagi tanpa memilih akun atau mengoperasikan browser setiap kali. Satu pemilik, satu bot, profil `01`, satu jendela, satu tab, satu permintaan aktif. Login manual.
 
-## Batas penyimpanan proyek
+## Urutan dan progres
 
-Gunakan `/home/admin/Workspace/Projects/bridgemuse/` sebagai satu-satunya root kerja proyek, termasuk untuk OpenCode. Simpan kode, tes, dokumentasi, riset dan artefak proyek di subfolder sesuai fungsi. Jangan menyebar file ke home, root Workspace, folder agen atau proyek lain. Pisahkan data runtime dari kode dan Git. Jangan campur pekerjaan lama, Muse4AI, profil browser atau kredensial dengan source MVP. Jangan pindahkan, hapus atau arsipkan pekerjaan lama tanpa izin pemilik.
+| Slice | Lulus ketika | Status |
+|---|---|---|
+| VS1 · Pesan pertama | Teks uji diterima Muse satu kali dan balasan baru yang sesuai sampai ke General pemilik. Membuka browser atau menekan Send saja belum lulus. | Berikutnya · menunggu mandat |
+| VS2 · Percakapan berlanjut | Pertanyaan lanjutan memakai konteks yang sama. Pesan berurutan tidak tertukar, menggandakan balasan atau membuka tab lain. | Belum dimulai |
+| VS3 · Pemakaian harian | Setelah restart, rute tetap benar. Logout dan koneksi putus ditangani tanpa kirim ganda. Pemilik tahu cara mulai, berhenti dan memulihkan layanan. | Belum dimulai |
 
-## Lingkungan lokal
+### VS1 · Hubungkan alur pertama
 
-Node 24.24.0 tersedia di `.tools/node24/bin/node` lokal. Gunakan `export PATH="$PWD/.tools/node24/bin:$PATH"` dari root proyek, tanpa mengubah Node sistem. Referensi [uji M1](../research/spikes/003-windows/live-launch-smoke.mjs) memakai data `storage/private/`; jangan dijalankan pada Tahap A. `npm ci --ignore-scripts --allow-remote=root` untuk npm 12 (satu arsip resmi SDK 0.2.0 pada revisi `51f5c54f0ed522be0eaa9af3a39e5a70b27f6973`, integritas di lockfile). Jangan mengubah kebijakan npm global. `npm run typecheck` memeriksa TypeScript strict. `npm test` hanya mencari `tests/**/*.test.ts`; selama iterasi pilih file/kasus terdampak sesuai AGENTS §9. `compileAccountAccess` di `src/config/account-access.ts` menerima konfigurasi tepercaya, bukan identitas dari isi pesan; izin profil bukan izin membaca percakapan.
+1. Terima hanya teks pemilik dari bot dan General yang dikonfigurasi. Tolak pengirim atau rute lain sebelum membuka Muse. Jangan teruskan perintah lokal sebagai prompt.
+2. Gunakan `BrowserSession` yang sudah ada. Pastikan main chat yang dituju, sesi login dan editor siap. Bila ada draf atau tujuan meragukan, tahan. Catat klaim sebelum kirim, cocokkan pesan keluar dan balasan pada giliran itu, bukan sekadar teks terakhir.
+3. Kembalikan teks asli secara utuh dan berurutan. Bedakan jawaban selesai dari progres, pertanyaan dan hasil tak didukung. Jangan mengarang jawaban. Bila konfirmasi hilang, periksa hasil tindakan asal; jangan kirim ulang otomatis.
 
-## Penyimpanan dan pemulihan
+**Acuan:** PRD P01, P02, P03, bagian General T01.1, teks T03.1–T03.3, R02 dan R03.4. Gunakan [riset sesi](../research/spikes/001-session/README.md) dan [pencerminan](../research/spikes/005-mirror/README.md) hanya bila diperlukan. Jangan mengulang eksperimen kelayakan.
 
-Mulai dari `openBridgeStore` di `src/database/bridge-store.ts`. Rute dan asal tugas tidak diturunkan dari judul. `claimAction` mengembalikan pemenang atau catatan yang ada; commit SQLite selesai sebelum efek luar. Setelah restart, `reconcileAction` hanya menerima bukti dari adapter tepercaya setelah eksekutor lama berhenti. `retryDelivery` eksplisit hanya setelah kegagalan definitif pada nomor percobaan yang sesuai. Kegagalan jaringan tanpa tanda terima bukan bukti bahwa pengiriman gagal. `recordTaskCheckpoint` memakai revisi terakhir yang dibaca; konflik berarti baca ulang, bukan paksa timpa.
+### VS2 · Uji kelanjutan
 
-## Baseline riset yang terbukti
+Uji pertanyaan kedua yang bergantung pada jawaban pertama. Jika masih sibuk, beri tahu pemilik tanpa memulai kiriman paralel. Update Telegram yang sama tidak membuat pekerjaan kedua. Acuan: P03, T03, R01.3, R03.4.
 
-Rujuk [launcher 003](../research/spikes/003-windows/launch-m1.cjs) di checkout aktif. Lokasi utama: `/home/admin/Workspace/Projects/bridgemuse/research/spikes/`. Gunakan mekanisme yang sudah terbukti untuk satu proses/jendela/tab M1 pada Xfce `:90`, pemilihan profil sekali, dan penutupan hanya picker startup yang sudah diidentifikasi. Gunakan bukti yang masih berlaku, tanpa memutar ulang eksperimen. Bandingkan titik pertama yang berbeda bila integrasi gagal. Catat alasan perubahan. Tahap A hanya memakai tes lokal positif dan negatif. Validasi nyata untuk penerimaan operasional menunggu mandat terpisah. Larangan menutup halaman asing, mengulang efek ambigu, membaca draf/chat pribadi, atau menghapus lock tetap berlaku.
+### VS3 · Uji pemulihan
 
-**Riwayat diagnosis M1 (bukan instruksi uji ulang):** sebelum penerimaan M1, jalur aplikasi menghasilkan `surface-unsafe` lalu `open-uncertain`. Perbandingan ulang launcher 003 tanpa perubahan sumber mencetak audit M1 **sebelum** navigasi ke Muse dan sebelum picker ditutup; lalu gagal tanpa penanda tahap. Itu tidak membuktikan dua jendela kerja atau kegagalan navigasi. Keluaran yang ada hanya membuktikan `openProfilePage` berhasil mengembalikan halaman dan audit pra-navigasi melihat picker serta satu jendela baru. Diagnostik bertahap mengonfirmasi SDK membuka tepat satu page + satu jendela kerja, tetapi `page.url()` awal adalah `chrome://new-tab-page/`, bukan `chrome://newtab/` seperti whitelist lama. Akibatnya navigasi Muse dilewati dan editor timeout; ini bukan bukti halaman ganda. Perbaikan kecil pada probe: izinkan URL awal itu secara persis. Probe riset bertahap membuktikan Muse origin dan editor siap, tetapi `Target.closeTarget` melapor sukses sementara picker dan jendela X11 tetap terlihat (dua jendela final). Probe terarah berikutnya mengikuti riset 003: `WM_DELETE_WINDOW` ke picker yang sudah terbukti saat startup lewat PID X11 dan ID jendela, tanpa menyentuh halaman kerja. Audit akhir: **satu jendela X11, satu page Muse, editor siap**, tutup normal dan direktori bebas. Jalur aplikasi sendiri belum lulus setelah izin sempit terhadap companion target bawaan diterapkan: `open-uncertain` sebelum navigasi. Review independen menunjukkan kandidat di `LocalBrowserInventory.read()` (terutama `Browser.getWindowForTarget` untuk page kerja, kestabilan snapshot, atau kecocokan URL/target raw vs Puppeteer); penyebab live **belum dibuktikan**. Hipotesis iframe tanpa `parentFrameId` hanya reproduksi sintetis; probe live terakhir justru mencatat `parentFrameId` ada, sehingga itu bukan bukti penyebab kasus live. Diagnostik tersanitasi kemudian membuktikan predikat penolakan: `LocalBrowserInventory.read()` mendapat 2 jendela, WindowID kerja valid, tetapi `verifyTargets` false karena omnibox UI bawaan juga memakai URL persis `chrome://omnibox-popup.top-chrome/omnibox_popup_aim.html`; izin untuk path itu diuji RED→GREEN tanpa wildcard. Jalur aplikasi live sesudahnya lulus `ready` dua kali (buka lalu pakai ulang), 1 halaman/jendela kerja Muse dengan identitas akun cocok. Penutupan opt-in awal ditahan karena guard hanya menerima raw target tipe page, sementara final juga punya satu tab dan dua browser_ui omnibox yang sudah terverifikasi. Guard sempit diperbaiki RED→GREEN; uji live berikutnya menutup generasi secara normal, lock bebas. Pada tahap itu review independen M1-T03 masih berlangsung dan statusnya belum Done; keputusan akhir tercatat di bawah. Paket terpasang `@1browser/sdk` v0.2.0 dan sumbernya cocok dengan revisi riset `51f5c54f0ed522be0eaa9af3a39e5a70b27f6973`. Jangan mengklaim baseline masih lulus pada state saat ini atau mengulang open pada hasil ambigu. Browser uji telah ditutup secara normal setelah audit, direktori bebas dan tidak ada lock. Pada saat diagnosis, M1-T03 ditahan sambil membandingkan state/urutan secara read-only dan memvalidasi solusi minimum pada sampel terisolasi sebelum uji live berikutnya. Beberapa revisi launcher yang hanya lulus tes sintetis tidak cukup untuk penerimaan. Diagnosis read-only: `Default/Preferences` mencatat `profile.exit_type = Crashed`, tetapi berkas `Default/Sessions/` terakhir berubah sekitar 18:20 pada 28 Desember 2026, sebelum beberapa uji riset 003 yang lulus; jadi **jangan menganggap status itu penyebab regresi**. README riset 001 mencatat paket browser 156.0.0.22-1, sama dengan versi terpasang; tidak ada bukti upgrade browser sebagai penyebab. SDK terpasang dan checkout riset sama-sama 0.2.0, Puppeteer sama-sama 25.3.0, dan `src` SDK identik. Jangan menghapus/mengarsip sesi/profil atau mengulang pembukaan live demi diagnosis tanpa hipotesis dan uji terarah.
+Periksa restart dan kegagalan dengan simulasi terarah. Pertahankan hasil yang belum terkirim; kegagalan Telegram bukan alasan membuat jawaban Muse baru. Status sesi tidak jelas menahan tindakan. Data login awal halaman belum membuktikan perubahan tanpa navigasi. Acuan: R02.3, R03, R04.1–R04.2 untuk satu profil. Catat prosedur operasi di sini saat tersedia.
 
-## Keputusan penerimaan M1 — 29 Desember 2026
+**Rilis internal:** terima setelah alur teks nyata dan kasus gangguan terkait lulus. Catat hasil, batas dan commit di bagian slice yang berubah. Tidak ada syarat multiakun, topik, file atau MCP untuk v0.1. Rilis bukan izin deployment.
 
-M1-T03 diterima Devo setelah tes live aplikasi **buka → `ready` → reuse `ready` → satu page/jendela Muse → guarded close uji → lock bebas** pada revisi kode terbaru. Identitas akun/editor cocok; tes browser, identitas Muse, dan recovery terdampak 96/96 serta typecheck strict lulus. Review independen koreksi F01 pembukaan langsung tidak menemukan blocker; tes negatif mencakup akun berubah saat picker ditutup, konfirmasi close hilang, target/jendela asing, dan metadata companion eksplisit asing. Temuan riset 003 tetap baseline, bukan alasan mengulang efek ambigu. Close seluruh browser nonaktif default dan dipakai hanya pada smoke eksklusif tanpa chat. Predikat draf pada smoke tidak membuktikan aman untuk close operasional; jangan memakai smoke sebagai izin menutup browser yang mungkin memiliki draf. Isolasi multiakun dan race raw target tetap cakupan M5/M6. Bukti ini hanya berlaku untuk implementasi yang diuji.
+## Backlog · urutan bisa berubah
 
-## Keputusan teknis · 29 Desember 2026
+| Kandidat | Manfaat | PRD utama |
+|---|---|---|
+| v0.2 | Main dan side chat melalui topik pribadi | T01–T02, P02 |
+| v0.3 | Kirim dan terima file serta media | T05, R03 |
+| v0.4 | Jawab pertanyaan dan pilihan native | T04 |
+| v0.5 | Delegasi Hermes melalui MCP | H01–H02, T05.6–T05.8 |
+| v0.6 | Beberapa akun dan bot tetap | P01, H03 |
+| v0.7 | Pekerjaan serentak dan kapasitas bersama | H03, R01–R02 |
+| v1.0 | Penerimaan gabungan dan stabilitas operasi | Seluruh PRD termasuk R04.3 |
 
-Sederhanakan hanya fondasi M1: pengendalian 1Browser, status sesi dan pemulihan yang terdampak. Pertahankan konfigurasi, SQLite, hak akses, klaim antiduplikasi, desain produk dan teknologi. [Rencana mandiri](TAHAP_A_PARTIAL_REWRITE.md) · [Aturan kerja](../AGENTS.md).
+## Titik masuk teknis
 
-## Catatan konsep awal — historis, bukan perluasan MVP
-
-- Pemilik ingin ngobrol langsung dengan Muse AI lewat bot Telegram proyek.
-- Rencana lanjutan: web app BridgeMuse yang bisa diakses lewat Tailscale tanpa masuk XRDP untuk pemakaian sehari-hari. Belum ada implementasi web app atau perubahan jaringan.
-- Hermes boleh memberi Muse tugas, bukan sebaliknya. Muse hanya pekerja.
-- Bot pribadi Devo terpisah dari bot proyek Muse.
-- Pertimbangkan API atau automasi yang diizinkan dan VPS 24 jam. Pada saat arahan awal, arsitektur belum diputuskan.
+- Dari root `bridgemuse`, gunakan `export PATH="$PWD/.tools/node24/bin:$PATH"` (Node 24.24.0). Typecheck: `npm run typecheck`. Instalasi bila diperlukan saja: `npm ci --ignore-scripts --allow-remote=root` (npm 12). Jangan ubah konfigurasi global.
+- `npm run open-profile -- 01` adalah launcher, bukan bot. CLI dan recovery memakai [jalur sesi yang sama](../src/browser/browser-session.ts). Jangan menjalankan pengendali kedua. Gunakan Xfce `:90` dan binding privat. `01` nama profil; M1 nama fondasi.
+- [Akses](../src/config/account-access.ts) dari konfigurasi tepercaya. [SQLite](../src/database/bridge-store.ts): `openBridgeStore`, `claimAction` sebelum efek luar, `reconcileAction` setelah pelaksana lama berhenti, `retryDelivery` hanya untuk kegagalan pasti. Konflik revisi: baca ulang.
+- **Batas akses:** hanya Devo menangani sesi nyata dalam mandat integrasi. Gunakan teks sintetis bahasa Inggris pada profil proyek. Jangan membuka riwayat pribadi, mengubah login atau mengganggu sesi lain. Sebelum uji nyata pastikan bot, tujuan uji dan akses yang diizinkan tersedia; bila belum, lanjutkan bagian lokal dan tandai integrasi belum terbukti. Tanpa rahasia di chat, biaya baru, perubahan keamanan atau deployment.

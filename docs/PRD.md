@@ -1,10 +1,8 @@
-# BridgeMuse — PRD MVP
+# BridgeMuse · Spesifikasi produk
 
-**2.1.3 · 29 Desember 2026 · F01/R25: status login Muse, bukan identitas akun native.**
+**R26 · 29 Desember 2026** — Visi, keputusan desain dan kriteria penerimaan. [Cakupan rilis dan progres](CONTEXT.md) · [Riwayat keputusan](HISTORY.md) · [Riset](../research/README.md)
 
-[Blueprint R25](BLUEPRINT.md) · [Rencana dan matriks penerimaan](MVP_IMPLEMENTATION_PLAN.md) · [Batas bukti riset](../research/README.md)
-
-> Kriteria ini bukan bukti kelulusan atau izin eksekusi. Mandat dan progres mengacu ke [konteks proyek](CONTEXT.md).
+**Cara membaca:** spesifikasi ini mencakup produk lengkap, bukan daftar prasyarat rilis pertama. Hanya perilaku yang dipakai alur rilis aktif yang masuk lingkupnya. Izin akses, kepemilikan rute, perlindungan draf dan pencegahan aksi ganda tetap berlaku sejak penggunaan pertama. ID kebutuhan tetap sama.
 
 ## 1. Pengalaman yang ingin dicapai
 
@@ -26,16 +24,14 @@ Jika B selesai dulu, X dapat menilai hasil B tanpa menunggu A. Jika A/X2 bertany
 
 - **R01, R04, R18:** produk mandiri, SDK resmi 1Browser + Puppeteer Core. Satu jendela kerja dan satu tab Muse per profil aktif. Tanpa Electron, extension atau mode gabungan. Muse4AI bukan kode dasar maupun dependensi. Virtual-Desktop dan instalasi 1Browser tetap terpisah.
 - **R15–R17:** Telegram mencerminkan isi dan interaksi, bukan tampilan piksel atau laporan hasil. Topik menggantikan konsep satu chat aktif global. Satu layanan melayani semua bot pribadi, bukan bot Hermes/Devo. Tidak ada `/account`.
-- **R20 dikoreksi R21:** pertahankan prioritas pemilik, pemulihan, pemilihan profil agen, judul bersyarat, pengelolaan file dan deteksi perubahan UI. **Cabut** gagasan akses pemilik ke chat agen melalui Telegram, termasuk jika dipilih manual. R22 menetapkan nama BridgeMuse (`bridgemuse`).
-- **R23:** enam penyempurnaan F01–F06 disetujui untuk spesifikasi. Lihat skenario penerimaan pada matriks rencana. Tidak ada mandat memulai development.
-- **R14 dan R19:** hasil eksperimen tetap di `research/`. Tidak perlu bot khusus riset. Uji aplikasi bukan pengulangan seluruh eksplorasi.
-- **Di luar MVP:** login otomatis, pengaturan akun/proxy/fingerprint, pemantauan kuota khusus, asisten AI atau subagent buatan Bridge, alat terpisah untuk setiap jenis konten, dashboard web, bot admin, sistem publik atau billing. Tidak ada janji bebas checkpoint atau isolasi memori internal Muse.
-
-**Cara membaca:** ID lama dipertahankan sebagai kelompok. Setiap baris di bawah punya syarat lulus yang dapat diamati. Perilaku yang bergantung pada kemampuan layanan diberi kondisi; mekanisme teknis dan pilihan yang belum diputuskan tidak otomatis menjadi fitur wajib.
+- **R25:** pemilik bertanggung jawab atas akun di profil tetap. Jika pemilik login dengan akun lain pada profil yang benar, Bridge tidak mendeteksinya dan data dapat masuk ke akun tersebut.
+- **Desain teknis:** satu layanan modular TypeScript di Node 24, SQLite dan disk privat pada VPS. 1Browser SDK dengan `puppeteer-core`, berjendela pada Xfce `:90`. Satu adaptor Muse untuk navigasi, aksi, pengamatan dan hasil. Tidak perlu tab baru untuk monitoring. Nama teknis `bridgemuse`, `bridgemuse.db`, `bridgemuse.service`, awalan `BRIDGEMUSE_`.
+- **Kandidat, bukan kewajiban instalasi:** grammY dengan long polling, penjadwalan dalam proses, SDK MCP TypeScript melalui Streamable HTTP lokal, webhook bertanda tangan, systemd dan journal. Tidak ada penghapusan file otomatis tanpa kebijakan retensi yang disetujui.
+- **Di luar cakupan produk:** login otomatis, pengaturan akun/proxy/fingerprint, pemantauan kuota khusus, asisten AI atau subagent buatan Bridge, alat terpisah untuk setiap jenis konten, dashboard web, bot admin, sistem publik atau billing. Tidak ada janji bebas checkpoint atau isolasi memori internal Muse.
 
 ## 2. Siapa boleh melakukan apa
 
-Sumber: Blueprint §1–3, §8, R18 dan R21. “Pemohon” adalah pemilik lewat bot privat atau agen terautentikasi lewat MCP. “Giliran” adalah satu instruksi beserta rangkaian responsnya; satu percakapan bisa memuat banyak giliran.
+“Pemohon” adalah pemilik lewat bot privat atau agen terautentikasi lewat MCP. “Giliran” adalah satu instruksi beserta rangkaian responsnya; satu percakapan bisa memuat banyak giliran.
 
 | ID | Kontrak | Bukti penerimaan yang diperlukan |
 |---|---|---|
@@ -50,7 +46,7 @@ Sumber: Blueprint §1–3, §8, R18 dan R21. “Pemohon” adalah pemilik lewat 
 
 ## 3. Percakapan pribadi di Telegram
 
-Sumber: Blueprint §2, §4, §6. Perintah navigasi adalah kendali lokal; jangan mengirimnya sebagai prompt atau menyisipkannya ke balasan Muse.
+Perintah navigasi adalah kendali lokal; jangan mengirimnya sebagai prompt atau menyisipkannya ke balasan Muse.
 
 ### 3.1 Membuka dan melanjutkan
 
@@ -77,7 +73,7 @@ Sumber: Blueprint §2, §4, §6. Perintah navigasi adalah kendali lokal; jangan 
 
 ### 3.3 Media dua arah — berlaku juga untuk Hermes
 
-Sumber: Blueprint §1–2, §4 dan §6. Peminta dapat meminta apa pun yang didukung percakapan Muse lewat instruksi bebas. Contoh: minta gambar, lanjutkan menjadi video dalam chat yang sama, atau kirim dokumen untuk direvisi. Kualitas kreatif hasil Muse berbeda dari kewajiban Bridge mengambil dan mengantarkannya dengan benar.
+Peminta dapat meminta apa pun yang didukung percakapan Muse lewat instruksi bebas. Contoh: minta gambar, lanjutkan menjadi video dalam chat yang sama, atau kirim dokumen untuk direvisi. Kualitas kreatif hasil Muse berbeda dari kewajiban Bridge mengambil dan mengantarkannya dengan benar.
 
 | ID | Kontrak | Bukti penerimaan yang diperlukan |
 |---|---|---|
@@ -92,7 +88,7 @@ Sumber: Blueprint §1–2, §4 dan §6. Peminta dapat meminta apa pun yang diduk
 
 ## 4. Delegasi agen dan pembagian kapasitas
 
-Sumber: Blueprint §2–6. MCP dipakai untuk memberi instruksi dan mengambil hasil. Notifikasi otomatis adalah jalur utama untuk memberi tahu agen; pengecekan berdasarkan ID adalah cadangan, bukan rutinitas menunggu.
+MCP dipakai untuk memberi instruksi dan mengambil hasil. Notifikasi otomatis adalah jalur utama untuk memberi tahu agen; pengecekan berdasarkan ID adalah cadangan, bukan rutinitas menunggu.
 
 | ID | Kontrak | Bukti penerimaan yang diperlukan |
 |---|---|---|
@@ -110,7 +106,7 @@ Sumber: Blueprint §2–6. MCP dipakai untuk memberi instruksi dan mengambil has
 
 ## 5. Monitoring, gangguan dan operasi
 
-Sumber: Blueprint §3–6 dan §8. Bridge tidak menjalankan atau mengendalikan subagent Muse. Yang diamati adalah pesan, kontrol dan hasil pada percakapan yang dituju.
+Bridge tidak menjalankan atau mengendalikan subagent Muse. Yang diamati adalah pesan, kontrol dan hasil pada percakapan yang dituju.
 
 | ID | Kontrak | Bukti penerimaan yang diperlukan |
 |---|---|---|
@@ -138,8 +134,8 @@ Sumber: Blueprint §3–6 dan §8. Bridge tidak menjalankan atau mengendalikan s
 | Penanda akhir, batas paralel, jeda kunjungan dan pembatalan | Ukur per jenis pekerjaan dan profil. Tidak ada angka tetap atau asumsi semua tugas memakai subagent. |
 | Callback per tugas atau kelompok, mekanisme callback dan kesinambungan sesi Hermes | Pemberitahuan otomatis tetap target. Uji per tugas dahulu; jangan menunda pertanyaan demi kelompok. Pilihan pengelompokan dan penerimaan sesi pengganti masih terbuka. |
 | Retensi, penghapusan dan penanganan hasil melampaui batas kanal | Pertahankan hasil dan laporkan kendala. Perlu keputusan pemilik sebelum penghapusan, publikasi atau perubahan cara penyampaian. |
-| Ide Blueprint §9 | Reply lintas konteks untuk berpindah tujuan, perintah kirim ulang hasil di Telegram dan menu pemeriksaan khusus **belum disepakati**. Berbeda dari menjaga hubungan balasan, pengambilan hasil MCP dan pemulihan internal yang wajib. |
+| Ide di luar kesepakatan | Reply lintas konteks untuk berpindah tujuan, perintah kirim ulang hasil di Telegram dan menu pemeriksaan khusus **belum disepakati**. Berbeda dari menjaga hubungan balasan, pengambilan hasil MCP dan pemulihan internal yang wajib. |
 
 **Batas kemampuan media:** instruksi bebas mencakup permintaan pembuatan dan revisi konten. Contoh yang punya bukti di browser adalah teks → gambar dan tindak lanjut gambar → video. Video langsung dari teks, edit/extend video, mode khusus serta batas jumlah referensi dari aplikasi lain tidak otomatis dijanjikan. Apa pun hasil yang benar-benar diberikan Muse harus ditangani menurut T05.
 
-**Kapan MVP layak diterima?** Bukan saat satu bot berhasil menjawab. Kedua jalur harus terbukti, termasuk pekerjaan bersamaan, hasil tidak berurutan, isolasi, media, pilihan dan pemulihan. Skenario, batas izin, dan syarat bukti ada di [rencana implementasi](MVP_IMPLEMENTATION_PLAN.md). Integrasi yang belum bisa diuji tetap berstatus belum terbukti.
+**Penerimaan produk lengkap:** kedua kanal, operasi bersamaan, hasil tidak berurutan, isolasi, media, pilihan dan pemulihan harus terbukti. Integrasi yang belum diuji tetap berstatus belum terbukti. Ini bukan syarat untuk rilis teks pertama.

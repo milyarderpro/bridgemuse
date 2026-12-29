@@ -6,7 +6,7 @@ Berlaku untuk Devo, OpenCode dan kontributor di seluruh repo `bridgemuse`.
 
 **Syarat utama:** junior yang baru masuk harus bisa menemukan fitur, mengikuti input sampai hasil atau kegagalan, lalu menemukan tesnya tanpa penjelasan lisan. Kode yang berjalan tetapi sulit ditelusuri belum layak diterima.
 
-Sebelum bekerja, cocokkan root, mandat terbaru dan perubahan yang sudah ada. Baca [konteks](docs/CONTEXT.md), keputusan [Blueprint](docs/BLUEPRINT.md), ID [PRD](docs/PRD.md) serta paket dan skenario [rencana](docs/MVP_IMPLEMENTATION_PLAN.md) yang relevan. Jika keputusan bertentangan, jangan menebak atau memperluas cakupan. Aturan implementasi berikut hanya berlaku setelah ada mandat development.
+Cocokkan root, mandat dan status Git. Baca [rilis aktif](docs/CONTEXT.md), lalu hanya ID [PRD](docs/PRD.md) yang berlaku. Riwayat dan riset adalah referensi, bukan langkah wajib. Jangan memperluas mandat.
 
 ## 1. Struktur proyek
 
@@ -112,9 +112,9 @@ Nilai risiko dari dampaknya. Wajib satu reviewer independen bila ada risiko ting
 
 Selesai berarti alur aplikasi yang dijanjikan benar-benar bekerja, pengamanan dasar dan fungsi terkait tetap utuh, kode mudah dirawat, bukti serta batas dicatat dan perubahan terverifikasi disimpan sesuai §14. Keberhasilan lokal saja tidak menutup integrasi wajib. Jumlah tes atau lengkapnya mitigasi hipotetis bukan kriteria lulus.
 
-**Satu milestone aktif, satu dokumen.** Ikuti penunjuk di [CONTEXT](docs/CONTEXT.md). Hanya Devo memperbarui satu rencana sekaligus tracker yang ditunjuk `docs/CONTEXT.md`: [dokumen Tahap A](docs/TAHAP_A_PARTIAL_REWRITE.md) selama perombakan M1, `docs/milestones/Mx.md` untuk milestone MVP. Jangan mencatat progres Tahap A di M1 atau M2. “Siapkan roadmap Mx” berarti simpan breakdown, sampaikan ringkas lalu delegasikan langkah pertama yang siap dalam mandat development, kecuali diminta hanya merencanakan. “Lanjut Mx” meneruskan langkah terbuka, bukan memulai ulang. Jangan membuka milestone lain saat yang aktif belum ditutup.
+**Satu rilis aktif, satu tracker:** [CONTEXT](docs/CONTEXT.md). Kerjakan satu alur pengguna dari input sampai hasil nyata. Gunakan fondasi yang ada; tambah komponen hanya bila slice memerlukannya. Selesaikan kesenjangan pertama tanpa mengulang langkah yang masih terbukti. Jangan menyiapkan tracker atau infrastruktur rilis berikutnya.
 
-Petakan langkah ke hasil, task dan referensi. Devo perbarui status, jumlah diterima, bukti, kendala, langkah berikut dan waktu WIB ketika berubah. Laporkan hasil penting dan keputusan yang diperlukan secara singkat. Tutup setelah integrasi lulus; catat batas, keputusan serta checkpoint. Tetap dalam mandat.
+Devo memperbarui slice yang berubah: status, hasil, batas, kendala dan checkpoint. Dalam mandat rilis, lanjut ke slice berikutnya tanpa menunggu persetujuan rutin. Pisahkan integrasi nyata dari simulasi; berhenti pada batas izin.
 
 ## 13. Efisiensi waktu dan token
 
@@ -124,6 +124,6 @@ Gunakan satu jalur aplikasi untuk fungsi yang sama. Ambil mekanisme riset yang t
 
 ## 14. Git lokal — mandat tetap pemilik
 
-Devo menentukan detail teknis dan branch lokal sesuai scope; hanya Devo yang stage, commit dan memberi tag. Commit lokal otomatis saat roadmap tersimpan, setiap tahap diterima beserta tes dan progres, perbaikan/refactor terverifikasi, dokumentasi penting dan sebelum perubahan besar yang diizinkan. Gabung edit kecil per perubahan logis. Gunakan `type(scope): ringkasan`. Setelah review dan integrasi lulus, commit penutupan lalu buat tag lokal beranotasi `milestone-mX` (contoh `milestone-m1`); jangan pindahkan tag lama.
+Satu branch `release/vX.Y` per rilis saat development diizinkan. Hanya Devo yang stage, commit dan memberi tag. Commit roadmap, perubahan dokumentasi penting dan hasil stabil per kesatuan logis (`type(scope): ringkasan`). Setelah penerimaan dan merge yang diizinkan, tandai rilis dengan tag beranotasi `vX.Y.Z`. Jangan pindahkan tag lama.
 
 Periksa scope, perubahan lain, rahasia dan diff staged. Pilih path eksplisit; jangan masukkan kredensial, sesi, database runtime, percakapan atau file privat. Verifikasi hasil commit dan target tag. Jangan tandai pekerjaan parsial atau tes gagal sebagai selesai. Checkpoint parsial khusus harus diberi label jelas tanpa tag. Pemilik memberi izin tetap untuk push biasa ke remote proyek yang sudah terverifikasi tanpa konfirmasi ulang. Cek riwayat keluar, tujuan dan dampak otomatisasi; push hanya branch dan tag yang sesuai, lalu verifikasi ref remote. Jika tujuan belum ada atau konflik, jangan menebak atau memaksa. Publikasi, deployment (termasuk yang dipicu push), penghapusan data, penulisan ulang riwayat, force, reset hard dan rollback pekerjaan aktif tetap perlu izin terpisah.
