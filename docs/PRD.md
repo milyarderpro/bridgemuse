@@ -1,10 +1,10 @@
 # BridgeMuse — PRD MVP
 
-**Draf 2.1 untuk review pemilik · 28 Desember 2026**
+**2.1.1 · 29 Desember 2026 · Klarifikasi F01: gunakan kembali bukti sesi yang sah agar pemeriksaan tidak berulang tanpa manfaat.**
 
 [Blueprint R23](BLUEPRINT.md) · [Rencana dan matriks penerimaan](MVP_IMPLEMENTATION_PLAN.md) · [Batas bukti riset](../research/README.md)
 
-> **Status: perencanaan saja.** Dokumen ini menggantikan PRD v2.0, bukan persetujuan memulai atau melanjutkan development. Kriteria di sini adalah target, bukan laporan keberhasilan aplikasi.
+> Kriteria ini bukan bukti kelulusan atau izin eksekusi. Mandat dan progres mengacu ke [konteks proyek](CONTEXT.md).
 
 ## 1. Pengalaman yang ingin dicapai
 
@@ -41,7 +41,7 @@ Sumber: Blueprint §1–3, §8, R18 dan R21. “Pemohon” adalah pemilik lewat 
 |---|---|---|
 | P01.1 | Pemilik menyiapkan dan login manual pada satu profil per akun Muse. Bridge memakai sesi yang tersedia tanpa meminta sandi atau mengganti pengaturan. | Bedakan 1Browser sudah login, profil tepat, dan Muse siap. Jika hanya dua yang benar, jangan kirim. Buka ulang sesi valid tanpa langkah login harian. |
 | P01.2 | Satu bot privat tetap untuk tiap akun yang diakses via Telegram. Berpindah akun dengan membuka bot lain. | Tolak pemetaan bentrok, bot tak dikenal, grup dan pengirim selain pemilik sebelum membaca chat. Bot A tidak memakai B walau A sibuk. |
-| P01.3 | **F01.** Sebelum memakai sesi dan sesudah login ulang, pastikan akun Muse cocok dengan ikatan tepercaya, bukan hanya profil dan editor siap. | Login ke B pada profil A: jangan mengirim pesan, membaca hasil pekerjaan lama atau menautkan riwayat A ke B. Jika identitas tidak dapat dipastikan, tahan profil dan beri tahu pemilik tanpa data agen. Akun lain tetap berjalan. |
+| P01.3 | **F01.** Verifikasi akun Muse saat membuka atau memulihkan sesi dan setelah login ulang. Bukti boleh dipakai kembali selama masih tepercaya dan terkait dengan sesi aktif yang sama. Profil dan editor siap saja tidak cukup. Jika akun berubah atau bukti meragukan, tahan akses dan verifikasi ulang sebelum melanjutkan. | Login ke B pada profil A: jangan mengirim pesan, membaca hasil pekerjaan lama atau menautkan riwayat A ke B. Jika identitas tidak dapat dipastikan, tahan profil dan beri tahu pemilik tanpa data agen. Akun lain tetap berjalan. |
 | P02.1 | General dan main chat hanya untuk pemilik. Side chat pribadi tidak bisa diakses agen. Agen hanya memakai side chat miliknya. | Coba daftar, baca, revisi, pilih tombol dan ambil file memakai identitas lain. Semua ditolak tanpa membocorkan isi atau judul, sekalipun ID diketahui. |
 | P02.2 | Simpan asal percakapan sejak dibuat. Chat agen tidak pernah menciptakan topik, notifikasi, judul, riwayat, progres, pertanyaan, tombol atau file di Telegram. | Tiga judul sama: pribadi, agen, asal tak dikenal. Sebelum dan sesudah restart, hanya chat pribadi terverifikasi terlihat. Tidak ada akses khusus untuk “pemilik akun” lewat bot. |
 | P02.3 | Setiap tugas punya pemohon, sesi/tujuan balasan, akun, chat dan giliran asal. Jangan memilih dari judul, nama file atau chat terakhir. | Dua bot dengan nomor topik sama dan dua sesi agen menerima masing-masing hasil yang benar walau urutan selesai terbalik. Jika identitas hilang, tahan tindakan. |

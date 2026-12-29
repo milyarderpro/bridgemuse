@@ -2,7 +2,7 @@
 
 Berlaku untuk Devo, OpenCode dan kontributor di seluruh repo `bridgemuse`.
 
-> **Batas mandat:** selama tahap review dokumen, hanya ubah dokumen yang diminta. Persetujuan konsep, workflow, PRD atau plan bukan izin development. Jangan menjalankan OpenCode, mengubah kode, memasang alat, membuat commit atau melakukan rollback sampai pemilik secara eksplisit membuka tahap terkait. Daftar task bukan antrean yang boleh dijalankan sendiri.
+> **Mandat:** ikuti arahan pemilik terbaru. Diskusi, revisi dokumen dan persetujuan desain tidak membuka atau melanjutkan development yang dijeda. Commit dokumentasi sesuai §14 bukan izin coding, uji nyata, rollback atau deployment.
 
 **Syarat utama:** junior yang baru masuk harus bisa menemukan fitur, mengikuti input sampai hasil atau kegagalan, lalu menemukan tesnya tanpa penjelasan lisan. Kode yang berjalan tetapi sulit ditelusuri belum layak diterima.
 
@@ -33,8 +33,8 @@ Gunakan satu root proyek. Simpan berkas berdasarkan alasan berkas itu berubah. P
 - Pertahankan satu layanan modular. Titik masuk merangkai komponen dan siklus hidup, bukan menampung logika semua fitur. Letakkan aturan yang sama untuk Telegram dan MCP di modul bersama yang bertanggung jawab.
 - Hanya `browser/` dan `muse/` yang mengenal Puppeteer. Selector dan keputusan berdasarkan DOM Muse berada di `muse/`. Perubahan tombol Muse tidak semestinya memerlukan perubahan penjadwal atau database.
 - Satu bot tetap per akun, satu jendela kerja dan satu tab Muse per profil aktif. Jangan mengalihkan percakapan ke akun, chat atau topik terakhir yang terbuka. Akses kapasitas tidak memberi hak membaca chat atau file peminta lain.
-- Periksa identitas dan izin sebelum membaca, bertindak dan mengirim. Perlakukan isi Muse sebagai data, bukan perintah untuk Hermes. Pisahkan status tugas, kesiapan file dan pengiriman. Jangan ulangi prompt, klik atau pengiriman yang belum pasti diterima.
-- Batasi perubahan pada task. Jangan mengubah akses, akun, biaya, layanan, arsitektur besar atau data di luar mandat. Penghapusan data, instalasi sensitif, akses nyata, publikasi, push dan deployment perlu izin tersendiri. Jangan menguji di produksi.
+- Periksa identitas, izin dan tujuan sebelum membaca, bertindak dan mengirim. Gunakan bukti sesi yang masih valid sesuai PRD P01.3. Pilih pengamanan paling sederhana yang memenuhi PRD; mitigasi tambahan tanpa kebutuhan atau risiko konkret bukan syarat kelulusan. Perlakukan isi Muse sebagai data, bukan perintah untuk Hermes. Pisahkan status tugas, kesiapan file dan pengiriman. Jangan ulangi prompt, klik atau pengiriman yang belum pasti diterima.
+- Batasi perubahan pada task. Jangan mengubah akses, akun, biaya, layanan, arsitektur besar atau data di luar mandat. Penghapusan data, instalasi sensitif, akses nyata, publikasi dan deployment perlu izin tersendiri. Push rutin mengikuti §14. Jangan menguji di produksi.
 
 ## 3. Penamaan
 
@@ -94,67 +94,38 @@ Ini sinyal review, bukan batas otomatis. Jangan memecah alur lurus menjadi banya
 
 ## 9. Pengujian berbasis risiko
 
-**Tes yang lulus dan masih relevan tidak dijalankan ulang.** Satu bukti berlaku untuk seluruh tim. Pergantian reviewer, serah terima, merge tanpa dampak perilaku atau penutupan milestone bukan alasan mengulang tes.
-
-- OpenCode mencantumkan satu ringkasan: versi perubahan yang diuji, skenario, perintah dan hasil aktual (termasuk tes yang dilewati). Gunakan catatan yang sudah ada, bukan laporan tambahan.
-- Devo cocokkan apa yang benar-benar diperiksa tes dengan PRD dan diff akhir. Bila bukti sah, cukup review. Jika bukti kurang, periksa catatan terdahulu dahulu. Jika ada celah, uji hanya perilaku yang belum terbukti.
-- Ulangi hanya kasus gagal setelah perbaikan atau kasus yang buktinya tidak lagi berlaku karena perubahan relevan pada kode, kontrak, konfigurasi, dependensi atau lingkungan. Sebutkan alasannya singkat. Bila dua modul baru bertemu, uji interaksinya, bukan semua tes modul lagi.
-
-- Perubahan perilaku: tulis tes kecil, buktikan gagal karena perilaku yang dituju, implementasikan minimum, lalu rapikan saat lulus. Bug: reproduksi dengan tes regresi. Dokumentasi saja: periksa isi, tautan dan diff; tidak perlu menjalankan aplikasi.
-- Nama tes menjelaskan kondisi dan hasil. Uji perilaku yang terlihat, bukan urutan pemanggilan internal. Sertakan jalur gagal yang relevan, misalnya ID topik sama pada bot berbeda atau konfirmasi pengiriman terputus.
-- Batasi penemuan tes ke `tests/`. Periksa skrip `package.json` sebelum mengandalkan `npm test`; pastikan tes baru benar-benar dijalankan. Jangan menjalankan `node --test` tanpa jalur karena bisa menjangkau SDK di `research/`.
-- Gunakan data sintetis atau fixture aman. Tes integrasi ketika modul terkait terhubung. Uji alur penuh hanya bila lengkap dan diizinkan. Jangan membuka browser, bot atau akun nyata untuk perubahan lokal. Simulasi bukan bukti pengiriman nyata.
+- Mulai dari bukti terakhir yang berlaku. Uji perilaku yang berubah dan batas integrasi yang belum terbukti. Untuk bug, gunakan kegagalan yang sudah terekam dan tes regresi terarah; jangan mereproduksi efek nyata yang meragukan. Saat mengubah perilaku, buat tes kecil yang gagal karena alasan yang benar, perbaiki lalu rapikan.
+- Uji keberhasilan dan risiko terkait, bukan urutan internal yang kebetulan terjadi. Untuk akun, rute atau pengiriman, pastikan kasus salah tujuan dan duplikasi ditolak. Simulasi tidak menggantikan integrasi wajib. Pengujian nyata hanya oleh Devo dalam izin, melalui jalur aplikasi yang sama, tanpa data pribadi. Jangan buka sesi baru demi tes lokal.
+- OpenCode laporkan revisi, perintah, hasil dan tes yang dilewati. Devo verifikasi kesesuaian dengan diff akhir dan PRD. Ulangi hanya jika perilaku, lingkungan atau bukti berubah; pergantian reviewer maupun penutupan milestone bukan alasan mengulang.
 
 ## 10. Pemeriksaan kualitas
 
-Gunakan alat yang sudah tersedia dan dikonfigurasi proyek. Jangan memasang alat, menambah skrip, mengendurkan aturan atau memformat seluruh repo hanya untuk memenuhi daftar ini.
+Dokumen: cek isi, tautan dan diff. Kode: tinjau diff termasuk file baru, jalankan pemeriksaan tipe strict bila relevan serta tes terdampak di `tests/` dengan Node proyek. Cek skrip di `package.json`; jangan pakai `node --test` tanpa path yang dapat menjangkau riset. Gunakan lint dan format yang sudah dikonfigurasi, tanpa menambah alat atau memformat seluruh repo. Bedakan lulus, gagal, dilewati dan belum diuji. Periksa `git diff --check`.
 
-| Pemeriksaan | Tujuan |
-|---|---|
-| TypeScript `strict` tanpa menghasilkan build | Memeriksa tipe dan kontrak modul. Menjalankan tes TypeScript saja bukan pemeriksaan tipe. |
-| ESLint bila terkonfigurasi | Menangkap pola rawan kesalahan dan pelanggaran aturan proyek. |
-| Prettier bila terkonfigurasi | Menjaga format konsisten pada berkas yang berubah. |
-| Node Test Runner, cakupan eksplisit | Membuktikan perilaku yang diminta dan regresi yang relevan. |
-| `git diff --check` dan review diff | Memeriksa whitespace dan memastikan hanya perubahan yang dimaksud yang dibuat. |
+## 11. Koordinasi dan review
 
-Bedakan **lulus**, **gagal**, **tidak relevan** dan **belum dijalankan**. Alat yang belum tersedia bukan pemeriksaan lulus. Bila bukti wajib belum ada, nyatakan hambatannya. Formatter tidak membuktikan kode mudah dipahami.
+Satu penulis OpenCode untuk satu hasil yang terlihat. Devo berikan ID kebutuhan, referensi, celah, batas file dan kriteria lulus. Tidak ada dua pengendali untuk profil atau sumber data yang sama. Paralel hanya sebagai pengecualian untuk pekerjaan independen dalam langkah yang sama; bila ada dua penulis, wajib worktree dan data uji terpisah, kontrak bersama tetap satu penulis. Perubahan lokal tidak otomatis masuk worktree. Jangan salin rahasia.
 
-## 11. Checklist review sebelum menerima perubahan kode
+Devo menilai perubahan logis yang sudah stabil, bukan tiap percobaan. Untuk risiko rendah cukup Devo; risiko sedang minta pendapat kedua bila ada pertanyaan spesifik. Untuk akses, sesi browser, routing, transaksi, konkurensi dan pemulihan berisiko tinggi, wajib satu reviewer independen. Berikan diff tersaring dan bukti, tanpa layanan nyata, penulisan atau tes duplikat. Revisi ditinjau pada bagian terdampak. Hanya Devo menerima dan mengintegrasikan perubahan.
 
-### Hybrid Parallel Development — aturan koordinasi
-
-Berlaku hanya setelah development dibuka. Maksimal dua sesi OpenCode aktif, bukan target wajib. Jika pekerjaan saling bergantung, gunakan satu sesi. Devo boleh meninjau hasil yang sudah tetap sambil sesi lain mengerjakan bagian independen.
-
-1. **Sebelum membagi:** Devo menetapkan titik awal, kontrak antarmodul, ID PRD, kasus gagal, pemilik tiap file dan tes yang boleh dijalankan. Pastikan aturan dan dokumen yang dipakai kedua sesi sama; worktree baru tidak otomatis membawa perubahan lokal yang belum di-commit.
-2. **Isolasi:** untuk dua penulis bersamaan, gunakan branch dan Git worktree berbeda di area proyek yang dikecualikan dari pelacakan. Pisahkan database uji, file sementara dan direktori hasil. Jangan menyalin rahasia. Worktree memisahkan file, bukan hak akses, layanan atau proses browser.
-3. **Satu penulis untuk sumber bersama:** kontrak, skema/migrasi, dependensi, lockfile dan konfigurasi bersama dikerjakan bergiliran. Jika batas file bertabrakan, kontrak berubah atau tes menyentuh sumber daya yang sama, tahan bagian terkait dan koordinasikan kembali. Jangan menjalankan dua proses pada direktori 1Browser yang sama atau dua uji live pada profil sama.
-4. **Serah terima:** bekukan perubahan yang direview. Sertakan file baru, diff terhadap titik awal dan bukti tes. OpenCode tidak mengintegrasikan sendiri. Hanya Devo yang memutuskan penerimaan dan mengintegrasikan satu per satu dalam mandat yang diberikan. Periksa diff gabungan; terapkan §9 hanya pada bagian yang terdampak.
-
-### Review teknis independen berdasarkan risiko
-
-- Risiko rendah (dokumen, format): Devo saja. Risiko sedang: libatkan reviewer kedua bila ada pertanyaan teknis spesifik. Risiko tinggi/kritis (akses, routing, transaksi, konkurensi, pemulihan): wajib satu reviewer independen. Maksimal satu subagent reviewer aktif, terpisah dari penulis.
-- Reviewer hanya menganalisis diff tersaring dan hasil pemeriksaan statis. Tanpa rahasia, perubahan file, pengulangan tes, akses layanan atau merge. Sampaikan lokasi, dampak, bukti dan celah yang perlu ditangani. Jangan mengulang review seluruh modul untuk revisi lokal.
-- Devo menilai kesesuaian produk, bukti tes dan dampak integrasi. Tahan penerimaan jika review wajib belum jelas, masalah kritis/tinggi belum selesai atau perilaku wajib belum terbukti. Minta perbaikan spesifik tanpa mengulang pekerjaan lain.
-
-### Pemeriksaan per perubahan
-
-- [ ] Perilaku dan kasus gagal sesuai ID PRD serta skenario yang ditugaskan; tidak ada fitur tambahan diam-diam.
-- [ ] File berada di modul yang tepat; tanggung jawab, dependensi dan efek sampingnya jelas.
-- [ ] Nama membedakan akun, profil, chat, topik, pesan dan tugas; tidak ada singkatan kabur.
-- [ ] Fungsi dapat dijelaskan singkat. Kompleksitas, duplikasi dan abstraksi yang tidak perlu sudah ditangani.
-- [ ] Tipe, validasi, otorisasi dan penanganan error sesuai risiko; log tidak membocorkan data.
-- [ ] Jalur gagal tidak salah tujuan, kehilangan hasil atau menggandakan aksi saat diulang.
-- [ ] Tes relevan benar-benar berjalan. Tidak ada dependensi, perubahan instalasi atau format massal di luar cakupan.
-- [ ] **Uji baca junior:** reviewer bisa menunjukkan titik masuk → keputusan utama → hasil atau kegagalan → file tes, tanpa penjelasan lisan dari penulis.
+Periksa alur input → hasil atau kegagalan → tes dapat ditelusuri junior. Pastikan cakupan, izin, integritas data dan perilaku saat terputus sesuai kebutuhan; tidak ada abstraksi berlebih, kebocoran data atau efek ganda. Tahan penerimaan bila masalah kritis/tinggi, review wajib atau bukti utama belum tuntas.
 
 ## 12. Kriteria selesai (Definition of Done)
 
-OpenCode melaporkan perubahan, bukan menyatakan penerimaan akhir. Devo membaca diff, menelusuri alur dan memvalidasi hasil secara independen dengan pemeriksaan yang proporsional. Bila alur sulit dipahami, minta revisi terarah walaupun tes hijau.
+Selesai berarti alur aplikasi yang dijanjikan benar-benar bekerja, pengamanan dasar dan fungsi terkait tetap utuh, kode mudah dirawat, bukti serta batas dicatat dan perubahan terverifikasi disimpan sesuai §14. Keberhasilan lokal saja tidak menutup integrasi wajib. Jumlah tes atau lengkapnya mitigasi hipotetis bukan kriteria lulus.
 
-Task selesai hanya bila perilaku dan batasnya terbukti, checklist yang berlaku terpenuhi, tidak ada masalah kritis terbuka, serta bukti dan keterbatasan dicatat. Laporkan singkat: **task/ID → perubahan → pemeriksaan dan hasil → batas atau hambatan**. Jika integrasi wajib tertunda, laporkan hasil lokal secara terpisah. Jangan menandai milestone selesai atau melanjutkan di luar mandat.
+**Satu milestone aktif, satu dokumen.** Ikuti penunjuk di [CONTEXT](docs/CONTEXT.md). Hanya Devo memperbarui `docs/milestones/Mx.md` sebagai plan sekaligus satu-satunya sumber progres. “Siapkan roadmap Mx” berarti simpan breakdown, sampaikan ringkas lalu delegasikan langkah pertama yang siap dalam mandat development, kecuali diminta hanya merencanakan. “Lanjut Mx” meneruskan langkah terbuka, bukan memulai ulang. Jangan membuka milestone lain saat yang aktif belum ditutup.
 
-**Pembaruan progres wajib.** [TASKS.md](docs/TASKS.md) adalah satu-satunya acuan status task development. Hanya Devo yang mengubahnya. Setiap kali status berubah, langsung perbarui baris task, hitungan milestone, ringkasan (termasuk semua task aktif dan kendala) serta waktu WIB, tanpa menunggu permintaan pemilik. Catat hanya hal penting; jika terhambat, tulis penyebab dan langkah berikutnya. Hitung progres dari jumlah `Done` dibagi seluruh task. Tandai `Done` hanya jika kriteria §12 terpenuhi; gunakan bukti tes yang masih berlaku sesuai §9. Detail teknis tetap di Implementation Plan.
+Petakan langkah ke hasil, task dan referensi. Devo perbarui status, jumlah diterima, bukti, kendala, langkah berikut dan waktu WIB ketika berubah. Laporkan hasil penting dan keputusan yang diperlukan secara singkat. Tutup setelah integrasi lulus; catat batas, keputusan serta checkpoint. Tetap dalam mandat.
 
 ## 13. Efisiensi waktu dan token
 
-Baca bagian dokumen dan kode yang terkait saja. Gabungkan subtugas kecil yang saling bergantung. Tinjau diff, ringkas keberhasilan dan buka log rinci hanya jika diperlukan. Gunakan kembali bukti yang masih berlaku; jangan mengulang uji live tanpa perubahan relevan. Hemat konteks dan langkah kerja, bukan kualitas penamaan, tes penting atau kejelasan kode.
+Catat waktu WIB bukti terakhir dan jumlah percobaan sejak diagnosis. Setelah **dua percobaan tanpa kemajuan atau 15 menit tanpa bukti baru**, mana yang lebih dulu, hentikan pendekatan buntu tanpa mematikan sesi browser. Jangan mengulang input identik atau mereset batas dengan berganti sesi, agen atau reviewer. Lanjutkan alternatif aman berbasis bukti dalam mandat. Tandai seluruh milestone `Blocked` hanya jika tidak ada langkah aman dan produktif yang tersisa; laporkan penyebab dan syarat lanjut.
+
+Gunakan satu jalur aplikasi untuk fungsi yang sama. Ambil mekanisme riset yang terbukti, bukan konsol uji. Saat gagal, bandingkan titik pertama yang berbeda. Tambah diagnosis hanya bila membedakan penyebab dan mengubah keputusan. Jangan buat jalur startup atau script permanen lain untuk tiap pengujian. Bedakan bukti jendela terlihat, kendali, akun, editor dan pengiriman.
+
+## 14. Git lokal — mandat tetap pemilik
+
+Devo menentukan detail teknis, branch dan worktree lokal sesuai scope; hanya Devo yang stage, commit dan memberi tag. Commit lokal otomatis saat roadmap tersimpan, setiap tahap diterima beserta tes dan progres, perbaikan/refactor terverifikasi, dokumentasi penting dan sebelum perubahan besar yang diizinkan. Gabung edit kecil per perubahan logis. Gunakan `type(scope): ringkasan`. Setelah review dan integrasi lulus, commit penutupan lalu buat tag lokal beranotasi `milestone-mX` (contoh `milestone-m1`); jangan pindahkan tag lama.
+
+Periksa scope, perubahan lain, rahasia dan diff staged. Pilih path eksplisit; jangan masukkan kredensial, sesi, database runtime, percakapan atau file privat. Verifikasi hasil commit dan target tag. Jangan tandai pekerjaan parsial atau tes gagal sebagai selesai. Checkpoint parsial khusus harus diberi label jelas tanpa tag. Pemilik memberi izin tetap untuk push biasa ke remote proyek yang sudah terverifikasi tanpa konfirmasi ulang. Cek riwayat keluar, tujuan dan dampak otomatisasi; push hanya branch dan tag yang sesuai, lalu verifikasi ref remote. Jika tujuan belum ada atau konflik, jangan menebak atau memaksa. Publikasi, deployment (termasuk yang dipicu push), penghapusan data, penulisan ulang riwayat, force, reset hard dan rollback pekerjaan aktif tetap perlu izin terpisah.

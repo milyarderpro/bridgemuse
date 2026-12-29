@@ -1,10 +1,10 @@
 # BridgeMuse — Rencana implementasi MVP
 
-**Draf 2.1 untuk review pemilik · 28 Desember 2026**
+**Rencana 2.2 · 29 Desember 2026 · Satu hasil aplikasi per langkah. Menggantikan urutan kerja paralel 2.1.1, tanpa mengubah PRD 2.1.1 atau Blueprint R23.**
 
-[PRD 2.1](PRD.md) · [Blueprint R23](BLUEPRINT.md) · [Konteks](CONTEXT.md) · [Riset](../research/README.md) · [Aturan proyek](../AGENTS.md)
+[PRD 2.1.1](PRD.md) · [Blueprint R23](BLUEPRINT.md) · [Konteks](CONTEXT.md) · [Riset](../research/README.md) · [Aturan proyek](../AGENTS.md)
 
-> **Berhenti di review dokumen.** Rencana ini tidak membuka tahap development. Persetujuan dokumen, workflow atau pilihan teknologi bukan instruksi memulai coding. Jangan meneruskan task, mendelegasikan ke OpenCode, mengubah Git, melakukan rollback, mengakses akun, atau menjalankan integrasi hanya karena dokumen ini tersedia. Tunggu instruksi eksplisit pemilik untuk tahap berikutnya.
+> Kriteria ini bukan bukti kelulusan atau izin eksekusi. Mandat dan progres mengacu ke [konteks proyek](CONTEXT.md).
 
 ## 1. Hasil audit dan urutan kerja
 
@@ -32,19 +32,11 @@ Blueprint memegang keputusan produk. PRD menjelaskan perilaku dan pengecualian. 
 
 Jika izin integrasi belum tersedia, tandai uji itu **tertunda**. Jangan memaksa bot tambahan atau menyatakan lulus berdasarkan simulasi. Urutan tidak memberi izin melewati keputusan pemilik.
 
-### Hybrid Parallel Development — disepakati untuk tahap development nanti
+### Urutan berbasis hasil aplikasi
 
-Jadwalkan menurut dependensi, bukan nomor milestone semata. Batas dua sesi OpenCode, isolasi worktree dan aturan penghentian mengikuti [AGENTS.md §11](../AGENTS.md). Paralelisme tidak mengubah kriteria keluar milestone atau izin uji live.
+Satu milestone aktif. Kerjakan satu alur dari input → sesi dan tujuan → tindakan → hasil tersimpan, sebelum memperluas fitur. Masing-masing memakai jalur aplikasi yang sama. Jalankan aturan [AGENTS §9–14](../AGENTS.md) untuk review, biaya dan Git. Pekerjaan internal bukan milestone baru. Jangan membuka M3 saat M2 masih berlangsung.
 
-| Setelah prasyarat stabil | Pekerjaan yang boleh berjalan bersamaan | Titik temu yang wajib diperiksa Devo |
-|---|---|---|
-| M1-T01 | M1-T02 (data) dan bagian mandiri M1-T03 (sesi browser) | Pemulihan memakai data persisten menunggu keduanya. Sebelum M2, pastikan sesi kembali ke rute yang tepat. |
-| M2-T01 dan M1-T02 | M2-T02 (pembacaan pesan) dan bagian lokal M3-T01 (rute topik) jika kontrak rute sudah tetap | M3-T02 tetap menunggu M3-T01, M2-T02 dan M2-T03. Jangan menyalin logika identitas ke masing-masing kanal. |
-| M2 lengkap dan M3-T01 | M3-T02 (mirror Telegram) dan M4-T01 (operasi MCP) pada modul yang terpisah | Hasil tertunda harus kembali ke topik atau agen asal. M5-T02 tetap menunggu M3, M4 dan M5-T01. |
-
-**Review independen berbasis risiko — disepakati.** OpenCode menguji dan menyertakan bukti ringkas. Sesuai [AGENTS.md §9 dan §11](../AGENTS.md), Devo menangani perubahan ringan sendiri; satu subagent reviewer membantu bila perlu untuk risiko sedang dan wajib untuk risiko tinggi/kritis. Reviewer hanya menganalisis perubahan teknis. Devo memutuskan penerimaan setelah memeriksa PRD, bukti tes dan dampak integrasi.
-
-**Tidak ada tes ulang rutin.** Bila hasil lulus masih sesuai dengan perubahan akhir, cukup review bukti. Uji hanya bagian yang gagal setelah diperbaiki, berubah secara relevan, atau belum teruji. Contoh: jika tes database dan browser sudah lulus, periksa pemulihan rute setelah keduanya terhubung, bukan mengulang kedua suite. Konflik, risiko akses silang, duplikasi aksi atau kekurangan bukti wajib menahan integrasi bagian terkait.
+[Tahap A — Partial Rewrite M1](TAHAP_A_PARTIAL_REWRITE.md) berdiri sendiri, hanya untuk fondasi M1. Setelah evaluasi pemilik dan mandat baru, M2 dimulai dari nol mengikuti spesifikasi di bawah. Tidak ada kelanjutan otomatis.
 
 ## 2. Rancangan teknis minimum
 
@@ -91,7 +83,7 @@ Buat folder hanya ketika diperlukan. Contoh penelusuran: **pilihan Telegram → 
 
 ## 3. Paket kerja dan kriteria keluar
 
-ID paket lama dipertahankan supaya catatan terdahulu bisa dilacak. Butir bernomor dalam satu paket adalah subtugas yang boleh dikerjakan bersama, bukan kewajiban membuat sesi atau commit per butir. **Semua paket di bawah adalah rencana; tidak ada penerimaan v2 yang ditandai lulus.**
+ID paket dan persyaratan dipertahankan. Butir teknis mendukung hasil, bukan tiket tersendiri. Status penerimaan ada di dokumen milestone yang ditunjuk [CONTEXT](CONTEXT.md).
 
 ### M1 — Identitas, data dan browser
 
@@ -113,7 +105,7 @@ ID paket lama dipertahankan supaya catatan terdahulu bisa dilacak. Butir bernomo
 
 1. Rujuk [001](../research/spikes/001-session/README.md) dan [003](../research/spikes/003-windows/README.md). Bedakan data desktop Xfce `:90` di `~/.config/muse-bridge-vnc/1browser` dari direktori default. Gunakan desktop yang tersedia, jangan mengubah konfigurasi sistem. Ini bukan headless native.
 2. Cek kepemilikan proses dan lock → autentikasi SDK → profil tepat → buka sekali → pastikan editor Muse siap. Gabungkan permintaan pembukaan bersamaan. Pakai kembali halaman; jangan menyalin login, menyalakan port publik atau menggunakan logout sebagai cleanup.
-   - **F01:** tentukan sumber identitas akun Muse stabil yang bisa dibandingkan dengan pemetaan tepercaya tanpa menyimpan kredensial. Cek saat pembukaan dan pemulihan, sebelum membuka chat lama atau meneruskan pekerjaan. Jangan menimpa identitas acuan dengan sesi baru. Jika tidak cocok atau tidak terverifikasi, tahan profil dan beri tahu pemilik. Uji simulasi akun B pada profil A, bukan mengganti akun nyata.
+   - **F01:** tentukan sumber identitas akun Muse stabil yang bisa dibandingkan dengan pemetaan tepercaya tanpa menyimpan kredensial. Ikuti P01.3. Sebelum membuka chat lama atau meneruskan pekerjaan, pastikan bukti masih berlaku untuk sesi aktif. Data awal halaman yang bisa kedaluwarsa tidak cukup jika kesinambungan sesi tidak terbukti. Jangan menimpa identitas acuan dengan sesi baru. Jika tidak cocok atau tidak terverifikasi, tahan profil dan beri tahu pemilik. Uji simulasi akun B pada profil A, bukan mengganti akun nyata.
 3. Riset satu jendela memakai konstruktor internal SDK 0.2.0. Verifikasi kompatibilitas revisi terkunci. Catat puncak tab dan jendela terpisah, termasuk pemilih startup dan relaunch. Jangan menjalankan skrip pembersihan historis.
 4. Bedakan hilangnya koneksi kontrol, tab benar-benar hilang, proses mati, dan profil dipakai pihak lain. Pulihkan hanya yang aman; jangan menutup halaman asing.
 
@@ -123,7 +115,7 @@ ID paket lama dipertahankan supaya catatan terdahulu bisa dilacak. Butir bernomo
 
 **M2-T01 · Navigasi dan giliran aman** — setelah M1-T02 dan M1-T03.
 
-1. Pisahkan main, pembuatan baru dan pembukaan chat lama. Simpan niat, periksa profil dan thread sebelum aksi. Untuk chat baru, cocokkan pesan pemohon dan rute permanen, bukan `/thread/new`, posisi baris atau judul. Terapkan klaim F02 sebelum pembuatan dan pengiriman. Topik Telegram kosong tidak memanggil operasi ini.
+1. Pisahkan main, pembuatan baru dan pembukaan chat lama. Simpan niat, periksa profil dan thread sebelum aksi. Sebelum memasukkan teks, mengunggah atau mengirim, periksa kesesuaian akun dan tujuan dengan bukti yang masih berlaku. Tidak wajib autentikasi ulang atau jaminan atomik pada setiap klik. Uji bahwa sesi valid bisa mengirim dan perubahan akun atau hilangnya bukti menghentikan aksi sebelum data diteruskan. Untuk chat baru, cocokkan pesan baru yang unik dengan pemohon, tujuan dan rute permanen, lalu periksa kembali setelah dibuka ulang. Jangan asumsikan ID pesan selalu terlihat sebelum URL berubah. Perubahan URL saja, `/thread/new`, judul atau posisi baris bukan konfirmasi. Bila korelasi ambigu, tahan tanpa kirim ulang. Terapkan klaim F02 sebelum pembuatan dan pengiriman. Topik Telegram kosong tidak memanggil operasi ini.
 2. Satu operasi tab per profil. Jaga urutan instruksi per chat; satu paket pengisian, unggah, kirim dan konfirmasi tidak boleh disela perpindahan tab. Lepaskan tab setelah aman, bukan setelah hasil akhir. Jika penerimaan belum jelas, tahan pengiriman ulang.
 3. Antrekan kunjungan ulang pekerjaan aktif. Kembalikan kendali kepada pemilik saat aman dan batasi penundaan monitoring. Dasar ini diperlukan **sebelum Telegram**, bukan menunggu M5.
 
@@ -283,11 +275,11 @@ Urutan berikut mengikuti sepuluh butir [Blueprint §6](BLUEPRINT.md), bukan sepu
 
 - [Riset 001–006](../research/README.md) membuktikan bagian alur pada profil uji, bukan aplikasi. [005](../research/spikes/005-mirror/README.md) menunjukkan pemulihan setelah browser ditutup normal serta retry lokal, bukan crash atau penerimaan Telegram. [006](../research/spikes/006-final/README.md) menemukan hasil A setelah kembali dan banyak versi untuk satu pesan, bukan notifikasi instan. Jalur Telegram, callback dan banyak profil masih perlu bukti nyata.
 - **Pertanyaan terbuka:** sinyal verifikasi akun → M1-T03; transport file privat → M4-T01; identitas chat lama dan riwayat → M3-T01; kemampuan final/attachment → M2-T02 dan M2-T03; batas media → M3-T02; pembatalan dan sesi callback/per kelompok → M4; kapasitas serta interval monitoring → M5; retensi dan operasi setelah reboot → M6. Default aman mengikuti PRD §6. Jangan mengubah perilaku yang disepakati untuk mengatasi keterbatasan teknis tanpa keputusan pemilik.
-- **Setelah ada mandat development saja:** Devo memberi konteks task, ID terkait dan syarat lulus. OpenCode mengerjakan perubahan terarah dan tes perilaku minimum yang terbukti gagal dahulu. Devo meninjau diff dan bukti secara independen, memeriksa hanya celah yang tersisa, meminta revisi bila perlu, lalu mencatat bukti dan commit lokal terarah jika tahap itu diizinkan. Tidak ada push otomatis.
+- **Pelaksanaan:** satu penulis OpenCode per hasil secara default. Devo menerima berdasarkan diff dan bukti relevan; review sesuai risiko, commit serta push mengikuti [AGENTS](../AGENTS.md).
 - **Hemat waktu dan token:** paket kecil terkait boleh digabung. Uji aturan lokal tanpa browser. Integrasi saat dua bagian terhubung, E2E hanya pada jalur lengkap. Pakai ulang media yang tersedia. Jangan menjalankan tes tanpa batas ke SDK di `research/`. Laporan sukses ringkas, log detail hanya saat gagal. Tidak perlu bot riset tambahan.
 - **Batas uji:** tanpa izin terpisah, jangan akses profil atau bot nyata, mengubah keamanan/gateway, memakai produksi, membuka port, menambah biaya, menjalankan beban, reboot atau membuat media berkuota. Jika pengujian Muse diizinkan, gunakan chat uji sintetis dan bahasa Inggris untuk profil `M1`. Ini bukan aturan menerjemahkan pesan pengguna.
 - **Keterbacaan wajib:** folder per tanggung jawab, file kebab-case, tipe PascalCase, fungsi/variabel camelCase deskriptif. Bedakan `telegramTopicId`, `museThreadId`, `taskId`. Fungsi satu tujuan, kegagalan eksplisit, komentar alasan yang tidak tampak. Junior harus dapat menemukan modul, menelusuri input sampai hasil dan menemukan tes terkait tanpa penjelasan lisan. Jangan menambah lapisan, singkatan kabur atau folder kosong demi formalitas.
-- **Catatan penerimaan nanti:** per paket tulis ID skenario, lingkungan, tindakan, hasil yang diharapkan vs aktual, bukti aman, batas dan status (belum diuji / tertunda / gagal / lulus). Tidak boleh lulus berdasarkan kecocokan ID saja. Penerimaan butuh bukti relevan, review independen, keterbacaan dan tidak ada masalah kritis terbuka. Jangan menyamakan kelulusan lokal dengan kesiapan produksi.
+- **Catatan penerimaan nanti:** per paket tulis ID skenario, lingkungan, tindakan, hasil yang diharapkan vs aktual, bukti aman, batas dan status (belum diuji / tertunda / gagal / lulus). Tidak boleh lulus berdasarkan kecocokan ID saja. Penerimaan butuh bukti relevan, review sesuai risiko (§11 AGENTS), keterbacaan dan tidak ada masalah kritis terbuka. Jangan menyamakan kelulusan lokal dengan kesiapan produksi.
 
 ### Riwayat yang dipertahankan, bukan perintah melanjutkan
 
