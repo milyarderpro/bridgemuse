@@ -1,7 +1,7 @@
 # BridgeMuse — Blueprint MVP
 
 **Status: Acuan keputusan MVP · [PRD](PRD.md) dan [rencana MVP](MVP_IMPLEMENTATION_PLAN.md) · [progres aktif](CONTEXT.md)**
-**Pembaruan terakhir: 29 Desember 2026 · Revisi 24**
+**Pembaruan terakhir: 29 Desember 2026 · Revisi 25**
 
 BridgeMuse menghubungkan pemilik lewat Telegram dan para agen Hermes lewat MCP langsung ke Meta Muse AI. Pemilik menyiapkan akun di 1Browser. Bridge mengirim instruksi, memantau pekerjaan, lalu mengembalikan jawaban dan file ke pihak yang meminta.
 
@@ -18,7 +18,7 @@ BridgeMuse menghubungkan pemilik lewat Telegram dan para agen Hermes lewat MCP l
 
 | Pihak | Tanggung jawab |
 |---|---|
-| Pemilik | Menyiapkan satu profil 1Browser khusus per akun Muse tetap. Jeda otomasi profil sebelum login manual. Jangan berganti akun saat otomasi aktif. |
+| Pemilik | Menentukan dan memastikan akun Muse yang benar pada setiap profil tetap. Jeda otomasi profil sebelum login manual. Jangan berganti akun saat otomasi aktif. |
 | Bot Telegram proyek | Satu bot terikat tetap ke satu akun Muse dan profil 1Browser. Khusus chat privat pemilik untuk menggunakan Muse tanpa membuka web, terpisah dari bot pribadi Devo. Pesan dan hasil tidak perlu melewati model Hermes. |
 | Agen Hermes | Memberi tugas lewat MCP, menerima dan menilai hasil, lalu mengirim revisi bila perlu. |
 | BridgeMuse | Memilih profil dan percakapan Muse, mengirim instruksi bebas beserta lampiran, memantau respons, menyimpan status dan mengembalikan hasil ke asalnya. |
@@ -44,9 +44,9 @@ Agen asal  ← notifikasi hasil ────────┘
 5. Saat hasil siap, Bridge menyimpan teks dan file sebelum memberi tahu pemohon. Pertanyaan lanjutan dikembalikan ke pemohon yang sama, bukan dijawab sembarang agen.
 6. Pemohon bisa melanjutkan atau merevisi pekerjaan di percakapan yang sama.
 
-### Pengamanan alur yang disepakati (R23–R24)
+### Pengamanan alur yang disepakati (R23–R25)
 
-- **F01 — Profil khusus.** M1 → akun A, M2 → akun B, M3 → akun C (contoh nama profil, bukan milestone). Satu profil tidak bergantian memakai akun lain. Pemilihan otomatis memilih profil siap, bukan mengganti login. Verifikasi akun Muse saat membuka atau memulihkan sesi dan setelah login manual. Bukti valid boleh dipakai ulang dalam sesi yang sama. Jika identitas berbeda atau meragukan, tahan profil, beri tahu pemilik dan jangan pindahkan riwayat.
+- **F01 — Profil dan sesi.** Pemilik menjaga pemetaan tetap (profil M1 → akun A, M2 → B, M3 → C). Bridge memilih profil yang ditetapkan dan memeriksa status login Muse serta kesiapan editor, bukan siapa yang login. Jika pemilik salah memasukkan akun, Bridge tidak mendeteksinya dan data dapat masuk ke akun itu. Hak akses pemohon dan tujuan percakapan tetap diperiksa.
 - **F02 — Satu pelaksana per aksi.** Jika dua penangan menerima permintaan yang sama bersamaan, hanya satu boleh membuat chat, mengirim prompt, memilih atau mengirim hasil. Klaim lokal harus atomik. Konfirmasi eksternal yang hilang tetap perlu dicocokkan sebelum pengulangan.
 - **F04 — Klarifikasi.** Telegram mengikuti kemampuan editor dan pilihan native tanpa AI penafsir. Hermes menjawab pertanyaan aktif secara eksplisit; tugas baru dan revisi tidak dihitung sebagai jawaban.
 - **F05 — Berkas MCP.** Pertukaran dua arah memakai ID file privat dan pemeriksaan hak akses saat penyerahan, pemakaian serta pengambilan. Jangan memberi akses bebas ke filesystem VPS.
@@ -129,7 +129,7 @@ Dahulukan (1) interaksi langsung pemilik, (2) jawaban atas pertanyaan Muse, (3) 
 ## 5. Validasi saat pengembangan — bukan prasyarat riset
 
 1. **Hasil akhir:** bagaimana membedakan laporan progres subagent, pertanyaan, hasil sementara, dan jawaban akhir dengan file yang mungkin menyusul?
-2. **Identitas dan akses:** validasi asal chat termasuk chat lama dari web. Jika belum jelas, jangan tampilkan atau tautkan otomatis. Tentukan sinyal identitas akun Muse yang dapat diverifikasi sesudah login ulang; jangan menyamakan ID profil dengan ID akun.
+2. **Asal percakapan dan akses:** validasi asal chat termasuk chat lama dari web. Jika belum jelas, jangan tampilkan atau tautkan otomatis. ID akun internal adalah kunci pemetaan, bukan bukti identitas native Muse.
 3. **Callback Hermes:** bagaimana agen asal menerima kembali konteks setelah giliran berakhir? Perlu notifikasi per tugas, per kelompok, atau keduanya?
 4. **Kapasitas:** berapa batas pekerjaan aktif yang andal per profil dan lintas profil? Uji prioritas, waktu tunggu pemantauan dan pembatalan.
 5. **Pemulihan:** bagaimana melanjutkan pemantauan setelah restart, koneksi putus, atau login kedaluwarsa tanpa menggandakan instruksi maupun hasil? Berapa lama file disimpan?
@@ -183,6 +183,8 @@ Satu aplikasi modular di VPS, satu layanan Bridge. Pekerjaan berjalan paralel se
 - **Perlu diperiksa:** jika status akhir atau penerimaan prompt tidak jelas, tampilkan status terakhir dan opsi periksa, bukan mengirim ulang secara otomatis.
 
 ## Riwayat keputusan
+
+- **29 Desember 2026 · R25** — Menggantikan verifikasi identitas native F01 pada R23–R24 dengan pemeriksaan sesi. Profil tetap dan login manual dipertahankan; pemilik bertanggung jawab atas ketepatan akun.
 
 - **29 Desember 2026 · R24** — Satu profil untuk satu akun tetap. Pergantian akun saat otomasi aktif tidak didukung. Pisahkan login manual dari otomasi untuk mencegah penggunaan bukti sesi lama tanpa menuntut pemeriksaan berulang pada sesi yang tetap valid.
 

@@ -1,8 +1,8 @@
 # BridgeMuse — Rencana implementasi MVP
 
-**Rencana 2.2.1 · 29 Desember 2026 · Selaras dengan profil tetap F01/R24. Urutan dan cakupan MVP tetap.**
+**Rencana 2.2.2 · 29 Desember 2026 · F01/R25: kesiapan sesi tanpa pencocokan identitas native.**
 
-[PRD 2.1.2](PRD.md) · [Blueprint R24](BLUEPRINT.md) · [Konteks](CONTEXT.md) · [Riset](../research/README.md) · [Aturan proyek](../AGENTS.md)
+[PRD 2.1.3](PRD.md) · [Blueprint R25](BLUEPRINT.md) · [Konteks](CONTEXT.md) · [Riset](../research/README.md) · [Aturan proyek](../AGENTS.md)
 
 > Kriteria ini bukan bukti kelulusan atau izin eksekusi. Mandat dan progres mengacu ke [konteks proyek](CONTEXT.md).
 
@@ -104,18 +104,18 @@ ID paket dan persyaratan dipertahankan. Butir teknis mendukung hasil, bukan tike
 **M1-T03 · Siklus sesi 1Browser** — setelah M1-T01; M1-T02 dibutuhkan untuk pemulihan terpadu.
 
 1. Rujuk [001](../research/spikes/001-session/README.md) dan [003](../research/spikes/003-windows/README.md). Bedakan data desktop Xfce `:90` di `~/.config/muse-bridge-vnc/1browser` dari direktori default. Gunakan desktop yang tersedia, jangan mengubah konfigurasi sistem. Ini bukan headless native.
-2. Cek kepemilikan proses dan lock → autentikasi SDK → profil tepat → buka sekali → pastikan editor Muse siap. Gabungkan permintaan pembukaan bersamaan. Pakai kembali halaman; jangan menyalin login, menyalakan port publik atau menggunakan logout sebagai cleanup.
-   - **F01:** tentukan sumber identitas akun Muse stabil yang bisa dibandingkan dengan pemetaan tepercaya tanpa menyimpan kredensial. Ikuti P01.1, P01.3 dan R04.1: jeda login manual membatalkan bukti lama, bukan mengubah akun acuan. Sebelum membuka chat lama atau meneruskan pekerjaan, pastikan bukti masih berlaku untuk sesi aktif. Data awal halaman yang bisa kedaluwarsa tidak cukup jika kesinambungan sesi tidak terbukti. Jangan menimpa identitas acuan dengan sesi baru. Jika tidak cocok atau tidak terverifikasi, tahan profil dan beri tahu pemilik. Uji simulasi akun B pada profil A, bukan mengganti akun nyata.
+2. Cek kepemilikan proses dan lock → autentikasi SDK → profil tepat → buka sekali → pastikan Muse login dan editor siap. Gabungkan permintaan pembukaan bersamaan. Pakai kembali halaman; jangan menyalin login, menyalakan port publik atau menggunakan logout sebagai cleanup.
+   - **F01:** ikuti P01.1, P01.3 dan R04.1. Bedakan sesi login, logout dan belum diketahui. Gunakan kembali sesi valid. Setelah jeda atau pemulihan, amati status saat ini; bila belum jelas, tahan tanpa memaksa reload. Jangan memakai kecocokan ID native, email, waktu dokumen atau ukuran transfer sebagai syarat akun. Pertahankan ID internal untuk izin dan rute.
 3. Riset satu jendela memakai konstruktor internal SDK 0.2.0. Verifikasi kompatibilitas revisi terkunci. Catat puncak tab dan jendela terpisah, termasuk pemilih startup dan relaunch. Jangan menjalankan skrip pembersihan historis.
 4. Bedakan hilangnya koneksi kontrol, tab benar-benar hilang, proses mati, dan profil dipakai pihak lain. Pulihkan hanya yang aman; jangan menutup halaman asing.
 
-**Keluar M1:** pemetaan tahan restart dan pembukaan ulang profil yang diizinkan membuktikan akun sesuai serta editor siap tanpa login ulang ketika sesi valid. Lock asing tidak disentuh. Uji lokal saja tidak menutup uji sesi.
+**Keluar M1:** pemetaan tahan restart dan pembukaan ulang profil yang diizinkan membuktikan Muse login serta editor siap tanpa login ulang ketika sesi valid. Lock asing tidak disentuh. Uji lokal saja tidak menutup uji sesi.
 
 ### M2 — Mesin percakapan satu tab
 
 **M2-T01 · Navigasi dan giliran aman** — setelah M1-T02 dan M1-T03.
 
-1. Pisahkan main, pembuatan baru dan pembukaan chat lama. Simpan niat, periksa profil dan thread sebelum aksi. Sebelum memasukkan teks, mengunggah atau mengirim, periksa kesesuaian akun dan tujuan dengan bukti yang masih berlaku. Tidak wajib autentikasi ulang atau jaminan atomik pada setiap klik. Uji bahwa sesi valid bisa mengirim dan perubahan akun atau hilangnya bukti menghentikan aksi sebelum data diteruskan. Untuk chat baru, cocokkan pesan baru yang unik dengan pemohon, tujuan dan rute permanen, lalu periksa kembali setelah dibuka ulang. Jangan asumsikan ID pesan selalu terlihat sebelum URL berubah. Perubahan URL saja, `/thread/new`, judul atau posisi baris bukan konfirmasi. Bila korelasi ambigu, tahan tanpa kirim ulang. Terapkan klaim F02 sebelum pembuatan dan pengiriman. Topik Telegram kosong tidak memanggil operasi ini.
+1. Pisahkan main, pembuatan baru dan pembukaan chat lama. Simpan niat, periksa profil dan thread sebelum aksi. Sebelum memasukkan teks, mengunggah atau mengirim, periksa izin, profil, sesi dan tujuan. Uji bahwa sesi valid bisa mengirim; profil salah, logout atau sesi tidak jelas menahan aksi. Untuk chat baru, cocokkan pesan baru yang unik dengan pemohon, tujuan dan rute permanen, lalu periksa kembali setelah dibuka ulang. Jangan asumsikan ID pesan selalu terlihat sebelum URL berubah. Perubahan URL saja, `/thread/new`, judul atau posisi baris bukan konfirmasi. Bila korelasi ambigu, tahan tanpa kirim ulang. Terapkan klaim F02 sebelum pembuatan dan pengiriman. Topik Telegram kosong tidak memanggil operasi ini.
 2. Satu operasi tab per profil. Jaga urutan instruksi per chat; satu paket pengisian, unggah, kirim dan konfirmasi tidak boleh disela perpindahan tab. Lepaskan tab setelah aman, bukan setelah hasil akhir. Jika penerimaan belum jelas, tahan pengiriman ulang.
 3. Antrekan kunjungan ulang pekerjaan aktif. Kembalikan kendali kepada pemilik saat aman dan batasi penundaan monitoring. Dasar ini diperlukan **sebelum Telegram**, bukan menunggu M5.
 
@@ -194,7 +194,7 @@ ID paket dan persyaratan dipertahankan. Butir teknis mendukung hasil, bukan tike
 
 **M5-T01 · Penjadwalan lintas profil** — memakai mekanisme satu tab M2-T01 dan kontrak tugas M4-T01.
 
-1. Untuk tugas baru Auto, saring profil berizin, login valid, akun Muse terverifikasi sesuai F01, siap, tidak terganggu atau dibatasi Muse. Pilih menggunakan beban aktif dan panjang antrean; saat semua penuh, antre. Jangan memantau kuota di luar sinyal yang muncul. Pilihan saat nilai setara dan batas kapasitas perlu diukur, bukan diasumsikan.
+1. Untuk tugas baru Auto, saring profil berizin, siap sesuai F01, tidak terganggu atau dibatasi Muse. Pilih menggunakan beban aktif dan panjang antrean; saat semua penuh, antre. Jangan memantau kuota di luar sinyal yang muncul. Pilihan saat nilai setara dan batas kapasitas perlu diukur, bukan diasumsikan.
 2. Manual, Continue dan bot tetap tidak boleh berpindah profil. Pertahankan urutan instruksi per chat, tangani jawaban yang membuka kembali tugas tertahan tanpa terjebak di belakang instruksi berikutnya.
 3. Pilih operasi berikut: pemilik → jawaban atas pertanyaan → pengambilan hasil siap → tugas baru agen → pemantauan rutin. Jangan menginterupsi aksi aktif. Beri jatah pada pekerjaan lama dan ukur waktu tunggu supaya chat aktif tidak terlupakan. Profil independen tidak berbagi satu kunci navigasi global. Pemilihan oleh penjadwal tetap harus diikuti klaim F02 sebelum eksekusi.
 
@@ -214,12 +214,12 @@ ID paket dan persyaratan dipertahankan. Butir teknis mendukung hasil, bukan tike
 |---|---|---|
 | Tab hilang vs koneksi kontrol putus | Inventarisasi ulang; ganti hanya tab yang benar-benar hilang. | Tab duplikat atau chat salah. |
 | Browser berhenti vs direktori dipakai | Pastikan proses milik Bridge telah berhenti dan direktori bebas sebelum relaunch. | Menutup proses asing, menghapus lock atau mengambil alih draf. |
-| Jaringan terputus, halaman error atau UI berubah | Tunggu koneksi, batasi muat ulang, cocokkan identitas. Bila kontrol tetap ambigu, tahan tindakan dan laporkan. | Loop tanpa batas, klik tebak, log privat. |
+| Jaringan terputus, halaman error atau UI berubah | Tunggu koneksi, batasi muat ulang, cocokkan profil, sesi dan tujuan. Bila kontrol tetap ambigu, tahan tindakan dan laporkan. | Loop tanpa batas, klik tebak, log privat. |
 | Mati setelah create/send/klik sebelum konfirmasi | Tahan klaim terkait. Cari pasangan rute, giliran pemohon atau status pilihan asli; bila belum pasti, tahan. | Dua topik, dua prompt, dua klik atau status sukses palsu. |
 | Restart saat tugas aktif/menunggu jawaban | Pulihkan catatan, tunggu render, cek kembali pesan dan file yang menyusul; lanjutkan dari tahap terakhir yang terkonfirmasi. | Tugas hilang, menyalin hasil lama, klik pilihan yang sudah habis. |
 | Download terputus atau disk tidak bisa menyimpan | Tandai parsial; jangan nyatakan siap. Sesudah pulih ambil hanya bagian yang gagal dari hasil asli. | Menghapus hasil lain atau meminta generasi baru. |
 | Telegram atau callback menolak, atau konfirmasi hilang | Jika pasti ditolak, kirim ulang dari salinan atau event tersimpan bila bisa dipulihkan. Status tak diketahui: cocokkan dulu, jangan kirim ulang buta. | Pesan ganda, file tertukar, tugas dijalankan ulang. |
-| Login satu akun habis | Beri tahu pemilik sebagai kendala layanan tanpa isi agen, lanjutkan profil lain. Setelah login manual periksa ulang identitas dan pekerjaan tertunda. | Pengalihan ke akun lain atau permintaan sandi. |
+| Login satu akun habis | Beri tahu pemilik sebagai kendala layanan tanpa isi agen, lanjutkan profil lain. Setelah login manual periksa kembali P01.3 dan pekerjaan tertunda. | Pengalihan ke akun lain atau permintaan sandi. |
 
 **M6-T02 · Operasi VPS dan serah terima** — setelah M6-T01 dan tinjauan bukti.
 
@@ -231,11 +231,11 @@ ID paket dan persyaratan dipertahankan. Butir teknis mendukung hasil, bukan tike
 
 ## 4. Matriks kesepakatan → perilaku → paket → pembuktian
 
-Nomor **§** merujuk [Blueprint R24](BLUEPRINT.md). Baca kolom terakhir bersama rincian setiap ID di [PRD](PRD.md). Ini daftar pemeriksaan untuk review dan penerimaan nanti, **bukan tabel hasil tes**. Satu percobaan yang relevan dapat membuktikan beberapa baris.
+Nomor **§** merujuk [Blueprint R25](BLUEPRINT.md). Baca kolom terakhir bersama rincian setiap ID di [PRD](PRD.md). Ini daftar pemeriksaan untuk review dan penerimaan nanti, **bukan tabel hasil tes**. Satu percobaan yang relevan dapat membuktikan beberapa baris.
 
 | Skenario dan sumber | ID PRD | Paket terkait | Pembeda lulus / gagal |
 |---|---|---|---|
-| A01 · F01 · §1, §2, §8, R04/R18 — profil siap | P01.1, P01.3, R04.1, P03.1, P03.2 | M1-T01, M1-T03, M6-T01 | Identitas berbeda atau tak terbukti memblokir tugas lama walau editor aktif; lock asing tak disentuh. Ukur puncak tab dan jendela selama relaunch, bukan sekadar keadaan akhir. |
+| A01 · F01 · §1, §2, §8, R04/R18 — profil siap | P01.1, P01.3, R04.1, P03.1, P03.2 | M1-T01, M1-T03, M6-T01 | Profil salah, logout, status login ambigu atau editor belum siap menahan tindakan; lock asing tak disentuh. Ukur puncak tab dan jendela selama relaunch, bukan sekadar keadaan akhir. |
 | A02 · §2, R17/R21 — batas akses | P01.2, P02.1, P02.2, P02.3 | M1-T02, M3-T01, M4-T01, M5-T02 | Bot lain, grup, judul identik, chat agen dan ID tebakan tidak membuka data. Ulangi setelah restart. |
 | A03 · F03 · §2/§6 — topik baru | T01.2, T01.3, R03.3, R03.4 | M1-T02, M2-T01, M3-T01, M3-T03 | Topik kosong dan `/new` tidak membuat chat Muse. Balik urutan event, kirim lampiran pertama lalu restart saat ID sementara. Hanya satu chat dan satu kiriman; `/chats` tidak membuat chat baru. |
 | A04 · §2/§6 — penggunaan lama | T01.1, T02.1, T02.2, T02.4 | M3-T01, M3-T03, M5-T02 | Hitung perubahan: buka lama tidak menambah apa pun; tautkan lama hanya menambah topik. `/main` tak mengubah ikatan. Pindah gagal tidak salah kirim. |
@@ -269,12 +269,12 @@ Urutan berikut mengikuti sepuluh butir [Blueprint §6](BLUEPRINT.md), bukan sepu
 | 7 | A14 + A15 | Satu agen mengirim lintas akun dan dua chat di akun sama sementara agen lain dan pemilik masih bisa memakai akun bersama. |
 | 8 | A07 + A10 + A11 + A12 + A14 + A16 | Pisahkan progres, pertanyaan dan hasil akhir. Selesaikan acak pada dua sesi agen yang sama, lalu revisi. Buktikan arah balik setiap teks, opsi dan berkas. |
 | 9 | A11 + A12 | Agen mengakhiri giliran tanpa polling, mendapatkan konteks dan bila callback gagal tetap bisa mengambil hasil berdasarkan ID. |
-| 10 | A01 + A13 + A18 | Login A kedaluwarsa: pemilik diberi tahu tanpa isi agen, B tetap jalan. Jika identitas baru berbeda atau belum jelas, pekerjaan A tetap ditahan. |
+| 10 | A01 + A13 + A18 | Login A kedaluwarsa: pemilik diberi tahu tanpa isi agen, B tetap jalan. Pekerjaan A tetap ditahan sampai profil tepat, login terkonfirmasi dan editor siap. |
 
 ## 5. Batas bukti, biaya dan cara review
 
 - [Riset 001–006](../research/README.md) membuktikan bagian alur pada profil uji, bukan aplikasi. [005](../research/spikes/005-mirror/README.md) menunjukkan pemulihan setelah browser ditutup normal serta retry lokal, bukan crash atau penerimaan Telegram. [006](../research/spikes/006-final/README.md) menemukan hasil A setelah kembali dan banyak versi untuk satu pesan, bukan notifikasi instan. Jalur Telegram, callback dan banyak profil masih perlu bukti nyata.
-- **Pertanyaan terbuka:** sinyal verifikasi akun → M1-T03; transport file privat → M4-T01; identitas chat lama dan riwayat → M3-T01; kemampuan final/attachment → M2-T02 dan M2-T03; batas media → M3-T02; pembatalan dan sesi callback/per kelompok → M4; kapasitas serta interval monitoring → M5; retensi dan operasi setelah reboot → M6. Default aman mengikuti PRD §6. Jangan mengubah perilaku yang disepakati untuk mengatasi keterbatasan teknis tanpa keputusan pemilik.
+- **Pertanyaan terbuka:** sinyal status login Muse → M1-T03; transport file privat → M4-T01; identitas chat lama dan riwayat → M3-T01; kemampuan final/attachment → M2-T02 dan M2-T03; batas media → M3-T02; pembatalan dan sesi callback/per kelompok → M4; kapasitas serta interval monitoring → M5; retensi dan operasi setelah reboot → M6. Default aman mengikuti PRD §6. Jangan mengubah perilaku yang disepakati untuk mengatasi keterbatasan teknis tanpa keputusan pemilik.
 - **Pelaksanaan:** satu penulis OpenCode per hasil secara default. Devo menerima berdasarkan diff dan bukti relevan; review sesuai risiko, commit serta push mengikuti [AGENTS](../AGENTS.md).
 - **Hemat waktu dan token:** paket kecil terkait boleh digabung. Uji aturan lokal tanpa browser. Integrasi saat dua bagian terhubung, E2E hanya pada jalur lengkap. Pakai ulang media yang tersedia. Jangan menjalankan tes tanpa batas ke SDK di `research/`. Laporan sukses ringkas, log detail hanya saat gagal. Tidak perlu bot riset tambahan.
 - **Batas uji:** tanpa izin terpisah, jangan akses profil atau bot nyata, mengubah keamanan/gateway, memakai produksi, membuka port, menambah biaya, menjalankan beban, reboot atau membuat media berkuota. Jika pengujian Muse diizinkan, gunakan chat uji sintetis dan bahasa Inggris untuk profil `M1`. Ini bukan aturan menerjemahkan pesan pengguna.

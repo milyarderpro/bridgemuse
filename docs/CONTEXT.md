@@ -1,8 +1,8 @@
 # BridgeMuse — konteks proyek
 
-**Tahap A selesai untuk cakupan lokal R24; siap evaluasi pemilik.** Progres, bukti dan batas penerimaan ada di satu tracker Tahap A; integrasi browser nyata dan M2 belum dimandatkan. Baseline kode: [M1](milestones/M1.md) (`milestone-m1`). [Tahap A — Partial Rewrite M1](TAHAP_A_PARTIAL_REWRITE.md) adalah satu-satunya rencana dan tracker aktif. Gunakan satu folder `/home/admin/Workspace/Projects/bridgemuse`, branch `refactor/phase-a` untuk pengerjaan dan progres, bukan `main`. Tidak ada akses nyata dalam Tahap A. M2 belum dimulai dan memerlukan keputusan terpisah.
+**R25 · A.5 menunggu penyesuaian lokal.** Pemilik memastikan akun yang benar. Bridge memeriksa profil, status login Muse dan kesiapan editor. Bukti R24 bersifat historis. Revisi dokumen bukan mandat coding. Progres, bukti dan batas penerimaan ada di satu tracker Tahap A; integrasi browser nyata dan M2 belum dimandatkan. Baseline kode: [M1](milestones/M1.md) (`milestone-m1`). [Tahap A — Partial Rewrite M1](TAHAP_A_PARTIAL_REWRITE.md) adalah satu-satunya rencana dan tracker aktif. Gunakan satu folder `/home/admin/Workspace/Projects/bridgemuse`, branch `refactor/phase-a` untuk pengerjaan dan progres, bukan `main`. Tidak ada akses nyata dalam Tahap A. M2 belum dimulai dan memerlukan keputusan terpisah.
 
-Gunakan [Blueprint R24](BLUEPRINT.md) untuk konsep, [PRD](PRD.md) untuk kebutuhan, [rencana](MVP_IMPLEMENTATION_PLAN.md) untuk urutan dan [buku riset](../research/README.md) untuk bukti terdahulu. Riset kelayakan selesai; tidak perlu bot riset tambahan. Baseline dokumentasi `a43f3b7` dibuka 28 Desember 2026. Git mengikuti [AGENTS §14](../AGENTS.md), bukan izin publikasi atau deployment.
+Gunakan [Blueprint R25](BLUEPRINT.md) untuk konsep, [PRD](PRD.md) untuk kebutuhan, [rencana](MVP_IMPLEMENTATION_PLAN.md) untuk urutan dan [buku riset](../research/README.md) untuk bukti terdahulu. Riset kelayakan selesai; tidak perlu bot riset tambahan. Baseline dokumentasi `a43f3b7` dibuka 28 Desember 2026. Git mengikuti [AGENTS §14](../AGENTS.md), bukan izin publikasi atau deployment.
 
 **Hanya saat integrasi nyata dimandatkan kembali, bukan Tahap A:** izin tetap pengujian integrasi BridgeMuse di akun/profil Muse proyek berlaku sejak 28 Desember 2026. Devo saja menangani sesi nyata, profil M1 pada Xfce `:90`, chat sintetis berbahasa Inggris. Jangan ganggu sesi lain, ganti login atau buka chat pribadi. Pemilik menangani verifikasi manual bila diminta platform. Tidak ada izin biaya baru, perubahan konsep atau deployment. Muse4AI tetap terpisah.
 
@@ -32,7 +32,7 @@ M1-T03 diterima Devo setelah tes live aplikasi **buka → `ready` → reuse `rea
 
 ## Keputusan teknis · 29 Desember 2026
 
-Sederhanakan hanya fondasi M1: pengendalian 1Browser, sesi, identitas dan pemulihan yang terdampak. Pertahankan konfigurasi, SQLite, hak akses, klaim antiduplikasi, desain produk dan teknologi. [Rencana mandiri](TAHAP_A_PARTIAL_REWRITE.md) · [Aturan kerja](../AGENTS.md).
+Sederhanakan hanya fondasi M1: pengendalian 1Browser, status sesi dan pemulihan yang terdampak. Pertahankan konfigurasi, SQLite, hak akses, klaim antiduplikasi, desain produk dan teknologi. [Rencana mandiri](TAHAP_A_PARTIAL_REWRITE.md) · [Aturan kerja](../AGENTS.md).
 
 ## Catatan konsep awal — historis, bukan perluasan MVP
 

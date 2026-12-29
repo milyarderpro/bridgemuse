@@ -1,8 +1,8 @@
 # BridgeMuse — PRD MVP
 
-**2.1.2 · 29 Desember 2026 · F01/R24: profil tetap dan batas penggunaan bukti identitas setelah login manual.**
+**2.1.3 · 29 Desember 2026 · F01/R25: status login Muse, bukan identitas akun native.**
 
-[Blueprint R24](BLUEPRINT.md) · [Rencana dan matriks penerimaan](MVP_IMPLEMENTATION_PLAN.md) · [Batas bukti riset](../research/README.md)
+[Blueprint R25](BLUEPRINT.md) · [Rencana dan matriks penerimaan](MVP_IMPLEMENTATION_PLAN.md) · [Batas bukti riset](../research/README.md)
 
 > Kriteria ini bukan bukti kelulusan atau izin eksekusi. Mandat dan progres mengacu ke [konteks proyek](CONTEXT.md).
 
@@ -39,9 +39,9 @@ Sumber: Blueprint §1–3, §8, R18 dan R21. “Pemohon” adalah pemilik lewat 
 
 | ID | Kontrak | Bukti penerimaan yang diperlukan |
 |---|---|---|
-| P01.1 | Satu profil 1Browser khusus untuk satu akun Muse tetap. Pemilik menjeda otomasi profil sebelum login manual dan masuk kembali ke akun yang sama. Pergantian akun saat otomasi berjalan tidak didukung. | Bridge tidak meminta sandi atau mengubah pemetaan. Bedakan login 1Browser, profil yang benar dan kesiapan Muse. Gunakan ulang sesi valid tanpa login harian. |
+| P01.1 | Satu profil 1Browser khusus untuk satu akun Muse tetap. Pemilik memastikan akun yang benar saat menyiapkan profil dan login ulang. Login manual dilakukan ketika otomasi profil dijeda. | Bridge memilih profil yang dikonfigurasi, tidak mengubah pemetaan dan tidak meminta sandi. Salah akun dalam profil yang benar tidak terdeteksi. |
 | P01.2 | Satu bot privat tetap untuk tiap akun yang diakses via Telegram. Berpindah akun dengan membuka bot lain. | Tolak pemetaan bentrok, bot tak dikenal, grup dan pengirim selain pemilik sebelum membaca chat. Bot A tidak memakai B walau A sibuk. |
-| P01.3 | **F01.** Verifikasi akun Muse terhadap pemetaan tepercaya saat pembukaan, pemulihan dan setelah login ulang. Dalam sesi yang sama gunakan bukti yang masih sah tanpa autentikasi ulang per aksi. Kedaluwarsa, masuk mode login manual, perubahan akun atau putusnya kesinambungan sesi membatalkan bukti lama. | Profil dan editor siap saja tidak cukup. Setelah login ulang, data awal dokumen lama tidak boleh membuat sesi siap. Bila bukti baru tidak tersedia atau akun B terdeteksi pada profil A, tahan profil dan beri tahu pemilik tanpa data agen. Jangan kirim, baca hasil lama atau tautkan ulang riwayat. Profil lain tetap berjalan. |
+| P01.3 | **F01.** Saat membuka, memulihkan atau melanjutkan setelah login manual, periksa profil yang dituju, status login Muse dan kesiapan editor. Tidak mencocokkan ID native, email atau sidik identitas akun. | `ready` hanya jika profil tepat, Muse terkonfirmasi login dan editor siap. Login SDK atau editor saja tidak cukup. Profil salah, login tidak jelas atau editor belum siap: tahan tindakan. Jika logout, ikuti R04.1. Hak pemohon dan rute tetap wajib. |
 | P02.1 | General dan main chat hanya untuk pemilik. Side chat pribadi tidak bisa diakses agen. Agen hanya memakai side chat miliknya. | Coba daftar, baca, revisi, pilih tombol dan ambil file memakai identitas lain. Semua ditolak tanpa membocorkan isi atau judul, sekalipun ID diketahui. |
 | P02.2 | Simpan asal percakapan sejak dibuat. Chat agen tidak pernah menciptakan topik, notifikasi, judul, riwayat, progres, pertanyaan, tombol atau file di Telegram. | Tiga judul sama: pribadi, agen, asal tak dikenal. Sebelum dan sesudah restart, hanya chat pribadi terverifikasi terlihat. Tidak ada akses khusus untuk “pemilik akun” lewat bot. |
 | P02.3 | Setiap tugas punya pemohon, sesi/tujuan balasan, akun, chat dan giliran asal. Jangan memilih dari judul, nama file atau chat terakhir. | Dua bot dengan nomor topik sama dan dua sesi agen menerima masing-masing hasil yang benar walau urutan selesai terbalik. Jika identitas hilang, tahan tindakan. |
@@ -124,8 +124,8 @@ Sumber: Blueprint §3–6 dan §8. Bridge tidak menjalankan atau mengendalikan s
 | R03.2 | Saat jaringan putus tunggu koneksi, saat halaman error coba muat ulang terbatas. Setelah restart pulihkan pekerjaan, pertanyaan dan pengiriman tertunda. | Tampilan kosong sementara tidak berarti tugas hilang. Cocokkan kembali pesan dan pilihan sebelum bertindak. Jika batas pemulihan tercapai, laporkan kendala tanpa perulangan tanpa akhir. |
 | R03.3 | Unduh ulang dari hasil yang sama; kirim ulang dari file tersimpan hanya saat kegagalan terkonfirmasi. | Jika konfirmasi prompt, klik, pembuatan chat atau pengiriman hilang, periksa dulu. Bila tak dapat dipastikan, tahan untuk pemeriksaan; jangan menebak sukses maupun mengulang buta. |
 | R03.4 | **F02.** Satu aksi logis hanya boleh diambil satu pelaksana pada satu waktu, termasuk pembuatan chat, prompt, pilihan dan pengiriman hasil. | Dua penangan bersamaan untuk update yang sama tidak menggandakan efek. Dua klik berbeda pada pertanyaan sekali pilih tetap menghasilkan satu keputusan. Dua instruksi yang sengaja identik dengan ID berbeda tetap diproses berurutan. Setelah putus, berlaku R03.3. |
-| R04.1 | Saat login kedaluwarsa, jeda hanya profil terkait dan beri tahu pemilik untuk login manual tanpa membuka informasi pekerjaan agen. | Lanjutkan pekerjaan semula hanya setelah bukti baru sesuai P01.3, tanpa mengalihkan atau mengirim ulang. Jika verifikasi mengganggu draf, tetap jeda dan pertahankan draf. |
-| R04.2 | Kontrol hilang, ganda, berubah atau identitas tidak cocok: hentikan tindakan yang terdampak. | Tidak mengklik koordinat tebakan. Catat penyebab secukupnya tanpa sandi, token, URL sesi, isi chat atau file privat. |
+| R04.1 | Saat Muse logout atau login kedaluwarsa, jeda profil terkait dan beri tahu pemilik untuk login manual tanpa mengungkap data agen. Profil lain tetap berjalan. | Setelah login manual, periksa kembali P01.3 sebelum melanjutkan tugas asal. Jangan mengandalkan status sebelum jeda, menimpa draf, mengalihkan atau mengulang instruksi. |
+| R04.2 | Kontrol hilang, ganda, berubah atau pemohon, profil maupun tujuan tidak cocok: hentikan tindakan yang terdampak. | Tidak mengklik koordinat tebakan. Catat penyebab secukupnya tanpa sandi, token, URL sesi, isi chat atau file privat. |
 | R04.3 | Target operasi sepanjang hari di VPS tanpa penonton desktop tersambung. | Dalam uji yang diizinkan, putuskan penampil, periksa hasil, sambungkan kembali untuk akses manual. Ukur jeda deteksi, waktu penerimaan, RAM/CPU, kegagalan dan langkah manual pascareboot secara terpisah. Jangan klaim ketersediaan sebelum terbukti. |
 
 ## 6. Apa yang masih harus dibuktikan atau diputuskan
@@ -133,7 +133,7 @@ Sumber: Blueprint §3–6 dan §8. Bridge tidak menjalankan atau mengendalikan s
 | Hal | Sikap selama belum pasti |
 |---|---|
 | Asal chat web lama dan jumlah riwayat pribadi saat pertama ditautkan | Hanya identitas yang terbukti boleh ditautkan. Jangan mengimpor riwayat massal atau menambahkan tombol riwayat tanpa keputusan. |
-| Bukti akun Muse dan transport file MCP | Verifikasi sinyal identitas native dan mekanisme transfer privat saat integrasi diizinkan. Tidak ada asumsi keduanya sudah tersedia. Saat tidak dapat diverifikasi, tahan aksi terkait. |
+| Status login Muse dan transport file MCP | Verifikasi sinyal login saat integrasi diizinkan. Status tidak jelas berarti tahan, bukan otomatis logout. Mekanisme transfer privat MCP tetap perlu dibuktikan. |
 | Navigasi General/topik, judul otomatis, komponen interaktif dan format media | Validasi dengan bot proyek pertama saat integrasi diizinkan. Jika platform tidak bisa meniru perilaku, catat selisih; jangan mengganti dengan pengalaman berbeda lalu menyebutnya lulus. |
 | Penanda akhir, batas paralel, jeda kunjungan dan pembatalan | Ukur per jenis pekerjaan dan profil. Tidak ada angka tetap atau asumsi semua tugas memakai subagent. |
 | Callback per tugas atau kelompok, mekanisme callback dan kesinambungan sesi Hermes | Pemberitahuan otomatis tetap target. Uji per tugas dahulu; jangan menunda pertanyaan demi kelompok. Pilihan pengelompokan dan penerimaan sesi pengganti masih terbuka. |
