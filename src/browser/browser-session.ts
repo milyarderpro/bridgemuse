@@ -110,46 +110,68 @@ export class BrowserSession<Page> {
     if (!this.isSameControl(browser, current)) {
       return { status: 'blocked', reason: 'control-unavailable' };
     }
-    const result = await this.resolvePage(current, profileId);
-    if (result.status === 'preparation-pending') return this.resumePreparation(result, accountId, current.processId);
-    if (result.status === 'blocked') return result;
-    const verified = await this.observeBrowser(profileId);
-    if (!this.isSameControl(current, verified)) {
-      return { status: 'blocked', reason: 'control-unavailable' };
+    const workspace = current.surface.status === 'missing'
+      ? await this.openMissingPage(current, profileId)
+      : current;
+    if (workspace.status === 'blocked') return workspace;
+    const { surface, processId, sdk } = workspace;
+    if (surface.status === 'preparation-pending') {
+      return this.resumePreparation(surface, profileId, accountId, workspace);
     }
-    if (!this.hasSamePage(verified, result.page) || verified.occupancy.startupPickerWindows !== 0) {
+    if (surface.status !== 'present' || surface.page.profileId !== profileId || !surface.page.targetId ||
+        workspace.occupancy.startupPickerWindows !== 0) {
       return { status: 'blocked', reason: 'surface-unsafe' };
     }
-    const expected = { processId: verified.processId, sdk: verified.sdk, surface: verified.surface };
+    const expected = { processId, sdk, surface };
+    if (!this.isCurrent(profileId, expected)) return { status: 'blocked', reason: 'control-unavailable' };
+
+    // CDP WindowID can change without a target event while the previous inventory is being verified.
+    const verified = await this.observeBrowser(profileId);
+    if (!this.isSameControl(workspace, verified)) return { status: 'blocked', reason: 'control-unavailable' };
+    if (verified.surface.status !== 'present' || !this.hasSamePage(surface.page, verified.surface.page) ||
+        verified.occupancy.startupPickerWindows !== 0) {
+      return { status: 'blocked', reason: 'surface-unsafe' };
+    }
     if (!this.isCurrent(profileId, expected)) return { status: 'blocked', reason: 'control-unavailable' };
 
     // Identity must be the last asynchronous check: the account can change on the same target.
-    const page = verified.surface.page;
+    const page = surface.page;
     const readiness = await this.observeMuse(page);
     const currentAfterVerification = this.isCurrent(profileId, expected);
     const resultAfterVerification = this.checkMuseReadiness(page, accountId, readiness);
-    if (!currentAfterVerification && resultAfterVerification.status === 'ready') {
+    if (currentAfterVerification) {
+      this.uncertainOpens.get(processId)?.delete(profileId);
+    } else if (resultAfterVerification.status === 'ready') {
       return { status: 'blocked', reason: 'control-unavailable' };
     }
     return resultAfterVerification;
   }
 
   private async resumePreparation(
-    pending: PendingPreparation<Page>, accountId: string, processId: string,
+    pending: PendingPreparation<Page>, profileId: string, accountId: string, browser: ConnectedBrowser<Page>,
   ): Promise<ProfileCheck<Page>> {
     const probe: { result?: ProfileCheck<Page> } = {};
     this.invalidateCurrentCounts();
     const occupancy = await pending.resumePreparation(async (page) => {
+      if (page.profileId !== profileId || !page.targetId ||
+          (probe.result && (probe.result.status !== 'ready' || !this.hasSamePage(probe.result.page, page)))) {
+        probe.result = { status: 'blocked', reason: 'surface-unsafe' };
+        return false;
+      }
       probe.result = this.checkMuseReadiness(page, accountId, await this.observeMuse(page));
       return probe.result.status === 'ready';
     });
     const result = probe.result;
-    if (!result) return { status: 'blocked', reason: 'surface-unsafe' };
-    if (result.status === 'ready') {
-      if (!occupancy || occupancy.startupPickerWindows !== 0) return { status: 'blocked', reason: 'surface-unsafe' };
-      this.recordOccupancy(occupancy);
-      this.uncertainOpens.get(processId)?.delete(result.page.profileId);
+    if (result && result.status !== 'ready') return result;
+    if (!result || !occupancy || occupancy.startupPickerWindows !== 0) {
+      return { status: 'blocked', reason: 'surface-unsafe' };
     }
+    const { processId, sdk } = browser;
+    if (!this.isCurrent(profileId, { processId, sdk, surface: { status: 'present', page: result.page } })) {
+      return { status: 'blocked', reason: 'control-unavailable' };
+    }
+    this.recordOccupancy(occupancy);
+    this.uncertainOpens.get(processId)?.delete(profileId);
     return result;
   }
 
@@ -201,11 +223,11 @@ export class BrowserSession<Page> {
       return { status: 'blocked', reason: 'relaunch-uncertain' };
     }
     this.attemptedRelaunches.add(browser.processId);
-    this.uncertainOpens.delete(browser.processId);
     try {
       await this.options.processControl.relaunchIfStillDead(BRIDGE_BROWSER_LOCATION, browser.processId);
       const recovered = await this.observeBrowser(profileId);
       if (recovered.status === 'owned-connected' && recovered.processId !== browser.processId) {
+        this.uncertainOpens.delete(browser.processId);
         return recovered;
       }
     } catch {
@@ -214,23 +236,13 @@ export class BrowserSession<Page> {
     return { status: 'blocked', reason: 'relaunch-uncertain' };
   }
 
-  private async resolvePage(
+  private async openMissingPage(
     browser: ConnectedBrowser<Page>, profileId: string,
-  ): Promise<ReadyResult<Page> | PendingPreparation<Page>> {
-    const { surface } = browser;
+  ): Promise<ConnectedBrowser<Page> | BlockedProfile> {
     const uncertain = this.uncertainOpens.get(browser.processId) ?? new Set<string>();
-    if (surface.status === 'unsafe') return { status: 'blocked', reason: 'surface-unsafe' };
-    if (surface.status === 'preparation-pending') return surface;
-    if (surface.status === 'present') {
-      if (surface.page.profileId !== profileId || !surface.page.targetId ||
-          browser.occupancy.startupPickerWindows !== 0) {
-        return { status: 'blocked', reason: 'surface-unsafe' };
-      }
-      uncertain.delete(profileId);
-      return { status: 'ready', page: surface.page };
-    }
     if (uncertain.has(profileId)) return { status: 'blocked', reason: 'open-uncertain' };
-    if (!this.isCurrent(profileId, { processId: browser.processId, sdk: browser.sdk, surface })) {
+    const { processId, sdk } = browser;
+    if (!this.isCurrent(profileId, { processId, sdk, surface: { status: 'missing' } })) {
       return { status: 'blocked', reason: 'control-unavailable' };
     }
 
@@ -247,12 +259,9 @@ export class BrowserSession<Page> {
     try {
       const observed = await this.observeBrowser(profileId);
       if (this.isSameControl(browser, observed)) {
-        if (observed.surface.status === 'preparation-pending') return observed.surface;
-        if (opened?.profileId === profileId && opened.targetId && this.hasSamePage(observed, opened)) {
-          uncertain.delete(profileId);
-          if (observed.occupancy.startupPickerWindows !== 0) return { status: 'blocked', reason: 'surface-unsafe' };
-          return { status: 'ready', page: observed.surface.page };
-        }
+        if (observed.surface.status === 'preparation-pending') return observed;
+        if (opened?.profileId === profileId && opened.targetId && observed.surface.status === 'present' &&
+            this.hasSamePage(observed.surface.page, opened)) return observed;
       }
     } catch {
       // A failed observation is not evidence that the SDK open did not happen.
@@ -267,10 +276,8 @@ export class BrowserSession<Page> {
       observed.sdk === previous.sdk;
   }
 
-  private hasSamePage(browser: ConnectedBrowser<Page>, page: ProfilePage<Page>):
-    browser is ConnectedBrowser<Page> & { surface: { status: 'present'; page: ProfilePage<Page> } } {
-    return browser.surface.status === 'present' && browser.surface.page.targetId === page.targetId &&
-      browser.surface.page.profileId === page.profileId;
+  private hasSamePage(previous: ProfilePage<Page>, page: ProfilePage<Page>): boolean {
+    return previous.targetId === page.targetId && previous.profileId === page.profileId && previous.page === page.page;
   }
 
   private checkMuseReadiness(page: ProfilePage<Page>, accountId: string, readiness: MuseReadiness): ProfileCheck<Page> {

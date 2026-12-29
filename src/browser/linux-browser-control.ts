@@ -113,16 +113,13 @@ export function matchesLinuxTargets(
   if (new Set(expected.map(({ id }) => id)).size !== expected.length || rawById.size !== raw.length ||
       raw.some(({ targetId, subtype }) => !targetId || subtype !== undefined)) return false;
 
-  const mainIds = new Set<string>();
   let work: CloseTarget | undefined;
   let hasPicker = false;
   for (const known of expected) {
     const target = rawById.get(known.id);
     if (!target || !isSameProfilePageUrl(known.url, target.url)) return false;
-    if (known.kind === 'unknown') {
-      if (target.type !== 'browser_ui' && target.type !== 'iframe' && target.type !== 'tab') return false;
-      continue;
-    }
+    // Leave companions in the map for the exact type and parent checks below.
+    if (known.kind === 'unknown') continue;
     if (known.kind === 'picker') {
       if (hasPicker || !isRawPicker(target)) return false;
       hasPicker = true;
@@ -130,7 +127,7 @@ export function matchesLinuxTargets(
       if (work || target.type !== 'page' || target.targetId !== workTargetId) return false;
       work = target;
     }
-    mainIds.add(known.id);
+    rawById.delete(known.id);
   }
 
   // The native tab and omnibox popups can lack CDP parents. Admit them only around
@@ -138,14 +135,13 @@ export function matchesLinuxTargets(
   let tabs = 0;
   let omniboxPopups = 0;
   let newTabFrames = 0;
-  return raw.every((target) => {
-    if (mainIds.has(target.targetId)) return true;
+  return [...rawById.values()].every((target) => {
     if (!work) return false;
+    if ((target.type === 'tab' || target.type === 'browser_ui') && work.browserContextId !== undefined &&
+        target.browserContextId !== undefined && work.browserContextId !== target.browserContextId) return false;
     switch (target.type) {
       case 'tab':
         tabs += 1;
-        if (work.browserContextId !== undefined && target.browserContextId !== undefined &&
-            work.browserContextId !== target.browserContextId) return false;
         return tabs === 1 && isSameProfilePageUrl(work.url, target.url) &&
           (target.parentId === undefined || target.parentId === work.targetId) &&
           (work.parentId === undefined || work.parentId === target.targetId);

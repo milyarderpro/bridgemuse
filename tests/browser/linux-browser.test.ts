@@ -324,14 +324,23 @@ test('Linux companions: explicit foreign metadata blocks inventory and process c
   const omnibox = { targetId: 'omnibox', type: 'browser_ui', url: 'chrome://omnibox-popup.top-chrome/' };
   const aim = { ...omnibox, targetId: 'aim', url: `${omnibox.url}omnibox_popup_aim.html` };
   const proof = { targets: [page], authorize: () => true };
+  const popup = { id: omnibox.targetId, kind: 'unknown', url: omnibox.url } satisfies WindowTarget;
   assert.equal(matchesLinuxTargets([page], [work, tab, omnibox, aim], page.id), true);
+  assert.equal(matchesLinuxTargets([page, popup], [work, tab, omnibox, aim], page.id), true);
+  assert.equal(matchesLinuxTargets([page, popup], [work, tab, { ...omnibox, browserContextId: 'context-A' }, aim], page.id), true);
+  const companion = { id: tab.targetId, kind: 'unknown', url: tab.url } satisfies WindowTarget;
+  assert.equal(matchesLinuxTargets([page, companion], [work, tab], page.id), true);
+  assert.equal(matchesLinuxTargets([page, companion], [work, { ...tab, type: 'page' }], page.id), false);
+  assert.equal(matchesLinuxTargets([page, companion, companion], [work, tab], page.id), false);
 
   for (const [cause, actual] of [
     ['foreign tab context', [work, { ...tab, browserContextId: 'context-B' }, omnibox, aim]],
+    ['foreign omnibox context', [work, tab, { ...omnibox, browserContextId: 'context-B' }, aim]],
     ['foreign omnibox parent', [work, tab, { ...omnibox, parentId: 'foreign' }, aim]],
   ] satisfies Array<[string, Parameters<typeof matchesLinuxTargets>[1]]>) {
     await context.test(`${cause}: matcher rejects`, () => {
       assert.equal(matchesLinuxTargets([page], actual, page.id), false);
+      assert.equal(matchesLinuxTargets([page, popup], actual, page.id), false);
     });
     await context.test(`${cause}: no Browser.close`, async () => {
       let commands = 0;

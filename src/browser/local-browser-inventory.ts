@@ -28,6 +28,7 @@ export interface WindowInventory {
   // Only the exact startup picker can have a target ID without a CDP WindowID.
   windowIds: ReadonlyMap<string, number | undefined>;
   revision: number;
+  picker?: WindowTarget;
 }
 
 export class LocalBrowserInventory {
@@ -36,6 +37,7 @@ export class LocalBrowserInventory {
   private peakWindows = 0;
   private peakPages = 0;
   private startupPickerId?: string;
+  private startupObserved = false;
   private pickerWasProven = false;
 
   constructor(source: InventorySource) {
@@ -66,25 +68,20 @@ export class LocalBrowserInventory {
     return { targets, windows };
   }
 
-  confirmStartingPicker(snapshot: WindowInventory, id: string): boolean {
-    if (snapshot.revision !== 0 || snapshot.targets.length !== 1 || snapshot.windows.length !== 1 ||
-        !this.isStartupPicker(id)) return false;
-    this.pickerWasProven = true;
-    return true;
-  }
-
   isStartupPicker(id: string): boolean {
-    return id === this.startupPickerId;
+    return this.pickerWasProven && id === this.startupPickerId;
   }
 
   async read(): Promise<WindowInventory | undefined> {
+    const firstRead = !this.startupObserved;
+    this.startupObserved = true;
     const revision = this.revision;
     const { targets: observedTargets, windows } = this.sample();
     const targets = observedTargets.filter(({ kind }) => kind !== 'unknown');
     if (!windows || targets.length !== windows.length) return undefined;
     const [picker, extraPicker] = targets.filter(({ kind }) => kind === 'picker');
     const capturedPicker = this.source.launchPicker;
-    if (extraPicker || (picker && (!capturedPicker || !this.isStartupPicker(picker.id) ||
+    if (extraPicker || (picker && (!capturedPicker || picker.id !== this.startupPickerId ||
         !windows.includes(capturedPicker.xWindow)))) return undefined;
 
     const windowIds = new Map<string, number | undefined>();
@@ -103,8 +100,12 @@ export class LocalBrowserInventory {
       windowIds.set(target.id, windowId);
     }
     if (!await this.source.verifyTargets(observedTargets)) return undefined;
-    const inventory = { revision, targets, observedTargets, windows, windowIds };
-    return this.isCurrent(inventory) ? inventory : undefined;
+    const inventory = { revision, targets, observedTargets, windows, windowIds, picker };
+    if (!this.isCurrent(inventory)) return undefined;
+    // Only the first uninterrupted observation can establish startup provenance.
+    if (picker && firstRead && revision === 0 && targets.length === 1) this.pickerWasProven = true;
+    if (picker && !this.isStartupPicker(picker.id)) return undefined;
+    return inventory;
   }
 
   isCurrent(inventory: WindowInventory): boolean {
@@ -119,11 +120,11 @@ export class LocalBrowserInventory {
   }
 
   occupancy(inventory?: WindowInventory): Occupancy {
-    const pickerWindows = inventory?.targets.filter(({ kind }) => kind === 'picker').length;
+    const pickerWindows = inventory?.picker ? 1 : 0;
     return {
-      windows: inventory && pickerWindows !== undefined ? inventory.windows.length - pickerWindows : null,
-      pages: inventory?.targets.filter(({ kind }) => kind === 'page').length ?? null,
-      startupPickerWindows: pickerWindows ?? null,
+      windows: inventory ? inventory.windows.length - pickerWindows : null,
+      pages: inventory ? inventory.targets.length - pickerWindows : null,
+      startupPickerWindows: inventory ? pickerWindows : null,
       peakWindows: this.peakWindows,
       peakPages: this.peakPages,
       peakStartupPickerWindows: this.pickerWasProven ? 1 : 0,

@@ -38,8 +38,6 @@ export class OwnedBrowserGeneration<Page> {
   private readonly pages = new Map<string, WorkPage<Page>>();
   private readonly uncertainOpens = new Set<string>();
   private snapshot?: WindowInventory;
-  private pickerId?: string;
-  private startupObserved = false;
   private busy = false;
   private stopping = false;
 
@@ -85,7 +83,7 @@ export class OwnedBrowserGeneration<Page> {
     if (this.busy || !snapshot || !this.isCurrentInventory(snapshot)) return false;
     const current = this.surface(profileId, snapshot);
     return expected.status === 'missing' ? current.status === 'missing' :
-      current.status === 'present' && current.page === expected.page && this.pickerCount(snapshot) === 0;
+      current.status === 'present' && current.page === expected.page && !snapshot.picker;
   }
 
   private surface(profileId: string, snapshot: WindowInventory): ProfileSurface<Page> {
@@ -107,24 +105,14 @@ export class OwnedBrowserGeneration<Page> {
     return { status: 'present', page: record.page };
   }
 
-  private pickerCount(snapshot: WindowInventory): number {
-    return snapshot.targets.filter(({ kind }) => kind === 'picker').length;
-  }
-
   private isCurrentInventory(snapshot: WindowInventory): boolean {
     return this.isConnected() && this.inventory.isCurrent(snapshot);
   }
 
   private async refresh(): Promise<WindowInventory | undefined> {
     if (!this.isConnected()) return undefined;
-    const isFirstObservation = !this.startupObserved;
-    this.startupObserved = true;
     const snapshot = await this.inventory.read();
-    if (!snapshot || !this.isConnected()) {
-      this.snapshot = undefined;
-      return undefined;
-    }
-    if (!this.hasKnownTargets(snapshot, isFirstObservation)) {
+    if (!snapshot || !this.isConnected() || !this.hasKnownTargets(snapshot)) {
       this.snapshot = undefined;
       return undefined;
     }
@@ -132,14 +120,7 @@ export class OwnedBrowserGeneration<Page> {
     return snapshot;
   }
 
-  private hasKnownTargets(snapshot: WindowInventory, isFirstObservation: boolean): boolean {
-    const pickers = snapshot.targets.filter(({ kind }) => kind === 'picker');
-    if (pickers.length > 1) return false;
-    const [picker] = pickers;
-    if (picker) {
-      if (isFirstObservation && this.inventory.confirmStartingPicker(snapshot, picker.id)) this.pickerId = picker.id;
-      if (picker.id !== this.pickerId || !this.inventory.isStartupPicker(picker.id)) return false;
-    }
+  private hasKnownTargets(snapshot: WindowInventory): boolean {
     return snapshot.targets.every(({ kind, id }) => {
       if (kind === 'picker') return true;
       const record = [...this.pages.values()].find(({ page }) => page.targetId === id);
@@ -218,15 +199,32 @@ export class OwnedBrowserGeneration<Page> {
     if (this.busy || this.pages.get(page.profileId) !== record) return undefined;
     this.busy = true;
     try {
-      const verified = await this.refresh();
+      let verified = await this.refresh();
       if (!verified || !this.canResumePreparation(record, verified)) throw new Error('Muse workspace is unverified');
-      if (record.pendingPreparation === 'verify') return await this.verifyPreparedPage(record, verifyMuse);
-      const museVerified = await verifyMuse(page);
-      if (!this.isCurrentMusePage(verified, page)) throw new Error('Muse workspace is no longer verified');
-      if (!museVerified) return undefined;
-      await this.completePreparation(record, verified);
-      if (record.pendingPreparation === 'prepare') return undefined;
-      return await this.verifyPreparedPage(record, verifyMuse);
+      if (record.pendingPreparation !== 'verify') {
+        const museVerified = await verifyMuse(page);
+        if (!this.isCurrentMusePage(verified, page)) throw new Error('Muse workspace is no longer verified');
+        if (!museVerified) return undefined;
+        await this.completePreparation(record, verified);
+        if (record.pendingPreparation === 'prepare') return undefined;
+        record.pendingPreparation = 'prepare';
+        // Preparation or closing the picker can change the account on the same page.
+        verified = await this.refresh();
+        if (!verified || !this.isCurrentMusePage(verified, page) ||
+            (record.pickerCloseUnconfirmed && !this.hasOnlyWorkWindow(verified, record))) {
+          throw new Error('Prepared Muse workspace is unverified');
+        }
+      }
+      record.pendingPreparation = 'prepare';
+      if (verified.picker) throw new Error('Startup picker remains');
+      if (!await verifyMuse(page) || !record.draftIsSafe?.() || !this.isCurrentMusePage(verified, page)) {
+        record.draftIsSafe = undefined;
+        return undefined;
+      }
+      record.pendingPreparation = undefined;
+      record.pickerCloseUnconfirmed = false;
+      this.uncertainOpens.delete(page.profileId);
+      return this.inventory.occupancy(verified);
     } finally {
       this.busy = false;
     }
@@ -235,28 +233,6 @@ export class OwnedBrowserGeneration<Page> {
   private canResumePreparation(record: WorkPage<Page>, snapshot: WindowInventory): boolean {
     const canRetry = record.pickerCloseUnconfirmed ? this.hasOnlyWorkWindow(snapshot, record) : !!record.pendingPreparation;
     return canRetry && this.isCurrentMusePage(snapshot, record.page);
-  }
-
-  private async verifyPreparedPage(
-    record: WorkPage<Page>, verifyMuse: (page: ProfilePage<Page>) => Promise<boolean>,
-  ): Promise<Occupancy | undefined> {
-    // A confirmed picker close can be followed by an account change on the same page.
-    record.pendingPreparation = 'prepare';
-    const { page } = record;
-    const snapshot = await this.refresh();
-    if (!snapshot || this.pickerCount(snapshot) !== 0 || !this.isCurrentMusePage(snapshot, page) ||
-        (record.pickerCloseUnconfirmed && !this.hasOnlyWorkWindow(snapshot, record))) {
-      throw new Error('Prepared Muse workspace is unverified');
-    }
-    const museVerified = await verifyMuse(page);
-    if (!museVerified || !record.draftIsSafe?.() || !this.isCurrentMusePage(snapshot, page)) {
-      record.draftIsSafe = undefined;
-      return undefined;
-    }
-    record.pendingPreparation = undefined;
-    record.pickerCloseUnconfirmed = false;
-    this.uncertainOpens.delete(page.profileId);
-    return this.inventory.occupancy(snapshot);
   }
 
   private isCurrentMusePage(snapshot: WindowInventory, page: ProfilePage<Page>): boolean {
@@ -270,11 +246,12 @@ export class OwnedBrowserGeneration<Page> {
     if (!stillCurrent()) throw new Error('Muse workspace is unverified');
     record.draftIsSafe = await this.prepareMuse(page, stillCurrent);
     if (!stillCurrent()) throw new Error('Muse workspace is no longer verified');
-    const picker = this.browser.launchPicker;
-    const hasPicker = picker && verified.targets.some(({ id, kind }) => id === picker.targetId && kind === 'picker');
-    record.pendingPreparation = !record.draftIsSafe || (!!hasPicker && !record.draftIsSafe()) ? 'prepare' : undefined;
-    if (record.pendingPreparation) return;
-    if (hasPicker) {
+    if (!record.draftIsSafe || (verified.picker && !record.draftIsSafe())) {
+      record.pendingPreparation = 'prepare';
+      return;
+    }
+    record.pendingPreparation = undefined;
+    if (verified.picker) {
       verified = await this.closeStartupPicker(verified, record);
       if (!stillCurrent()) throw new Error('Muse workspace changed after picker close');
     }
@@ -297,7 +274,7 @@ export class OwnedBrowserGeneration<Page> {
   private async closeStartupPicker(inventory: WindowInventory, work: WorkPage<Page>): Promise<WindowInventory> {
     const picker = this.browser.launchPicker;
     if (!picker || picker.xWindow === work.xWindow) throw new Error('Startup picker window is unproven');
-    const authorize = () => picker.targetId === this.pickerId && this.inventory.isStartupPicker(picker.targetId) &&
+    const authorize = () => picker.targetId === inventory.picker?.id && this.inventory.isStartupPicker(picker.targetId) &&
       inventory.targets.length === 2 && inventory.windows.includes(picker.xWindow) &&
       inventory.windows.includes(work.xWindow) && inventory.windowIds.get(work.page.targetId) === work.windowId &&
       this.hasMusePage(inventory, work.page) && this.browser.isLivePage(work.page) &&
@@ -336,7 +313,7 @@ export class OwnedBrowserGeneration<Page> {
   }
 
   private canClose(snapshot: WindowInventory): boolean {
-    if (this.pickerCount(snapshot) !== 0) return false;
+    if (snapshot.picker) return false;
     for (const { page } of this.pages.values()) {
       if (this.getPageTarget(snapshot, page.targetId) && this.surface(page.profileId, snapshot).status !== 'present') {
         return false;

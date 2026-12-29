@@ -549,6 +549,21 @@ test('review: a picker that appears after an empty startup is never closed', asy
   assert.deepEqual(calls, ['launch']);
 });
 
+test('a failed first inventory cannot establish startup picker provenance on retry', async () => {
+  const { control, state, calls } = fixture();
+  await control.start();
+  state.rawPickerInventoryKnown = false;
+  const first = await control.observe(location, 'profile-a');
+  state.rawPickerInventoryKnown = true;
+  const later = await control.observe(location, 'profile-a');
+  for (const observation of [first, later]) {
+    if (observation.status !== 'owned-connected') assert.fail('expected connection');
+    assert.equal(observation.surface.status, 'unsafe');
+    assert.equal(observation.occupancy.peakStartupPickerWindows, 0);
+  }
+  assert.deepEqual(calls, ['launch']);
+});
+
 test('picker recovery: an unexplained X11 window prevents proceeding with the picker', async () => {
   const { control, state, calls } = fixture();
   await control.start();
@@ -699,6 +714,55 @@ test('holds a previously owned target if its proven CDP or X11 window changes', 
     assert.equal(changed.surface.status, 'unsafe');
     await assert.rejects(() => control.close());
   }
+});
+
+test('reuse rejects a CDP window change during post-SDK target verification without a target event', async () => {
+  const { control, runtime, windowIds } = fixture();
+  let identityChecks = 0;
+  const session = new BrowserSession({
+    processControl: control,
+    bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+    async observeMuse() {
+      identityChecks += 1;
+      return { status: 'editor-ready', nativeAccountId: '101' };
+    },
+    async alertOwner() { assert.fail('unexpected alert'); },
+  });
+  await control.start();
+  assert.equal((await session.ensureReady('profile-a')).status, 'ready');
+  const initialChecks = identityChecks;
+  const verifyTargets = runtime.verifyTargets;
+  let observations = 0;
+  runtime.verifyTargets = async (targets) => {
+    observations += 1;
+    if (observations === 2) windowIds.set('work', 99);
+    return verifyTargets(targets);
+  };
+  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'surface-unsafe' });
+  assert.equal(identityChecks, initialChecks);
+});
+
+test('concurrent readiness and later reuse share one work window and preserve an unsafe draft', async () => {
+  const { control, calls, state } = fixture();
+  const session = new BrowserSession({
+    processControl: control,
+    bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+    async observeMuse() { return { status: 'editor-ready', nativeAccountId: '101' }; },
+    async alertOwner() { assert.fail('unexpected alert'); },
+  });
+  await control.start();
+  const requests = Array.from({ length: 8 }, () => session.ensureReady('profile-a'));
+  const results = await Promise.all(requests);
+  assert.equal(results[0].status, 'ready');
+  for (const result of results) assert.equal(result, results[0]);
+  assert.deepEqual(await session.ensureReady('profile-a'), results[0]);
+  state.canUseMuse = false;
+  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'surface-unsafe' });
+  assert.deepEqual(state.windows, ['0x2']);
+  assert.deepEqual(calls, ['launch', 'open:profile-a', 'navigate:page-a:about:blank', 'prepare', 'picker:picker']);
+  assert.deepEqual(session.getOccupancy(), {
+    pages: 1, windows: 1, startupPickerWindows: 0, peakPages: 1, peakWindows: 2, peakStartupPickerWindows: 1,
+  });
 });
 
 test('frozen session rechecks identity on reuse and waits for the residual window to disappear before recovering', async () => {

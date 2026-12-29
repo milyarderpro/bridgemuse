@@ -114,6 +114,37 @@ function fixture() {
   return { session, state, surfaces, readiness, calls, alerts, occupancy };
 }
 
+test('pending identity cannot cross profiles or switch page handles on the same target', async () => {
+  for (const replacement of [otherPage, { ...page, page: 'replacement' }]) {
+    const { session, surfaces, occupancy, readiness, calls } = fixture();
+    readiness.set(replacement.profileId, { status: 'editor-ready', nativeAccountId: '101' });
+    surfaces.set(page.profileId, {
+      status: 'preparation-pending',
+      async resumePreparation(verify) {
+        assert.ok(await verify(page));
+        if (!await verify(replacement)) return undefined;
+        return { ...occupancy, startupPickerWindows: 0 };
+      },
+    });
+    assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'surface-unsafe' });
+    assert.deepEqual(calls, ['auth', 'lookup:profile-a', 'verify:profile-a']);
+  }
+});
+
+test('a pending account proof expires if control changes before the page is published', async () => {
+  const { session, state, surfaces, occupancy } = fixture();
+  surfaces.set(page.profileId, {
+    status: 'preparation-pending',
+    async resumePreparation(verify) {
+      assert.ok(await verify(page));
+      surfaces.set(page.profileId, { status: 'present', page });
+      state.process = { status: 'owned-connected', processId: 'generation-2' };
+      return { ...occupancy, startupPickerWindows: 0 };
+    },
+  });
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'control-unavailable' });
+});
+
 test('review: verifies native identity after the final browser snapshot even on the same target', async () => {
   const { session, state, readiness, alerts } = fixture();
   assert.equal((await session.ensureReady('profile-a')).status, 'ready');
@@ -125,22 +156,20 @@ test('review: verifies native identity after the final browser snapshot even on 
     }
   };
   assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'account-mismatch' });
+  assert.equal(snapshots, 3, 'reuse refreshes the resolved workspace before identity');
   assert.deepEqual(alerts, [{ profileId: 'profile-a', reason: 'account-mismatch' }]);
 });
 
 test('review: rejects generation change or disconnect while the identity observer is pending', async () => {
   for (const change of ['generation-change', 'disconnect']) {
-    const { session, state } = fixture();
-    let snapshots = 0;
-    state.afterBrowserSnapshot = () => { snapshots += 1; };
+    const { session, state, calls } = fixture();
+    state.afterBrowserSnapshot = (_profileId, surface) => { calls.push(`snapshot:${surface.status}`); };
     state.afterMuseSnapshot = async () => {
-      // On a new open the identity read must follow all four browser observations.
-      if (snapshots === 4) {
-        state.process = change === 'disconnect' ? { status: 'owned-disconnected' }
-          : { status: 'owned-connected', processId: 'generation-2' };
-      }
+      state.process = change === 'disconnect' ? { status: 'owned-disconnected' }
+        : { status: 'owned-connected', processId: 'generation-2' };
     };
     assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'control-unavailable' });
+    assert.deepEqual(calls.slice(-4), ['open:profile-a', 'snapshot:present', 'snapshot:present', 'verify:profile-a']);
   }
 });
 
@@ -300,6 +329,33 @@ test('reconciles an uncertain open without issuing another open', async () => {
   Object.assign(occupancy, { windows: 1, pages: 1, startupPickerWindows: 0 });
   assert.deepEqual(await session.ensureReady('profile-a'), { status: 'ready', page });
   assert.equal(calls.filter((call) => call === 'open:profile-a').length, 1);
+});
+
+test('a stale present observation cannot clear a lost open across disconnect and failed relaunch', async () => {
+  const { session, state, surfaces, calls, occupancy } = fixture();
+  state.failOpen = true;
+  const uncertain = { status: 'blocked', reason: 'open-uncertain' };
+  assert.deepEqual(await session.ensureReady(page.profileId), uncertain);
+  state.process = { status: 'owned-disconnected' };
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'control-disconnected' });
+  state.process = { status: 'owned-dead', processId: 'generation-1', directory: 'unknown' };
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'ownership-unknown' });
+  state.process.directory = 'free';
+  state.failRelaunch = true;
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'relaunch-uncertain' });
+  state.process = { status: 'owned-connected', processId: 'generation-1' };
+  assert.deepEqual(await session.ensureReady(page.profileId), uncertain);
+  surfaces.set(page.profileId, { status: 'present', page });
+  Object.assign(occupancy, { windows: 1, pages: 1, startupPickerWindows: 0 });
+  let observations = 0;
+  state.afterBrowserSnapshot = () => {
+    observations += 1;
+    if (observations === 2) surfaces.clear();
+  };
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'control-unavailable' });
+  assert.deepEqual(await session.ensureReady(page.profileId), uncertain);
+  assert.equal(calls.filter((call) => call === 'open:profile-a').length, 1);
+  assert.equal(calls.filter((call) => call.startsWith('relaunch:')).length, 1);
 });
 
 test('does not report stale current counts after an unconfirmed open', async () => {

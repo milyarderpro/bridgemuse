@@ -280,6 +280,24 @@ test('holds a changed permanent thread even when both route reads are authorized
   });
 });
 
+test('a changed account on the same target supersedes a shared readiness check during recovery', async context => {
+  using store = openBridgeStore(databasePath(context), access);
+  persistTask(store);
+  store.bindThread(topicOwner, conversationId, 'original-thread');
+  let observations = 0;
+  const { browser } = browserFixture({
+    readDocument() {
+      observations += 1;
+      return museDocument(observations === 1 ? museAccountId : '802');
+    },
+  });
+  const concurrent = browser.ensureReady(profileId);
+  const recovery = planTaskRecovery({ store, browser }, { principal: topicOwner, taskId });
+  assert.equal((await concurrent).status, 'ready');
+  assert.deepEqual(await recovery, { status: 'blocked', reason: 'account-mismatch' });
+  assert.equal(observations, 2);
+});
+
 test('fails closed when identity becomes unavailable after session readiness', async context => {
   using store = openBridgeStore(databasePath(context), access);
   persistTask(store);
