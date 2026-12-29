@@ -53,8 +53,15 @@ test('picker recovery: raw CDP permits the exact Linux companions only around th
     'the new-tab inventory accepts the exact omnibox AIM document in Puppeteer and raw CDP');
   assert.equal(matchesLinuxTargets(initialTargets, initialInventory.map((target) =>
     target === newTab ? { ...newTab, url: 'chrome://new-tab-page/' } : target), work.targetId), true);
+  const googleBar = { ...iframe, url: 'chrome-untrusted://new-tab-page/one-google-bar' };
+  const withGoogleBar = initialInventory.map(target => target === iframe ? googleBar : target);
+  assert.equal(matchesLinuxTargets(initialTargets, withGoogleBar, work.targetId), true);
   assert.equal(matchesLinuxTargets(initialTargets,
-    initialInventory.map((target) => target === iframe ? { ...iframe, parentId: 'foreign' } : target), work.targetId), false);
+    withGoogleBar.map(target => target === googleBar ? { ...googleBar, parentId: 'foreign' } : target), work.targetId), false);
+  assert.equal(matchesLinuxTargets(initialTargets,
+    withGoogleBar.map(target => target === googleBar ? { ...googleBar, url: `${googleBar.url}?fixture=1` } : target), work.targetId), true);
+  assert.equal(matchesLinuxTargets(initialTargets,
+    withGoogleBar.map(target => target === googleBar ? { ...googleBar, url: `${googleBar.url}/unknown` } : target), work.targetId), false);
   assert.equal(matchesLinuxTargets(initialTargets,
     initialInventory.map((target) => target === iframe ? { ...iframe, url: 'https://example.invalid/' } : target),
     work.targetId), false);

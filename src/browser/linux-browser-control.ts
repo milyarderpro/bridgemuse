@@ -99,10 +99,13 @@ const OMNIBOX_POPUP_URLS = new Set([
 function isNewTabFrame(target: CloseTarget, work: CloseTarget): boolean {
   if (target.parentId !== work.targetId || !target.parentFrameId ||
       !isSameProfilePageUrl(work.url, 'chrome://newtab/')) return false;
-  if (target.url === NEW_TAB_FRAME_URL) return true;
-  if (!target.url.startsWith(`${NEW_TAB_FRAME_URL}?`)) return false;
-  const query = target.url.slice(NEW_TAB_FRAME_URL.length + 1);
-  return query.length <= MAX_NEW_TAB_QUERY_LENGTH && !/[^!-~]|#/u.test(query);
+  const oneGoogleBar = `${NEW_TAB_FRAME_URL}one-google-bar`;
+  if (target.url === NEW_TAB_FRAME_URL || target.url === oneGoogleBar) return true;
+  const prefix = target.url.startsWith(`${NEW_TAB_FRAME_URL}?`) ? `${NEW_TAB_FRAME_URL}?` :
+    target.url.startsWith(`${oneGoogleBar}?`) ? `${oneGoogleBar}?` : undefined;
+  if (!prefix) return false;
+  const query = target.url.slice(prefix.length);
+  return query.length > 0 && query.length <= MAX_NEW_TAB_QUERY_LENGTH && !/[^!-~]|#/u.test(query);
 }
 
 export function matchesLinuxTargets(

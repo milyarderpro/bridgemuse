@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "m1": "/usr/bin/flock --nonblock --no-fork src/cli/m1.ts .tools/node24/bin/node src/cli/m1.ts",
     "test": "node --test \"tests/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   },
