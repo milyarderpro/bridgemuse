@@ -314,7 +314,8 @@ for (const { readiness, reason } of [
     const { control, calls, state } = fixture();
     state.museReady = false;
     const alerts: OwnerAlert[] = [];
-    let observedReadiness: MuseReadiness = readiness;
+    const oldDocument = { startedAtMs: 100, observedAtMs: 200, networkNavigation: true };
+    let observedReadiness: MuseReadiness = { ...readiness, document: oldDocument };
     const session = new BrowserSession({
       processControl: control,
       bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
@@ -336,8 +337,17 @@ for (const { readiness, reason } of [
     assert.equal('page' in held.surface, false);
     await assert.rejects(() => control.close());
 
-    observedReadiness = { status: 'editor-ready', nativeAccountId: '101' };
     state.museReady = true;
+    if (reason === 'muse-login-required') {
+      observedReadiness = { status: 'editor-ready', nativeAccountId: '101', document: oldDocument };
+      assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'account-unverified' });
+      assert.deepEqual(state.windows, ['0x1', '0x2']);
+      assert.deepEqual(alerts.pop(), { profileId: 'profile-a', reason: 'account-unverified' });
+      assert.equal(calls.pop(), 'identity');
+    }
+    observedReadiness = { status: 'editor-ready', nativeAccountId: '101', document: {
+      startedAtMs: 300, observedAtMs: 350, networkNavigation: true,
+    } };
     state.beforePickerClose = () => assert.equal(calls.at(-1), 'prepare');
     assert.deepEqual(await session.ensureReady('profile-a'), {
       status: 'ready', page: { profileId: 'profile-a', targetId: 'work', page: 'page-a' },
@@ -347,6 +357,34 @@ for (const { readiness, reason } of [
     assert.deepEqual(calls.slice(5), ['identity', 'prepare', 'picker:picker', 'identity']);
   });
 }
+
+test('F01 first open: manual login resumes pending preparation on a document loaded during pause', async () => {
+  const { control, calls, state } = fixture();
+  state.museReady = false;
+  let readiness: MuseReadiness = {
+    status: 'login-required', document: { startedAtMs: 100, observedAtMs: 200, networkNavigation: true },
+  };
+  const session = new BrowserSession({
+    processControl: control,
+    bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+    async observeMuse() { return readiness; },
+    async alertOwner() {},
+  });
+  await control.start();
+  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'muse-login-required' });
+  await session.pauseForManualLogin('profile-a');
+  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'manual-login-paused' });
+
+  state.museReady = true;
+  readiness = { status: 'editor-ready', nativeAccountId: '101', document: {
+    startedAtMs: 250, observedAtMs: 300, networkNavigation: true,
+  } };
+  assert.deepEqual(await session.resumeAfterManualLogin('profile-a'), {
+    status: 'ready', page: { profileId: 'profile-a', targetId: 'work', page: 'page-a' },
+  });
+  assert.deepEqual(state.windows, ['0x2']);
+  assert.deepEqual(calls, ['launch', 'open:profile-a', 'navigate:page-a:about:blank', 'prepare', 'prepare', 'picker:picker']);
+});
 
 test('F01 first open: a changed window during the retry probe prevents preparation or picker close', async () => {
   const { control, calls, state } = fixture();

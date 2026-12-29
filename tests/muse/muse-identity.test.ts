@@ -3,7 +3,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import type { Page } from 'puppeteer-core';
 import type { BrowserSessionOptions } from '../../src/browser/session-control.ts';
-import { observeMuse, type MuseWindow } from '../../src/muse/muse-identity.ts';
+import { observeMuse, type MuseEvaluationRealm, type MuseWindow } from '../../src/muse/muse-identity.ts';
 
 const provider = 'a:"AuthContextProvider"\n';
 const moduleRow = 'b:I[42,[],"$a"]\n';
@@ -53,8 +53,13 @@ function observe(scope: MuseWindow) {
   const observer = observeMuse satisfies BrowserSessionOptions<Page>['observeMuse'];
   return observer({
     profileId: 'profile', targetId: 'target',
-    page: { evaluate: async inspect => inspect(scope) },
+    page: evaluationPage(async (inspect, mode) => inspect(mode, scope)),
   });
+}
+
+type EvaluationPage = Parameters<typeof observeMuse>[0]['page'];
+function evaluationPage(evaluate: MuseEvaluationRealm['evaluate']): EvaluationPage {
+  return { mainFrame: () => ({ isolatedRealm: () => ({ evaluate }) }) };
 }
 
 test('only direct linked auth props establish the exact decimal ID across chunks', async () => {
@@ -146,13 +151,13 @@ test('the observer serializes on its own and accepts a push without a semicolon'
   let evaluations = 0;
   const result = await observeMuse({
     profileId: 'profile', targetId: 'target',
-    page: { evaluate: async inspect => {
+    page: evaluationPage(async inspect => {
       evaluations += 1;
       // Execute only the trusted application callback; the synthetic page is input data.
       return runInNewContext(`(${inspect.toString()})()`, { window: scope }, {
         contextCodeGeneration: { strings: false, wasm: false },
       });
-    } },
+    }),
   });
   assert.equal(evaluations, 1);
   assert.equal(JSON.stringify(result), JSON.stringify({ status: 'editor-ready', nativeAccountId: '12345' }));
@@ -270,8 +275,30 @@ test('evaluation failure returns only unavailable', async () => {
   let evaluations = 0;
   const result = await observeMuse({
     profileId: 'profile', targetId: 'target',
-    page: { evaluate: async () => { evaluations += 1; throw new Error('private error'); } },
+    page: evaluationPage(async () => { evaluations += 1; throw new Error('private error'); }),
   });
   assert.equal(evaluations, 1);
   assert.deepEqual(result, unavailable);
+});
+
+test('document-only sampling needs the isolated realm and does not inspect Flight or the editor', async () => {
+  const scope: MuseWindow = {
+    ...snapshot(),
+    get top() { return this; },
+    get document(): never { throw new Error('must not inspect Muse content'); },
+    performance: {
+      timeOrigin: 100, now: () => 50,
+      getEntriesByType: () => [{ type: 'reload', activationStart: 0, workerStart: 0,
+        responseStatus: 200, transferSize: 1300, encodedBodySize: 1000 }],
+    },
+  };
+  const page = evaluationPage(async (inspect, mode) => runInNewContext(`(${inspect.toString()})(mode)`, {
+    window: scope, mode,
+  }));
+  const profile = { profileId: 'profile', targetId: 'target', page };
+  const result = await observeMuse(profile, 'document-only');
+  assert.equal(JSON.stringify(result), JSON.stringify({ status: 'unavailable', document: {
+    startedAtMs: 100, observedAtMs: 150, networkNavigation: true,
+  } }));
+  assert.deepEqual(await observeMuse({ ...profile, page: { mainFrame: () => ({}) } }), unavailable);
 });

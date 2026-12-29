@@ -7,7 +7,7 @@ import { observeMuse } from '../muse/muse-identity.ts';
 
 type RecoveryStore = Pick<ReturnType<typeof openBridgeStore>, 'getTask' | 'getRoute' | 'readTaskRecoverySnapshot'>;
 type RecoveryPage = Parameters<typeof observeMuse>[0]['page'];
-type RecoveryBrowser = Pick<BrowserSession<RecoveryPage>, 'ensureReady'>;
+type RecoveryBrowser = Pick<BrowserSession<RecoveryPage>, 'ensureReady' | 'captureManualLoginGuard'>;
 type BoundNavigation = Exclude<Navigation, { kind: 'side'; binding: 'pending' }>;
 
 export type TaskRecoveryResult = BlockedProfile
@@ -30,12 +30,15 @@ export async function planTaskRecovery(
     return { status: 'blocked', reason: 'side-route-pending' };
   }
 
+  const isSameLoginEpoch = browser.captureManualLoginGuard(savedRoute.profileId);
   const readiness = await browser.ensureReady(savedRoute.profileId);
   if (readiness.status === 'blocked') return readiness;
+  if (!isSameLoginEpoch()) return { status: 'blocked', reason: 'manual-login-paused' };
   if (readiness.page.profileId !== savedRoute.profileId) return { status: 'blocked', reason: 'surface-unsafe' };
 
   // BrowserSession verifies its own binding and returns a page, so check the account against the durable route.
   const muse = await observeMuse(readiness.page);
+  if (!isSameLoginEpoch()) return { status: 'blocked', reason: 'manual-login-paused' };
   if (muse.status === 'login-required') return { status: 'blocked', reason: 'muse-login-required' };
   if (!('nativeAccountId' in muse)) return { status: 'blocked', reason: 'account-unverified' };
   if (muse.nativeAccountId !== savedRoute.museAccountId) return { status: 'blocked', reason: 'account-mismatch' };
@@ -48,6 +51,7 @@ export async function planTaskRecovery(
     return { status: 'blocked', reason: 'route-changed' };
   }
 
+  if (!isSameLoginEpoch()) return { status: 'blocked', reason: 'manual-login-paused' };
   return { status: 'ready', route: { ...route, navigation }, task, actions };
 }
 

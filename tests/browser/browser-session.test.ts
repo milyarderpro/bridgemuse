@@ -5,6 +5,7 @@ import { BrowserSession } from '../../src/browser/browser-session.ts';
 import type {
   BrowserObservation,
   ExpectedProfile,
+  MuseDocumentEvidence,
   OwnerAlert,
   ProfileSurface,
   MuseReadiness,
@@ -12,6 +13,8 @@ import type {
 
 const page = { profileId: 'profile-a', targetId: 'target-a', page: 'page-a' };
 const otherPage = { profileId: 'profile-b', targetId: 'target-b', page: 'page-b' };
+const oldDocument: MuseDocumentEvidence = { startedAtMs: 100, observedAtMs: 200, networkNavigation: true };
+const freshDocument: MuseDocumentEvidence = { startedAtMs: 300, observedAtMs: 350, networkNavigation: true };
 
 function fixture() {
   const surfaces = new Map<string, ProfileSurface<string>>();
@@ -241,19 +244,60 @@ test('coalesces same-profile requests and records picker and peaks separately fr
 test('blocks wrong and unverified native accounts on reuse and keeps the trusted binding', async () => {
   const { session, readiness, calls, alerts } = fixture();
   assert.equal((await session.ensureReady('profile-a')).status, 'ready');
-  readiness.set('profile-a', { status: 'editor-ready', nativeAccountId: '999' });
+  readiness.set('profile-a', { status: 'editor-ready', nativeAccountId: '999', document: oldDocument });
   assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'account-mismatch' });
   for (const nativeAccountId of [undefined, 0, -1, Number.MAX_SAFE_INTEGER + 1, 'profile-a', '101\n']) {
     readiness.set('profile-a', { status: 'editor-ready', nativeAccountId });
     assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'account-unverified' });
   }
-  readiness.set('profile-a', { status: 'editor-ready', nativeAccountId: '101' });
+  readiness.set('profile-a', { status: 'editor-ready', nativeAccountId: '101', document: oldDocument });
+  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'account-unverified' });
+  readiness.set('profile-a', { status: 'editor-ready', nativeAccountId: '101', document: freshDocument });
   assert.deepEqual(await session.ensureReady('profile-a'), { status: 'ready', page });
   assert.equal(calls.filter((call) => call === 'open:profile-a').length, 1);
   assert.deepEqual(alerts.slice(0, 2), [
     { profileId: 'profile-a', reason: 'account-mismatch' },
     { profileId: 'profile-a', reason: 'account-unverified' },
   ]);
+});
+
+test('manual pause discards an in-flight identity check and leaves the other profile available', async () => {
+  const { session, state, readiness, calls, alerts, surfaces } = fixture();
+  const probing = Promise.withResolvers<void>();
+  const finishProbe = Promise.withResolvers<void>();
+  readiness.set(page.profileId, { status: 'editor-ready', nativeAccountId: '101', document: oldDocument });
+  state.afterMuseSnapshot = async () => {
+    probing.resolve();
+    await finishProbe.promise;
+  };
+  const ready = session.ensureReady(page.profileId);
+  await probing.promise;
+  const paused = session.pauseForManualLogin(page.profileId);
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'manual-login-paused' });
+  finishProbe.resolve();
+  await paused;
+  assert.deepEqual(await ready, { status: 'blocked', reason: 'manual-login-paused' });
+  assert.deepEqual(await session.ensureReady(otherPage.profileId), { status: 'ready', page: otherPage });
+
+  surfaces.delete(page.profileId);
+  assert.deepEqual(await session.resumeAfterManualLogin(page.profileId), { status: 'blocked', reason: 'account-unverified' });
+  state.process = { status: 'owned-dead', processId: 'generation-1', directory: 'free' };
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'account-unverified' });
+  assert.equal(calls.filter(call => call === 'open:profile-a').length, 1);
+  assert.ok(!calls.some(call => call.startsWith('relaunch:')));
+  assert.ok(alerts.every(alert => alert.profileId === page.profileId));
+});
+
+test('a reconnected existing page cannot reuse the old Flight proof after loss of control', async () => {
+  const { session, state, readiness } = fixture();
+  readiness.set(page.profileId, { status: 'editor-ready', nativeAccountId: '101', document: oldDocument });
+  assert.equal((await session.ensureReady(page.profileId)).status, 'ready');
+  state.process = { status: 'owned-disconnected' };
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'control-disconnected' });
+  state.process = { status: 'owned-connected', processId: 'generation-1' };
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'account-unverified' });
+  readiness.set(page.profileId, { status: 'editor-ready', nativeAccountId: '101', document: freshDocument });
+  assert.equal((await session.ensureReady(page.profileId)).status, 'ready');
 });
 
 test('validates F01 before returning a newly opened or recovered page', async () => {

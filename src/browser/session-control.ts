@@ -78,9 +78,17 @@ export interface BrowserProcessControl<Page> {
   relaunchIfStillDead(location: BrowserLocation, processId: string): Promise<void>;
 }
 
-export type MuseReadiness =
+export interface MuseDocumentEvidence {
+  startedAtMs: number;
+  observedAtMs: number;
+  /** A top-level navigation with a full network response, not a history/cache restore. */
+  networkNavigation: boolean;
+}
+
+export type MuseReadiness = (
   | { status: 'editor-ready' | 'editor-not-ready'; nativeAccountId: unknown }
-  | { status: 'login-required' | 'unavailable' };
+  | { status: 'login-required' | 'unavailable' }
+) & { document?: MuseDocumentEvidence };
 
 export interface OwnerAlert {
   profileId: string;
@@ -91,14 +99,15 @@ export interface BrowserSessionOptions<Page> {
   bindings: ReadonlyArray<{ profileId: string; museAccountId: string }>;
   processControl: BrowserProcessControl<Page>;
   /** Observe only login, the stable native ID and editor readiness; no chats or drafts. */
-  observeMuse(page: ProfilePage<Page>): Promise<MuseReadiness>;
+  observeMuse(page: ProfilePage<Page>, mode?: 'document-only'): Promise<MuseReadiness>;
   /** Delivery may continue after the caller stops waiting for it. */
   alertOwner(alert: OwnerAlert): Promise<void>;
 }
 
 export type BlockReason = OwnerAlert['reason'] | 'profile-unbound' | 'profile-unavailable' |
   'control-disconnected' | 'control-unavailable' | 'foreign-process' | 'directory-locked' |
-  'ownership-unknown' | 'surface-unsafe' | 'open-uncertain' | 'relaunch-uncertain' | 'editor-not-ready';
+  'ownership-unknown' | 'surface-unsafe' | 'open-uncertain' | 'relaunch-uncertain' | 'editor-not-ready' |
+  'manual-login-paused';
 
 export interface BlockedProfile {
   status: 'blocked';

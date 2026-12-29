@@ -1,8 +1,18 @@
-import type { ProfilePage } from '../browser/session-control.ts';
+import type { MuseDocumentEvidence, ProfilePage } from '../browser/session-control.ts';
 
-type MuseIdentityReadiness =
+type MuseIdentityReadiness = (
   | { status: 'editor-ready' | 'editor-not-ready'; nativeAccountId: string }
-  | { status: 'login-required' | 'unavailable' };
+  | { status: 'login-required' | 'unavailable' }
+) & { document?: MuseDocumentEvidence };
+
+interface NavigationEvidence {
+  readonly type: string;
+  readonly activationStart?: number;
+  readonly workerStart: number;
+  readonly responseStatus: number;
+  readonly transferSize: number;
+  readonly encodedBodySize: number;
+}
 
 interface MuseTextarea {
   readonly value: string;
@@ -16,29 +26,56 @@ interface MuseTextarea {
 export interface MuseWindow {
   readonly top: object | null;
   readonly location: { readonly origin: string };
+  readonly performance?: {
+    readonly timeOrigin: number;
+    now(): number;
+    getEntriesByType(type: 'navigation'): readonly object[];
+  };
   readonly document: {
     readonly scripts: ArrayLike<Pick<HTMLScriptElement, 'textContent' | 'hasAttribute'>>;
     querySelectorAll(selector: 'textarea[data-hatch-composer-prehydration-input]'): ArrayLike<MuseTextarea>;
   };
 }
 
-interface MuseEvaluationPage {
-  evaluate(inspect: (scope?: MuseWindow) => MuseIdentityReadiness): Promise<MuseIdentityReadiness>;
+export interface MuseEvaluationRealm {
+  evaluate(inspect: (mode?: 'document-only', scope?: MuseWindow) => MuseIdentityReadiness,
+    mode?: 'document-only'): Promise<MuseIdentityReadiness>;
 }
 
-/** Caller must perform a fresh top-level navigation to Muse after login before observing. */
-export async function observeMuse({ page }: ProfilePage<MuseEvaluationPage>): Promise<MuseIdentityReadiness> {
+interface MuseEvaluationPage {
+  mainFrame(): object;
+}
+
+function hasIsolatedRealm(frame: object): frame is { isolatedRealm(): unknown } {
+  return 'isolatedRealm' in frame && typeof frame.isolatedRealm === 'function';
+}
+
+function isEvaluationRealm(realm: unknown): realm is MuseEvaluationRealm {
+  return typeof realm === 'object' && realm !== null && 'evaluate' in realm && typeof realm.evaluate === 'function';
+}
+
+/** Sample browser timing and Flight in the same top-level document, without navigating. */
+export async function observeMuse(
+  { page }: ProfilePage<MuseEvaluationPage>, mode?: 'document-only',
+): Promise<MuseIdentityReadiness> {
   try {
-    return await page.evaluate(inspectMusePage);
+    // Pinned Puppeteer implements this internal API, but strips it from the public Frame type.
+    // The isolated world keeps page scripts from replacing the timing APIs.
+    const frame = page.mainFrame();
+    const realm = hasIsolatedRealm(frame) ? frame.isolatedRealm() : undefined;
+    return isEvaluationRealm(realm) ? await realm.evaluate(inspectMusePage, mode) : { status: 'unavailable' };
   } catch {
     return { status: 'unavailable' };
   }
 }
 
-function inspectMusePage(scope: MuseWindow = window): MuseIdentityReadiness {
+function inspectMusePage(mode?: 'document-only', scope: MuseWindow = window): MuseIdentityReadiness {
   // Puppeteer serializes this function alone, including these local helpers.
-  const unavailable = { status: 'unavailable' } satisfies MuseIdentityReadiness;
-  if (scope.top !== scope || scope.location.origin !== 'https://muse.ai') return unavailable;
+  if (scope.top !== scope || scope.location.origin !== 'https://muse.ai') return { status: 'unavailable' };
+  const timing = readDocumentEvidence();
+  const document = timing && { document: timing };
+  const unavailable = { status: 'unavailable', ...document } satisfies MuseIdentityReadiness;
+  if (mode === 'document-only') return unavailable;
 
   try {
     const rows = readFlightRows();
@@ -51,13 +88,35 @@ function inspectMusePage(scope: MuseWindow = window): MuseIdentityReadiness {
     const { isAuthenticated } = props;
     const viewerId = Object.hasOwn(props, 'viewerId') ? props.viewerId : undefined;
     if (isAuthenticated === false && (viewerId === null || viewerId === undefined)) {
-      return { status: 'login-required' };
+      return { status: 'login-required', ...document };
     }
     if (isAuthenticated !== true || typeof viewerId !== 'string' ||
         !/^[1-9]/u.test(viewerId) || /[^0-9]/u.test(viewerId)) return unavailable;
-    return { status: isEditorReady() ? 'editor-ready' : 'editor-not-ready', nativeAccountId: viewerId };
+    return { status: isEditorReady() ? 'editor-ready' : 'editor-not-ready', nativeAccountId: viewerId, ...document };
   } catch {
     return unavailable;
+  }
+
+  function readDocumentEvidence(): MuseDocumentEvidence | undefined {
+    const performance = scope.performance;
+    if (!performance) return undefined;
+    const startedAtMs = performance.timeOrigin;
+    const observedAtMs = startedAtMs + performance.now();
+    if (!Number.isFinite(startedAtMs) || startedAtMs <= 0 || !Number.isFinite(observedAtMs) ||
+        observedAtMs < startedAtMs) return undefined;
+    const entries = performance.getEntriesByType('navigation');
+    const entry = entries.length === 1 ? entries[0] : undefined;
+    const networkNavigation = !!entry && isNetworkNavigation(entry);
+    return { startedAtMs, observedAtMs, networkNavigation };
+  }
+
+  function isNetworkNavigation(entry: object): boolean {
+    // Chromium reports zero transfer for a local cache hit and header bytes only for revalidation.
+    const navigation: Partial<NavigationEvidence> = entry;
+    const { type, activationStart, workerStart, responseStatus, transferSize, encodedBodySize } = navigation;
+    return (type === 'navigate' || type === 'reload') && activationStart === 0 && workerStart === 0 &&
+      responseStatus === 200 && typeof transferSize === 'number' && typeof encodedBodySize === 'number' &&
+      encodedBodySize > 0 && transferSize > 300 && transferSize > encodedBodySize;
   }
 
   function readFlightRows(): Map<string, string> | undefined {
