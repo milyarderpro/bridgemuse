@@ -14,9 +14,22 @@ dist/
 coverage/
 *.tsbuildinfo
 
-# Local research: keep project reports, not private artifacts or SDK clones
+# Reviewed research sources and fixtures travel with each worktree.
+# Keep runtime output, private downloads and the nested SDK clone local.
 /research/**
 !/research/README.md
 !/research/spikes/
 !/research/spikes/*/
 !/research/spikes/*/README.md
+!/research/spikes/*/*.cjs
+!/research/spikes/*/*.py
+/research/spikes/001-session/sdk/
+!/research/spikes/002-sidechat/csv-LxwXHP/
+/research/spikes/002-sidechat/csv-LxwXHP/*
+!/research/spikes/002-sidechat/csv-LxwXHP/orchid2.csv
+!/research/spikes/004-media/frames.jpg
+!/research/spikes/004-media/sailboat.mp4
+!/research/spikes/004-media/sailboat.webp
+!/research/spikes/004-media/sample.mp4
+!/research/spikes/004-media/sample.png
+!/research/spikes/005-mirror/forest.csv

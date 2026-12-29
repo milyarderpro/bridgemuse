@@ -1,6 +1,6 @@
 # BridgeMuse — Blueprint MVP
 
-**Status: Acuan keputusan MVP · [PRD](PRD.md) dan [status per task](MVP_IMPLEMENTATION_PLAN.md)**
+**Status: Acuan keputusan MVP · [PRD](PRD.md) dan [rencana MVP](MVP_IMPLEMENTATION_PLAN.md) · [progres aktif](CONTEXT.md)**
 **Pembaruan terakhir: 28 Desember 2026 · Revisi 23**
 
 BridgeMuse menghubungkan pemilik lewat Telegram dan para agen Hermes lewat MCP langsung ke Meta Muse AI. Pemilik menyiapkan akun di 1Browser. Bridge mengirim instruksi, memantau pekerjaan, lalu mengembalikan jawaban dan file ke pihak yang meminta.

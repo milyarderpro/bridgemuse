@@ -2,6 +2,8 @@
 
 **Persiapan Git selesai · 1/8 · implementasi dijeda.** Tunggu mandat eksplisit pemilik untuk A.2–A.8. Rencana ini berdiri sendiri. Gunakan `refactor/phase-a` di `storage/worktrees/phase-a/` relatif terhadap root proyek. Perbarui progres di sini pada branch itu, tanpa mengubah `main`.
 
+**Satu-satunya tracker Tahap A:** file ini di `/home/admin/Workspace/Projects/bridgemuse/storage/worktrees/phase-a/`. Baca [referensi sesi 001](../research/spikes/001-session/desktop-session.cjs) dan [launcher 003](../research/spikes/003-windows/launch-m1.cjs) langsung di worktree. Referensi utama juga tersedia di `/home/admin/Workspace/Projects/bridgemuse/research/spikes/`. Jangan jalankan skrip riset atau menyalin profil.
+
 ## Tujuan dan batas
 
 Sederhanakan pengelolaan profil dan sesi 1Browser dari [fondasi M1](milestones/M1.md). Pertahankan [desain produk](BLUEPRINT.md), [PRD](PRD.md), stack, konfigurasi, akses, SQLite dan klaim antiduplikasi. Gunakan mekanisme yang sudah terbukti dari [riset 001](../research/spikes/001-session/README.md) dan [003](../research/spikes/003-windows/README.md), bukan skrip eksperimen sebagai runtime.

@@ -1,6 +1,6 @@
 # BridgeMuse · Buku kerja riset Devo
 
-**28 Desember 2026 · Fase 9/9 — riset kelayakan selesai.** Baca [evaluasi akhir](spikes/006-final/README.md) dan [blueprint](../docs/BLUEPRINT.md). Progres setelah tahap riset dicatat di [rencana implementasi](../docs/MVP_IMPLEMENTATION_PLAN.md).
+**28 Desember 2026 · Fase 9/9 — riset kelayakan selesai.** Baca [evaluasi akhir](spikes/006-final/README.md) dan [blueprint](../docs/BLUEPRINT.md). Lihat [konteks proyek](../docs/CONTEXT.md) untuk mandat dan penunjuk progres aktif.
 
 ## Titik lanjut
 
@@ -19,6 +19,10 @@ Tidak ada prasyarat bot tambahan atau fase riset berikutnya. Bila implementasi d
 | 7. Lampiran | [CSV](spikes/002-sidechat/csv-LxwXHP/orchid2.csv) dan [media M1](spikes/004-media/README.md): PNG+MP4 dikirim bersama; teks→WebP dan gambar→MP4 berhasil diunduh dan diverifikasi. | Telegram dan Hermes belum diuji end-to-end. Gerakan video kurang jelas. |
 | 8. Recovery | Restart browser normal saat aktif dan retry lokal lulus. | Crash paksa dan pengiriman nyata belum diuji. |
 | 9. Evaluasi | [006](spikes/006-final/README.md): kunjungan ulang dan streaming satu tab teramati, referensi Telegram dan Hermes diperiksa. | Integrasi nyata masuk development. |
+
+## Lokasi referensi
+
+Skrip dan contoh yang dirujuk laporan tersedia di `research/spikes/` pada setiap checkout. Ini bukti historis untuk dibaca, bukan perintah eksekusi. Beberapa skrip lama memakai checkout SDK lokal `001-session/sdk/` yang bukan bagian Git. Untuk kode aplikasi gunakan dependensi proyek dari lockfile, bukan clone riset. Selama Tahap A dilarang menjalankan skrip browser.
 
 ## Aturan eksperimen
 

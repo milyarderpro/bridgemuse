@@ -1,0 +1,2 @@
+# Preserve the original CRLF research fixture byte-for-byte.
+research/spikes/005-mirror/forest.csv -text whitespace=cr-at-eol
