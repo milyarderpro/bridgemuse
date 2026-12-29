@@ -8,13 +8,16 @@ storage/
 *.sqlite*
 *.log
 
+# Pinned local Node installation, not project source
+/.tools/node24/
+
 # Generated output
 node_modules/
 dist/
 coverage/
 *.tsbuildinfo
 
-# Reviewed research sources and fixtures travel with each worktree.
+# Reviewed research sources and fixtures are versioned.
 # Keep runtime output, private downloads and the nested SDK clone local.
 /research/**
 !/research/README.md
@@ -22,6 +25,7 @@ coverage/
 !/research/spikes/*/
 !/research/spikes/*/README.md
 !/research/spikes/*/*.cjs
+!/research/spikes/003-windows/live-launch-smoke.mjs
 !/research/spikes/*/*.py
 /research/spikes/001-session/sdk/
 !/research/spikes/002-sidechat/csv-LxwXHP/

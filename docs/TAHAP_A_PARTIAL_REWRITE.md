@@ -1,8 +1,8 @@
 # BridgeMuse · Tahap A — Partial Rewrite M1 saja
 
-**Persiapan Git selesai · 1/8 · implementasi dijeda.** Tunggu mandat eksplisit pemilik untuk A.2–A.8. Rencana ini berdiri sendiri. Gunakan `refactor/phase-a` di `storage/worktrees/phase-a/` relatif terhadap root proyek. Perbarui progres di sini pada branch itu, tanpa mengubah `main`.
+**Persiapan Git selesai · 1/8 · implementasi dijeda.** Tunggu mandat eksplisit pemilik untuk A.2–A.8. Gunakan branch `refactor/phase-a` di folder utama yang sama, tanpa mengubah `main`.
 
-**Satu-satunya tracker Tahap A:** file ini di `/home/admin/Workspace/Projects/bridgemuse/storage/worktrees/phase-a/`. Baca [referensi sesi 001](../research/spikes/001-session/desktop-session.cjs) dan [launcher 003](../research/spikes/003-windows/launch-m1.cjs) langsung di worktree. Referensi utama juga tersedia di `/home/admin/Workspace/Projects/bridgemuse/research/spikes/`. Jangan jalankan skrip riset atau menyalin profil.
+**Satu-satunya tracker Tahap A:** dokumen ini di `/home/admin/Workspace/Projects/bridgemuse/docs/`. Baca [referensi sesi 001](../research/spikes/001-session/desktop-session.cjs) dan [launcher 003](../research/spikes/003-windows/launch-m1.cjs) dari repo yang sama. Jangan jalankan skrip riset atau menyalin profil.
 
 ## Tujuan dan batas
 
@@ -14,7 +14,7 @@ Hanya pemeriksaan lokal terarah dengan simulasi dan data sintetis. Jangan membuk
 
 | ID | Fokus | Hasil yang diperiksa | Status |
 |---|---|---|---|
-| A.1 | Basis terisolasi | Source dan tes sesuai `milestone-m1` (`8fc7571`), aturan dan desain terkini; worktree terpisah. | Done |
+| A.1 | Basis terisolasi | Source dan tes sesuai `milestone-m1` (`8fc7571`), aturan dan desain terkini; branch terpisah dalam satu folder proyek. | Done |
 | A.2 | Seleksi | Telusuri jalur M1 dari konfigurasi hingga sesi siap. Tentukan bagian yang dipertahankan atau disederhanakan berdasarkan kegunaan, bukan jumlah file. | Belum |
 | A.3 | Pembukaan profil | Satu jalur peluncuran dan pemilihan profil. Hanya picker startup yang teridentifikasi boleh ditangani. Lindungi sesi asing. | Belum |
 | A.4 | Sesi persisten | Gunakan kembali sesi valid. Simulasi pembukaan bersamaan tidak menggandakan jendela atau tab kerja. Jangan menutup draf atau browser per operasi. | Belum |

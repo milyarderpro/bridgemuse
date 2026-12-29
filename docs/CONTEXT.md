@@ -1,6 +1,6 @@
 # BridgeMuse — konteks proyek
 
-**Development dijeda.** Baseline kode: [M1](milestones/M1.md) (`milestone-m1`). [Tahap A — Partial Rewrite M1](TAHAP_A_PARTIAL_REWRITE.md) adalah satu-satunya rencana dan tracker aktif. Setelah mulai, baca dan perbarui progres di `refactor/phase-a`, bukan salinan `main`. Tunggu mandat pemilik sebelum coding. Tidak ada akses nyata dalam Tahap A. M2 belum dimulai dan memerlukan keputusan terpisah.
+**Development dijeda.** Baseline kode: [M1](milestones/M1.md) (`milestone-m1`). [Tahap A — Partial Rewrite M1](TAHAP_A_PARTIAL_REWRITE.md) adalah satu-satunya rencana dan tracker aktif. Gunakan satu folder `/home/admin/Workspace/Projects/bridgemuse`, branch `refactor/phase-a` untuk pengerjaan dan progres, bukan `main`. Tunggu mandat pemilik sebelum coding. Tidak ada akses nyata dalam Tahap A. M2 belum dimulai dan memerlukan keputusan terpisah.
 
 Gunakan [Blueprint R23](BLUEPRINT.md) untuk konsep, [PRD](PRD.md) untuk kebutuhan, [rencana](MVP_IMPLEMENTATION_PLAN.md) untuk urutan dan [buku riset](../research/README.md) untuk bukti terdahulu. Riset kelayakan selesai; tidak perlu bot riset tambahan. Baseline dokumentasi `a43f3b7` dibuka 28 Desember 2026. Git mengikuti [AGENTS §14](../AGENTS.md), bukan izin publikasi atau deployment.
 
@@ -14,7 +14,7 @@ Gunakan `/home/admin/Workspace/Projects/bridgemuse/` sebagai satu-satunya root k
 
 ## Lingkungan lokal
 
-Node 24.24.0 diuji secara terisolasi, bukan pengganti Node sistem. `npm ci --ignore-scripts --allow-remote=root` untuk npm 12 (satu arsip resmi SDK 0.2.0 pada revisi `51f5c54f0ed522be0eaa9af3a39e5a70b27f6973`, integritas di lockfile). Jangan mengubah kebijakan npm global. `npm run typecheck` memeriksa TypeScript strict. `npm test` hanya mencari `tests/**/*.test.ts`; selama iterasi pilih file/kasus terdampak sesuai AGENTS §9. `compileAccountAccess` di `src/config/account-access.ts` menerima konfigurasi tepercaya, bukan identitas dari isi pesan; izin profil bukan izin membaca percakapan.
+Node 24.24.0 tersedia di `.tools/node24/bin/node` lokal. Gunakan `export PATH="$PWD/.tools/node24/bin:$PATH"` dari root proyek, tanpa mengubah Node sistem. Referensi [uji M1](../research/spikes/003-windows/live-launch-smoke.mjs) memakai data `storage/private/`; jangan dijalankan pada Tahap A. `npm ci --ignore-scripts --allow-remote=root` untuk npm 12 (satu arsip resmi SDK 0.2.0 pada revisi `51f5c54f0ed522be0eaa9af3a39e5a70b27f6973`, integritas di lockfile). Jangan mengubah kebijakan npm global. `npm run typecheck` memeriksa TypeScript strict. `npm test` hanya mencari `tests/**/*.test.ts`; selama iterasi pilih file/kasus terdampak sesuai AGENTS §9. `compileAccountAccess` di `src/config/account-access.ts` menerima konfigurasi tepercaya, bukan identitas dari isi pesan; izin profil bukan izin membaca percakapan.
 
 ## Penyimpanan dan pemulihan
 
