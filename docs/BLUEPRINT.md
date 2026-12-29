@@ -1,7 +1,7 @@
 # BridgeMuse — Blueprint MVP
 
 **Status: Acuan keputusan MVP · [PRD](PRD.md) dan [rencana MVP](MVP_IMPLEMENTATION_PLAN.md) · [progres aktif](CONTEXT.md)**
-**Pembaruan terakhir: 28 Desember 2026 · Revisi 23**
+**Pembaruan terakhir: 29 Desember 2026 · Revisi 24**
 
 BridgeMuse menghubungkan pemilik lewat Telegram dan para agen Hermes lewat MCP langsung ke Meta Muse AI. Pemilik menyiapkan akun di 1Browser. Bridge mengirim instruksi, memantau pekerjaan, lalu mengembalikan jawaban dan file ke pihak yang meminta.
 
@@ -18,7 +18,7 @@ BridgeMuse menghubungkan pemilik lewat Telegram dan para agen Hermes lewat MCP l
 
 | Pihak | Tanggung jawab |
 |---|---|
-| Pemilik | Menyiapkan satu profil 1Browser per akun Muse, mengatur browser, login, dan menangani verifikasi secara manual. |
+| Pemilik | Menyiapkan satu profil 1Browser khusus per akun Muse tetap. Jeda otomasi profil sebelum login manual. Jangan berganti akun saat otomasi aktif. |
 | Bot Telegram proyek | Satu bot terikat tetap ke satu akun Muse dan profil 1Browser. Khusus chat privat pemilik untuk menggunakan Muse tanpa membuka web, terpisah dari bot pribadi Devo. Pesan dan hasil tidak perlu melewati model Hermes. |
 | Agen Hermes | Memberi tugas lewat MCP, menerima dan menilai hasil, lalu mengirim revisi bila perlu. |
 | BridgeMuse | Memilih profil dan percakapan Muse, mengirim instruksi bebas beserta lampiran, memantau respons, menyimpan status dan mengembalikan hasil ke asalnya. |
@@ -44,9 +44,9 @@ Agen asal  ← notifikasi hasil ────────┘
 5. Saat hasil siap, Bridge menyimpan teks dan file sebelum memberi tahu pemohon. Pertanyaan lanjutan dikembalikan ke pemohon yang sama, bukan dijawab sembarang agen.
 6. Pemohon bisa melanjutkan atau merevisi pekerjaan di percakapan yang sama.
 
-### Pengamanan alur yang disepakati (R23)
+### Pengamanan alur yang disepakati (R23–R24)
 
-- **F01 — Akun yang benar.** Profil benar dan editor siap belum membuktikan akun Muse sesuai. Cocokkan identitas native yang stabil bila tersedia, terutama setelah login ulang. Jika berbeda atau belum dapat dipastikan, tahan pekerjaan pada profil itu, beri tahu pemilik dan jangan mengikat ulang riwayat secara otomatis. Login tetap manual.
+- **F01 — Profil khusus.** M1 → akun A, M2 → akun B, M3 → akun C (contoh nama profil, bukan milestone). Satu profil tidak bergantian memakai akun lain. Pemilihan otomatis memilih profil siap, bukan mengganti login. Verifikasi akun Muse saat membuka atau memulihkan sesi dan setelah login manual. Bukti valid boleh dipakai ulang dalam sesi yang sama. Jika identitas berbeda atau meragukan, tahan profil, beri tahu pemilik dan jangan pindahkan riwayat.
 - **F02 — Satu pelaksana per aksi.** Jika dua penangan menerima permintaan yang sama bersamaan, hanya satu boleh membuat chat, mengirim prompt, memilih atau mengirim hasil. Klaim lokal harus atomik. Konfirmasi eksternal yang hilang tetap perlu dicocokkan sebelum pengulangan.
 - **F04 — Klarifikasi.** Telegram mengikuti kemampuan editor dan pilihan native tanpa AI penafsir. Hermes menjawab pertanyaan aktif secara eksplisit; tugas baru dan revisi tidak dihitung sebagai jawaban.
 - **F05 — Berkas MCP.** Pertukaran dua arah memakai ID file privat dan pemeriksaan hak akses saat penyerahan, pemakaian serta pengambilan. Jangan memberi akses bebas ke filesystem VPS.
@@ -183,6 +183,8 @@ Satu aplikasi modular di VPS, satu layanan Bridge. Pekerjaan berjalan paralel se
 - **Perlu diperiksa:** jika status akhir atau penerimaan prompt tidak jelas, tampilkan status terakhir dan opsi periksa, bukan mengirim ulang secara otomatis.
 
 ## Riwayat keputusan
+
+- **29 Desember 2026 · R24** — Satu profil untuk satu akun tetap. Pergantian akun saat otomasi aktif tidak didukung. Pisahkan login manual dari otomasi untuk mencegah penggunaan bukti sesi lama tanpa menuntut pemeriksaan berulang pada sesi yang tetap valid.
 
 - **28 Desember 2026 · R23** — Pemilik menyetujui F01–F06 untuk mencegah salah akun, aksi ganda, chat kosong dan salah tujuan. Pembuatan side chat saat pesan pertama memperjelas R17. Persetujuan ini hanya untuk spesifikasi; kemampuan native tetap perlu dibuktikan.
 

@@ -1,6 +1,6 @@
 # BridgeMuse · Tahap A — Partial Rewrite M1 saja
 
-**Tahap A parsial · A.3/A.4/A.6 tervalidasi lokal; A.5 Blocked (29 Desember 2026, 18:24 WIB).** Gunakan branch `refactor/phase-a` di folder utama yang sama, tanpa mengubah `main`.
+**Tahap A parsial · A.5 menunggu implementasi dan verifikasi lokal berdasarkan R24 (29 Desember 2026, 18:43 WIB).** Hanya branch `refactor/phase-a`. Revisi dokumen ini tidak memulai eksekusi.
 
 **Satu-satunya tracker Tahap A:** dokumen ini di `/home/admin/Workspace/Projects/bridgemuse/docs/`. Baca [referensi sesi 001](../research/spikes/001-session/desktop-session.cjs) dan [launcher 003](../research/spikes/003-windows/launch-m1.cjs) dari repo yang sama. Jangan jalankan skrip riset atau menyalin profil.
 
@@ -18,9 +18,9 @@ Hanya pemeriksaan lokal terarah dengan simulasi dan data sintetis. Jangan membuk
 | A.2 | Seleksi | Telusuri jalur M1 dari konfigurasi hingga sesi siap. Tentukan bagian yang dipertahankan atau disederhanakan berdasarkan kegunaan, bukan jumlah file. | Done · 29 Des 17:53 WIB |
 | A.3 | Pembukaan profil | Satu jalur peluncuran dan pemilihan profil. Hanya picker startup yang teridentifikasi boleh ditangani. Lindungi sesi asing. | Validasi lokal lulus; integrasi nyata belum diuji |
 | A.4 | Sesi persisten | Gunakan kembali sesi valid. Simulasi pembukaan bersamaan tidak menggandakan jendela atau tab kerja. Jangan menutup draf atau browser per operasi. | Validasi lokal lulus; integrasi nyata belum diuji |
-| A.5 | Identitas | Bukti akun terikat sesi yang benar sesuai P01.3. Tolak akun salah atau bukti kedaluwarsa, tanpa verifikasi berulang yang tidak perlu. | Blocked · Flight awal dapat kedaluwarsa setelah login ulang tanpa navigasi |
+| A.5 | Identitas profil tetap | Ikuti [P01.1, P01.3 dan R04.1](PRD.md). Sesi valid dapat dipakai ulang; setelah login manual, bukti lama tidak boleh mengizinkan akses. | Belum lulus · keputusan pemilik sudah tersedia |
 | A.6 | Pemulihan M1 | Pertahankan kontrak pemulihan. Bedakan kontrol terputus dari proses mati; jangan menghapus lock atau membuka ulang bila tidak pasti. | Validasi lokal lulus; bergantung A.5 untuk penerimaan penuh |
-| A.7 | Pembersihan dan review | Hapus duplikasi jalur aktif setelah memeriksa pemanggil. Tinjau perubahan berisiko tinggi saat stabil sesuai [AGENTS](../AGENTS.md). | Review independen selesai; blocker A.5 tercatat |
+| A.7 | Pembersihan dan review | Hapus duplikasi jalur aktif setelah memeriksa pemanggil. Tinjau perubahan berisiko tinggi saat stabil sesuai [AGENTS](../AGENTS.md). | Review awal selesai; tinjau hanya dampak koreksi A.5 |
 | A.8 | Penyerahan lokal | Cek tipe, regresi terdampak dan diff; dokumentasikan perubahan, batas bukti dan commit terverifikasi. | Parsial · checkpoint tanpa tag |
 
 ### Seleksi A.2 · 29 Desember 2026, 17:53 WIB
@@ -37,6 +37,13 @@ OpenCode mengubah empat modul browser dan empat tes terarah pada branch yang sam
 
 **Gate review dan validasi lokal (29 Desember 2026, 18:24 WIB):** reviewer independen menilai dua koreksi—observasi akhir WindowID saat reuse dan penolakan konteks omnibox asing—menutup contoh kegagalan awal. Devo menjalankan ulang enam suite eksplisit yang terdampak: 105/105 tes sintetis lulus, TypeScript strict dan `git diff --check` lulus dengan Node proyek 24.24.0. Tidak ada pembukaan browser nyata. Jalur aktif browser tetap satu: SDK/Puppeteer melalui `LocalBrowserControl` dan `OwnedBrowserGeneration`; dua guard ketidakpastian open melindungi batas berbeda. Empat modul runtime berkurang bersih 19 baris dibanding `a21f7d0`; ukuran bukan kriteria tunggal.
 
-**Blocker A.5:** `observeMuse` membaca Flight awal dari dokumen; komentar mewajibkan navigasi baru setelah login, tetapi kode tidak membuktikan navigasi atau kesinambungan login. Pada pergantian akun dalam dokumen yang sama, pembacaan ulang dapat mengembalikan ID A lama dan editor siap sementara akun sebenarnya B, lalu reuse/recovery salah menyatakan ready. Ini kontrak lokal P01.3 yang belum lulus, bukan sekadar kurang tes nyata. Bukti terakhir review 18:23 WIB dan tes lokal 18:24 WIB; diagnosis buntu 0 percobaan. Jangan membuat sinyal akun rekaan, reload yang dapat mengganggu draf, atau tes akun nyata dalam Tahap A. Syarat buka: bukti kesinambungan sesi tepercaya yang dapat diobservasi dan diuji sintetis, atau revisi keputusan pemilik untuk menahan reuse/recovery saat freshness tidak terbukti. Tidak ada langkah implementasi aman berbasis sinyal terbukti yang tersisa dalam mandat sekarang. Simpan checkpoint parsial tanpa tag; Tahap A tidak selesai.
+**A.5 — keputusan pemilik R24.** Temuan pada `275d2f2`: `observeMuse` dapat membaca identitas lama dari data awal halaman. Tidak perlu mendukung pergantian akun dinamis atau membuktikan identitas secara atomik per klik. Jika kesinambungan sesi meragukan, tahan pemakaian ulang dan pemulihan pada profil terkait. Keputusan ini menggantikan permintaan arahan pemilik sebelumnya, bukan bukti perbaikan kode.
+
+**Uji lokal terarah saat dilanjutkan:**
+- [ ] Sesi yang sama dengan akun terverifikasi tetap dapat dipakai tanpa login ulang atau membuka tab baru.
+- [ ] Setelah sesi kedaluwarsa atau jeda login manual, data awal lama pada dokumen yang sama tidak menghasilkan `ready`. Jangan paksa reload yang membahayakan draf.
+- [ ] Bukti baru yang cocok memungkinkan lanjut. Bukti hilang, meragukan atau akun berbeda menahan profil dan memicu pemberitahuan tanpa mengubah pemetaan atau menghambat profil lain.
+
+Gunakan simulasi, bukan pergantian akun nyata. Periksa hanya dampak perubahan pada A.4/A.6, lalu selesaikan review dan penyerahan A.7–A.8. Tidak ada pengulangan tes tanpa perubahan relevan.
 
 **Berhenti setelah A.8.** Bandingkan kompleksitas sebelum dan sesudah. Bukti lokal bukan kelulusan integrasi nyata pengganti. Evaluasi pemilik diperlukan sebelum integrasi, validasi nyata atau mandat M2.

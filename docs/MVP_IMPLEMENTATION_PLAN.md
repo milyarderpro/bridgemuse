@@ -1,8 +1,8 @@
 # BridgeMuse — Rencana implementasi MVP
 
-**Rencana 2.2 · 29 Desember 2026 · Satu hasil aplikasi per langkah. Menggantikan urutan kerja paralel 2.1.1, tanpa mengubah PRD 2.1.1 atau Blueprint R23.**
+**Rencana 2.2.1 · 29 Desember 2026 · Selaras dengan profil tetap F01/R24. Urutan dan cakupan MVP tetap.**
 
-[PRD 2.1.1](PRD.md) · [Blueprint R23](BLUEPRINT.md) · [Konteks](CONTEXT.md) · [Riset](../research/README.md) · [Aturan proyek](../AGENTS.md)
+[PRD 2.1.2](PRD.md) · [Blueprint R24](BLUEPRINT.md) · [Konteks](CONTEXT.md) · [Riset](../research/README.md) · [Aturan proyek](../AGENTS.md)
 
 > Kriteria ini bukan bukti kelulusan atau izin eksekusi. Mandat dan progres mengacu ke [konteks proyek](CONTEXT.md).
 
@@ -105,7 +105,7 @@ ID paket dan persyaratan dipertahankan. Butir teknis mendukung hasil, bukan tike
 
 1. Rujuk [001](../research/spikes/001-session/README.md) dan [003](../research/spikes/003-windows/README.md). Bedakan data desktop Xfce `:90` di `~/.config/muse-bridge-vnc/1browser` dari direktori default. Gunakan desktop yang tersedia, jangan mengubah konfigurasi sistem. Ini bukan headless native.
 2. Cek kepemilikan proses dan lock → autentikasi SDK → profil tepat → buka sekali → pastikan editor Muse siap. Gabungkan permintaan pembukaan bersamaan. Pakai kembali halaman; jangan menyalin login, menyalakan port publik atau menggunakan logout sebagai cleanup.
-   - **F01:** tentukan sumber identitas akun Muse stabil yang bisa dibandingkan dengan pemetaan tepercaya tanpa menyimpan kredensial. Ikuti P01.3. Sebelum membuka chat lama atau meneruskan pekerjaan, pastikan bukti masih berlaku untuk sesi aktif. Data awal halaman yang bisa kedaluwarsa tidak cukup jika kesinambungan sesi tidak terbukti. Jangan menimpa identitas acuan dengan sesi baru. Jika tidak cocok atau tidak terverifikasi, tahan profil dan beri tahu pemilik. Uji simulasi akun B pada profil A, bukan mengganti akun nyata.
+   - **F01:** tentukan sumber identitas akun Muse stabil yang bisa dibandingkan dengan pemetaan tepercaya tanpa menyimpan kredensial. Ikuti P01.1, P01.3 dan R04.1: jeda login manual membatalkan bukti lama, bukan mengubah akun acuan. Sebelum membuka chat lama atau meneruskan pekerjaan, pastikan bukti masih berlaku untuk sesi aktif. Data awal halaman yang bisa kedaluwarsa tidak cukup jika kesinambungan sesi tidak terbukti. Jangan menimpa identitas acuan dengan sesi baru. Jika tidak cocok atau tidak terverifikasi, tahan profil dan beri tahu pemilik. Uji simulasi akun B pada profil A, bukan mengganti akun nyata.
 3. Riset satu jendela memakai konstruktor internal SDK 0.2.0. Verifikasi kompatibilitas revisi terkunci. Catat puncak tab dan jendela terpisah, termasuk pemilih startup dan relaunch. Jangan menjalankan skrip pembersihan historis.
 4. Bedakan hilangnya koneksi kontrol, tab benar-benar hilang, proses mati, dan profil dipakai pihak lain. Pulihkan hanya yang aman; jangan menutup halaman asing.
 
@@ -231,7 +231,7 @@ ID paket dan persyaratan dipertahankan. Butir teknis mendukung hasil, bukan tike
 
 ## 4. Matriks kesepakatan → perilaku → paket → pembuktian
 
-Nomor **§** merujuk [Blueprint R23](BLUEPRINT.md). Baca kolom terakhir bersama rincian setiap ID di [PRD](PRD.md). Ini daftar pemeriksaan untuk review dan penerimaan nanti, **bukan tabel hasil tes**. Satu percobaan yang relevan dapat membuktikan beberapa baris.
+Nomor **§** merujuk [Blueprint R24](BLUEPRINT.md). Baca kolom terakhir bersama rincian setiap ID di [PRD](PRD.md). Ini daftar pemeriksaan untuk review dan penerimaan nanti, **bukan tabel hasil tes**. Satu percobaan yang relevan dapat membuktikan beberapa baris.
 
 | Skenario dan sumber | ID PRD | Paket terkait | Pembeda lulus / gagal |
 |---|---|---|---|
