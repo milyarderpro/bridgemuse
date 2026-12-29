@@ -1,0 +1,761 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { LocalBrowserControl } from '../../src/browser/local-browser-control.ts';
+import type { LocalBrowserPlatform, ManagedBrowser, WindowTarget } from '../../src/browser/local-browser-control.ts';
+import { BrowserSession } from '../../src/browser/browser-session.ts';
+import { matchesLinuxTargets, observeLinuxStartup } from '../../src/browser/linux-browser-control.ts';
+import type { StartupPicker } from '../../src/browser/local-browser-inventory.ts';
+import type { CloseCapableBrowser } from '../../src/browser/owned-browser-generation.ts';
+import type { MuseReadiness, OwnerAlert } from '../../src/browser/session-control.ts';
+
+const location = {
+  display: ':90', xdgDataDir: '/home/admin/.config/muse-bridge-vnc/1browser',
+} satisfies Parameters<LocalBrowserControl<string>['observe']>[0];
+
+function fixture(allowClose = true, audit?: (browser: ManagedBrowser<string>) => Promise<StartupPicker | undefined>) {
+  const calls: string[] = [];
+  const state: {
+    directory: ReturnType<LocalBrowserPlatform<string>['directoryStatus']>;
+    ownership: ReturnType<ManagedBrowser<string>['ownership']>;
+    connected: boolean;
+    targets: WindowTarget[];
+    windows: string[];
+    canUseMuse: boolean;
+    rawPickerInventoryKnown: boolean;
+    launchUncertain?: boolean;
+    beforeClose?: () => void;
+    beforePickerClose?: () => void;
+    pageUrl?: string;
+    museReady?: boolean;
+  } = {
+    directory: 'free', ownership: 'owned', connected: true, canUseMuse: true, rawPickerInventoryKnown: true,
+    targets: [{ id: 'picker', url: 'chrome://profile-picker/', kind: 'picker' }], windows: ['0x1'],
+  };
+  const windowIds = new Map([['picker', 1], ['work', 2], ['extra', 3]]);
+  let launchPicker: StartupPicker | undefined;
+  let opens = 0;
+  let targetChanged: () => void = () => {};
+  const runtime: CloseCapableBrowser<string> = {
+    get launchPicker() { return launchPicker; },
+    sdk: {
+      async authenticate() { return 'authenticated'; },
+      async hasExactProfile() { return true; },
+      async openProfilePage(profileId) {
+        calls.push(`open:${profileId}`);
+        state.pageUrl = undefined;
+        opens += 1;
+        const targetId = opens === 1 ? 'work' : `work-${opens}`;
+        windowIds.set(targetId, opens + 1);
+        state.targets.push({ id: targetId, url: 'about:blank', kind: 'page' });
+        state.windows.push(`0x${opens + 1}`);
+        targetChanged();
+        return { profileId, targetId, page: 'page-a' };
+      },
+    },
+    ownership: () => state.ownership,
+    isConnected: () => state.connected,
+    isLivePage: ({ page }) => page === 'page-a',
+    pageUrl: () => state.pageUrl ?? state.targets.find(({ kind }) => kind === 'page')?.url ?? '',
+    targets: () => state.targets.map((target) => ({ ...target })),
+    windows: () => [...state.windows],
+    async windowId(targetId) { return windowIds.get(targetId); },
+    async verifyTargets(targets) { return state.rawPickerInventoryKnown && targets.every(({ kind }) => kind !== 'unknown'); },
+    onTargetChange(listener) { targetChanged = listener; },
+    async closePicker(targetId, proof) {
+      state.beforePickerClose?.();
+      if (!proof.authorize()) throw new Error('Synthetic picker close proof rejected');
+      if (targetId !== launchPicker?.targetId) throw new Error('Synthetic picker ID changed');
+      const work = proof.targets.find(({ kind }) => kind === 'page');
+      if (!work || windowIds.get(work.id) !== proof.workWindowId) throw new Error('Synthetic work window changed');
+      calls.push(`picker:${targetId}`);
+      state.targets = state.targets.filter(({ id }) => id !== targetId);
+      state.windows = state.windows.filter((id) => id !== launchPicker?.xWindow);
+      targetChanged();
+    },
+    async navigate(page, from) {
+      calls.push(`navigate:${page}:${from}`);
+      state.pageUrl = 'https://muse.ai/';
+      state.targets = state.targets.map((target) => target.kind === 'page' ? { ...target, url: 'https://muse.ai/' } : target);
+      targetChanged();
+    },
+    async closeNormally() { assert.fail('close bypassed the final guard'); },
+    guardedClose: allowClose ? async (proof) => {
+      state.beforeClose?.();
+      if (!proof.authorize()) throw new Error('Synthetic close proof rejected');
+      calls.push('close');
+    } : undefined,
+  };
+  const control = new LocalBrowserControl<string>({
+    profileIds: ['profile-a'],
+    platform: {
+      directoryStatus: () => state.directory,
+      async launch() {
+        calls.push('launch');
+        if (state.launchUncertain) throw new Error('synthetic launch acknowledgement lost');
+        state.ownership = 'owned';
+        const [picker] = state.targets;
+        launchPicker = state.rawPickerInventoryKnown && state.targets.length === 1 &&
+          picker.kind === 'picker' && state.windows.length === 1 ? { targetId: picker.id, xWindow: state.windows[0] } : undefined;
+        if (audit) launchPicker = await audit(runtime);
+        return runtime;
+      },
+    },
+    async prepareMuse() {
+      calls.push('prepare');
+      if (state.museReady === false) return undefined;
+      return () => state.canUseMuse;
+    },
+  });
+  return { control, state, calls, changeTargets: () => targetChanged(), runtime, windowIds };
+}
+
+async function verifyPreparedWorkspace(control: LocalBrowserControl<string>) {
+  const held = await control.observe(location, 'profile-a');
+  if (held.status !== 'owned-connected' || held.surface.status !== 'preparation-pending') {
+    assert.fail('expected a held workspace');
+  }
+  assert.ok(await held.surface.resumePreparation(async (page) => {
+    assert.deepEqual(page, { profileId: 'profile-a', targetId: 'work', page: 'page-a' });
+    return true;
+  }));
+}
+
+test('starts explicitly, denies conflicts and only relaunches a proven owned dead generation', async () => {
+  const { control, state, calls } = fixture();
+  assert.deepEqual(calls, []);
+  for (const directory of ['locked', 'foreign', 'unknown'] satisfies Array<typeof state.directory>) {
+    state.directory = directory;
+    await assert.rejects(() => control.start());
+  }
+  assert.deepEqual(calls, []);
+  state.directory = 'free';
+  await control.start();
+  const first = await control.observe(location, 'profile-a');
+  assert.equal(first.status, 'owned-connected');
+  if (first.status !== 'owned-connected') return;
+  state.connected = false;
+  assert.deepEqual(await control.observe(location, 'profile-a'), { status: 'owned-disconnected' });
+  await assert.rejects(() => control.relaunchIfStillDead(location, first.processId));
+  state.ownership = 'dead';
+  state.directory = 'locked';
+  await assert.rejects(() => control.relaunchIfStillDead(location, first.processId));
+  state.directory = 'free';
+  assert.deepEqual(await control.observe(location, 'profile-a'), {
+    status: 'owned-dead', processId: first.processId, directory: 'free',
+  });
+  await assert.rejects(() => control.relaunchIfStillDead(location, 'not-the-generation'));
+  state.connected = true;
+  const restart = control.relaunchIfStillDead(location, first.processId);
+  await assert.rejects(() => control.relaunchIfStillDead(location, first.processId));
+  await restart;
+  const second = await control.observe(location, 'profile-a');
+  assert.equal(second.status, 'owned-connected');
+  if (second.status !== 'owned-connected') return;
+  assert.notEqual(second.processId, first.processId);
+  assert.deepEqual(calls, ['launch', 'launch']);
+});
+
+test('does not start another child after an uncertain launch even if the directory appears free', async () => {
+  const { control, state, calls } = fixture();
+  state.launchUncertain = true;
+  await assert.rejects(() => control.start());
+  await assert.rejects(() => control.start());
+  assert.deepEqual(await control.observe(location, 'profile-a'), { status: 'unknown' });
+  assert.deepEqual(calls, ['launch']);
+});
+
+test('startup audit waits for a delayed browser_ui picker before exposing the generation', async () => {
+  const reads: string[][] = [];
+  const { control, state, calls, runtime } = fixture(true, (browser) => observeLinuxStartup({
+    authenticate: browser.sdk.authenticate,
+    hasControl: () => browser.ownership() === 'owned' && browser.isConnected(),
+    targets: browser.targets,
+    windows: browser.windows,
+    async readTargets() {
+      reads.push(state.targets.map(({ id }) => id));
+      return state.targets.map(({ id, url }) => ({ targetId: id, url, type: 'browser_ui' }));
+    },
+  }, async () => {
+    assert.deepEqual(await control.observe(location, 'profile-a'), { status: 'unknown' });
+    await assert.rejects(() => control.start());
+    if (reads.length === 1) state.targets = [picker];
+    if (reads.length === 2) state.windows = ['0x1'];
+  }));
+  const [picker] = state.targets;
+  state.targets = [];
+  state.windows = [];
+  runtime.sdk.authenticate = async () => { calls.push('auth'); return 'authenticated'; };
+  await control.start();
+  assert.deepEqual(reads, [[], ['picker'], ['picker']]);
+  assert.deepEqual(calls, ['launch', 'auth']);
+  const ready = await control.observe(location, 'profile-a');
+  if (ready.status !== 'owned-connected') assert.fail('expected connection');
+  assert.equal(ready.surface.status, 'missing');
+  assert.equal(ready.occupancy.startupPickerWindows, 1);
+  await ready.sdk.openProfilePage('profile-a');
+  assert.deepEqual(calls, ['launch', 'auth', 'open:profile-a', 'navigate:page-a:about:blank', 'prepare', 'picker:picker']);
+});
+
+test('startup audit timeout does not expose control or allow another launch', async () => {
+  const { control, calls } = fixture(true, (browser) => observeLinuxStartup({
+    authenticate: browser.sdk.authenticate,
+    hasControl: () => true,
+    targets: browser.targets,
+    windows: () => undefined,
+    async readTargets() {
+      return [{ targetId: 'picker', url: 'chrome://profile-picker/', type: 'browser_ui' }];
+    },
+  }, async () => {}));
+  await assert.rejects(() => control.start(), /startup inventory did not settle/);
+  assert.deepEqual(await control.observe(location, 'profile-a'), { status: 'unknown' });
+  await assert.rejects(() => control.start());
+  assert.deepEqual(calls, ['launch']);
+});
+
+test('picker recovery: opens with the original picker and no native XID mapping, then closes only its target', async () => {
+  const { control, calls } = fixture();
+  await control.start();
+  const first = await control.observe(location, 'profile-a');
+  assert.equal(first.status, 'owned-connected');
+  if (first.status !== 'owned-connected' || first.surface.status !== 'missing') assert.fail('expected missing page');
+  assert.equal(control.isCurrent(location, 'profile-a', { ...first, surface: first.surface }), true);
+  await assert.rejects(() => first.sdk.openProfilePage('unbound'));
+  assert.equal(await first.sdk.openProfilePage('profile-a'), undefined);
+  await verifyPreparedWorkspace(control);
+  const steady = await control.observe(location, 'profile-a');
+  assert.equal(steady.status, 'owned-connected');
+  if (steady.status !== 'owned-connected') return;
+  assert.equal(steady.surface.status, 'present');
+  await assert.rejects(() => steady.sdk.openProfilePage('profile-a'));
+  assert.deepEqual(steady.occupancy, {
+    windows: 1, pages: 1, startupPickerWindows: 0, peakWindows: 2, peakPages: 1, peakStartupPickerWindows: 1,
+  });
+  assert.deepEqual(calls, ['launch', 'open:profile-a', 'navigate:page-a:about:blank', 'prepare', 'picker:picker']);
+});
+
+test('picker recovery: the launch-captured browser_ui picker can lack a CDP WindowID', async () => {
+  const { control, calls, windowIds } = fixture();
+  windowIds.delete('picker');
+  await control.start();
+  const first = await control.observe(location, 'profile-a');
+  if (first.status !== 'owned-connected') assert.fail('expected connection');
+  assert.equal(first.surface.status, 'missing');
+  assert.equal(first.occupancy.startupPickerWindows, 1);
+  assert.equal(await first.sdk.openProfilePage('profile-a'), undefined);
+  await verifyPreparedWorkspace(control);
+  const ready = await control.observe(location, 'profile-a');
+  if (ready.status !== 'owned-connected') assert.fail('expected connection');
+  assert.equal(ready.surface.status, 'present');
+  assert.deepEqual(calls, ['launch', 'open:profile-a', 'navigate:page-a:about:blank', 'prepare', 'picker:picker']);
+});
+
+test('staged picker close: navigates the exact new-tab page and proves Muse before closing', async () => {
+  const { control, calls, runtime, state, windowIds, changeTargets } = fixture();
+  windowIds.delete('picker');
+  let openedTargetId: string | undefined;
+  const open = runtime.sdk.openProfilePage;
+  runtime.sdk.openProfilePage = async (profileId) => {
+    const work = await open(profileId);
+    openedTargetId = work.targetId;
+    state.pageUrl = 'chrome://new-tab-page/';
+    state.targets[1].url = 'chrome://newtab/';
+    state.targets.push({ id: 'ui', url: 'chrome://omnibox-popup.top-chrome/', kind: 'unknown' });
+    state.targets.push({ id: 'ui-2', url: 'chrome://omnibox-popup.top-chrome/', kind: 'unknown' });
+    changeTargets();
+    return work;
+  };
+  const acceptedInventories = new Set<number>();
+  runtime.verifyTargets = async (targets) => {
+    const work = targets.find(({ kind }) => kind === 'page');
+    const raw = targets.map(({ id, kind, url }) => ({
+      targetId: id, url, type: kind === 'page' ? 'page' : 'browser_ui',
+    }));
+    if (work) {
+      const tab = { targetId: 'tab', type: 'tab', url: work.url };
+      const iframe = {
+        targetId: 'iframe', type: 'iframe', url: 'chrome-untrusted://new-tab-page/?fixture=1',
+        parentId: work.id, parentFrameId: 'work-main-frame',
+      };
+      raw.push(tab, ...(work.url === 'chrome://newtab/' ? [iframe] : []));
+    }
+    const accepted = matchesLinuxTargets(targets, raw, openedTargetId);
+    if (accepted) acceptedInventories.add(raw.length);
+    return accepted;
+  };
+  const session = new BrowserSession({
+    processControl: control, bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+    async observeMuse() { return { status: 'editor-ready', nativeAccountId: '101' }; },
+    async alertOwner() { assert.fail('unexpected owner alert'); },
+  });
+  await control.start();
+  assert.equal((await session.ensureReady('profile-a')).status, 'ready');
+  assert.deepEqual(calls, ['launch', 'open:profile-a', 'navigate:page-a:chrome://new-tab-page/', 'prepare', 'picker:picker']);
+  assert.deepEqual(state.windows, ['0x2']);
+  assert.deepEqual([...acceptedInventories], [1, 6, 5, 4]);
+});
+
+test('staged picker close: leaves the picker when F01 or editor readiness is unverified', async () => {
+  const { control, calls, state } = fixture();
+  state.museReady = false;
+  await control.start();
+  const initial = await control.observe(location, 'profile-a');
+  if (initial.status !== 'owned-connected') assert.fail('expected connection');
+  await assert.rejects(() => initial.sdk.openProfilePage('profile-a'));
+  assert.deepEqual(state.windows, ['0x1', '0x2']);
+  assert.deepEqual(calls, ['launch', 'open:profile-a', 'navigate:page-a:about:blank', 'prepare']);
+});
+
+for (const { readiness, reason } of [
+  { readiness: { status: 'editor-ready', nativeAccountId: '202' }, reason: 'account-mismatch' },
+  { readiness: { status: 'login-required' }, reason: 'muse-login-required' },
+  { readiness: { status: 'unavailable' }, reason: 'account-unverified' },
+] satisfies Array<{ readiness: MuseReadiness; reason: OwnerAlert['reason'] }>) {
+  test(`F01 first open: ${reason} holds the startup picker and recovers on the same work target`, async () => {
+    const { control, calls, state } = fixture();
+    state.museReady = false;
+    const alerts: OwnerAlert[] = [];
+    let observedReadiness: MuseReadiness = readiness;
+    const session = new BrowserSession({
+      processControl: control,
+      bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+      async observeMuse(page) {
+        assert.deepEqual(page, { profileId: 'profile-a', targetId: 'work', page: 'page-a' });
+        calls.push('identity');
+        return observedReadiness;
+      },
+      async alertOwner(alert) { alerts.push(alert); },
+    });
+    await control.start();
+    assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason });
+    assert.deepEqual(alerts, [{ profileId: 'profile-a', reason }]);
+    assert.deepEqual(state.windows, ['0x1', '0x2']);
+    assert.deepEqual(calls, ['launch', 'open:profile-a', 'navigate:page-a:about:blank', 'prepare', 'identity']);
+    const held = await control.observe(location, 'profile-a');
+    if (held.status !== 'owned-connected') assert.fail('expected owned pending workspace');
+    assert.equal(held.surface.status, 'preparation-pending');
+    assert.equal('page' in held.surface, false);
+    await assert.rejects(() => control.close());
+
+    observedReadiness = { status: 'editor-ready', nativeAccountId: '101' };
+    state.museReady = true;
+    state.beforePickerClose = () => assert.equal(calls.at(-1), 'prepare');
+    assert.deepEqual(await session.ensureReady('profile-a'), {
+      status: 'ready', page: { profileId: 'profile-a', targetId: 'work', page: 'page-a' },
+    });
+    assert.deepEqual(state.windows, ['0x2']);
+    assert.deepEqual(alerts, [{ profileId: 'profile-a', reason }]);
+    assert.deepEqual(calls.slice(5), ['identity', 'prepare', 'picker:picker', 'identity']);
+  });
+}
+
+test('F01 first open: a changed window during the retry probe prevents preparation or picker close', async () => {
+  const { control, calls, state } = fixture();
+  state.museReady = false;
+  const session = new BrowserSession({
+    processControl: control,
+    bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+    async observeMuse() {
+      if (!state.museReady) return { status: 'login-required' };
+      state.windows = ['0x1', '0x9'];
+      return { status: 'editor-ready', nativeAccountId: '101' };
+    },
+    async alertOwner() {},
+  });
+  await control.start();
+  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'muse-login-required' });
+  state.museReady = true;
+  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'control-unavailable' });
+  assert.deepEqual(calls, ['launch', 'open:profile-a', 'navigate:page-a:about:blank', 'prepare']);
+});
+
+test('F01 direct open: an account change during picker close keeps the same work page unpublished', async () => {
+  const { control, calls, state } = fixture();
+  let nativeAccountId = '101';
+  state.beforePickerClose = () => { nativeAccountId = '202'; };
+  const alerts: OwnerAlert[] = [];
+  const session = new BrowserSession({
+    processControl: control,
+    bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+    async observeMuse() { return { status: 'editor-ready', nativeAccountId }; },
+    async alertOwner(alert) { alerts.push(alert); },
+  });
+  await control.start();
+  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'account-mismatch' });
+  const held = await control.observe(location, 'profile-a');
+  if (held.status !== 'owned-connected') assert.fail('expected owned workspace');
+  assert.equal(held.surface.status, 'preparation-pending');
+  assert.equal('page' in held.surface, false);
+  await assert.rejects(() => held.sdk.openProfilePage('profile-a'));
+  await assert.rejects(() => control.close());
+
+  nativeAccountId = '101';
+  assert.deepEqual(await session.ensureReady('profile-a'), {
+    status: 'ready', page: { profileId: 'profile-a', targetId: 'work', page: 'page-a' },
+  });
+  assert.deepEqual(alerts, [{ profileId: 'profile-a', reason: 'account-mismatch' }]);
+  assert.deepEqual(state.windows, ['0x2']);
+  assert.deepEqual(calls, ['launch', 'open:profile-a', 'navigate:page-a:about:blank', 'prepare', 'picker:picker', 'prepare']);
+});
+
+test('F01 retry: an account change during picker close keeps the same work page unpublished', async () => {
+  const { control, calls, state } = fixture();
+  state.museReady = false;
+  let nativeAccountId = '202';
+  const alerts: OwnerAlert[] = [];
+  const session = new BrowserSession({
+    processControl: control,
+    bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+    async observeMuse() { return { status: 'editor-ready', nativeAccountId }; },
+    async alertOwner(alert) { alerts.push(alert); },
+  });
+  const mismatch = { status: 'blocked', reason: 'account-mismatch' };
+  const alert = { profileId: 'profile-a', reason: 'account-mismatch' };
+  await control.start();
+  assert.deepEqual(await session.ensureReady('profile-a'), mismatch);
+  assert.deepEqual(alerts.splice(0), [alert]);
+
+  nativeAccountId = '101';
+  state.museReady = true;
+  state.beforePickerClose = () => { nativeAccountId = '202'; };
+  assert.deepEqual(await session.ensureReady('profile-a'), mismatch);
+  assert.deepEqual(alerts, [alert]);
+  assert.deepEqual(state.windows, ['0x2']);
+  const held = await control.observe(location, 'profile-a');
+  if (held.status !== 'owned-connected') assert.fail('expected owned workspace');
+  assert.equal(held.surface.status, 'preparation-pending');
+  assert.equal('page' in held.surface, false);
+  await assert.rejects(() => held.sdk.openProfilePage('profile-a'));
+  await assert.rejects(() => control.close());
+
+  nativeAccountId = '101';
+  assert.deepEqual(await session.ensureReady('profile-a'), {
+    status: 'ready', page: { profileId: 'profile-a', targetId: 'work', page: 'page-a' },
+  });
+  const ready = await control.observe(location, 'profile-a');
+  if (ready.status !== 'owned-connected') assert.fail('expected owned workspace');
+  assert.equal(ready.surface.status, 'present');
+  assert.deepEqual(alerts, [alert]);
+  assert.deepEqual(calls, ['launch', 'open:profile-a', 'navigate:page-a:about:blank', 'prepare',
+    'prepare', 'picker:picker', 'prepare']);
+});
+
+for (const outcome of ['picker gone', 'picker remains', 'foreign window', 'foreign target',
+  'changed work window', 'changed CDP window', 'ownership lost']) {
+  test(`F01 retry: reconcile lost picker close acknowledgement with ${outcome}`, async () => {
+    const { control, calls, state, runtime, windowIds } = fixture();
+    state.museReady = false;
+    let nativeAccountId = '202';
+    let identityChecks = 0;
+    let closeAttempts = 0;
+    const closePicker = runtime.closePicker;
+    runtime.closePicker = async (targetId, proof) => {
+      closeAttempts += 1;
+      assert.equal(proof.authorize(), true);
+      if (outcome !== 'picker remains') await closePicker(targetId, proof);
+      if (outcome === 'foreign window') state.windows.push('0x9');
+      if (outcome === 'foreign target') {
+        state.targets.push({ id: 'extra', url: 'about:blank', kind: 'page' });
+        state.windows.push('0x9');
+      }
+      if (outcome === 'changed work window') state.windows = ['0x9'];
+      if (outcome === 'changed CDP window') windowIds.set('work', 9);
+      if (outcome === 'ownership lost') state.ownership = 'unknown';
+      throw new Error('Synthetic close acknowledgement lost');
+    };
+    const session = new BrowserSession({
+      processControl: control,
+      bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+      async observeMuse() {
+        identityChecks += 1;
+        return { status: 'editor-ready', nativeAccountId };
+      },
+      async alertOwner() {},
+    });
+
+    await control.start();
+    assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'account-mismatch' });
+    nativeAccountId = '101';
+    state.museReady = true;
+    assert.equal((await session.ensureReady('profile-a')).status, 'blocked');
+    const held = await control.observe(location, 'profile-a');
+    if (held.status === 'owned-connected') assert.notEqual(held.surface.status, 'present');
+    await assert.rejects(() => control.close());
+
+    if (outcome === 'picker gone') {
+      // The earlier account and draft proof must not carry over an ambiguous close.
+      nativeAccountId = '202';
+      assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'account-mismatch' });
+      nativeAccountId = '101';
+      state.canUseMuse = false;
+      assert.equal((await session.ensureReady('profile-a')).status, 'blocked');
+      state.canUseMuse = true;
+      assert.deepEqual(await session.ensureReady('profile-a'), {
+        status: 'ready', page: { profileId: 'profile-a', targetId: 'work', page: 'page-a' },
+      });
+      assert.deepEqual(state.windows, ['0x2']);
+    } else {
+      const checksBeforeRecovery = identityChecks;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        assert.equal((await session.ensureReady('profile-a')).status, 'blocked');
+      }
+      assert.equal(identityChecks, checksBeforeRecovery);
+    }
+    assert.equal(calls.filter((call) => call === 'open:profile-a').length, 1);
+    assert.equal(closeAttempts, 1);
+  });
+}
+
+test('picker recovery: missing work WindowID or a foreign target prevents closing a picker with no WindowID', async () => {
+  for (const cause of ['missing-work-window-id', 'foreign-target', 'hidden-foreign-target']) {
+    const { control, state, calls, runtime, windowIds, changeTargets } = fixture();
+    windowIds.delete('picker');
+    await control.start();
+    const first = await control.observe(location, 'profile-a');
+    if (first.status !== 'owned-connected') assert.fail('expected connection');
+    assert.equal(first.surface.status, 'missing');
+    const open = runtime.sdk.openProfilePage;
+    runtime.sdk.openProfilePage = async (profileId) => {
+      const work = await open(profileId);
+      if (cause === 'missing-work-window-id') windowIds.delete(work.targetId);
+      if (cause === 'foreign-target') {
+        state.targets.push({ id: 'extra', kind: 'page', url: 'https://example.invalid/' });
+        state.windows.push('0x3');
+        changeTargets();
+      }
+      if (cause === 'hidden-foreign-target') state.rawPickerInventoryKnown = false;
+      return work;
+    };
+    await assert.rejects(() => first.sdk.openProfilePage('profile-a'));
+    await assert.rejects(() => first.sdk.openProfilePage('profile-a'));
+    assert.deepEqual(calls, ['launch', 'open:profile-a']);
+  }
+});
+
+test('review: a picker that appears after an empty startup is never closed', async () => {
+  const { control, state, calls, changeTargets } = fixture();
+  const [picker] = state.targets;
+  state.targets = [];
+  state.windows = [];
+  await control.start();
+  const first = await control.observe(location, 'profile-a');
+  if (first.status !== 'owned-connected') assert.fail('expected connection');
+  assert.equal(first.surface.status, 'missing');
+  state.targets = [picker];
+  state.windows = ['0x1'];
+  changeTargets();
+  const later = await control.observe(location, 'profile-a');
+  if (later.status !== 'owned-connected') assert.fail('expected connection');
+  await assert.rejects(() => later.sdk.openProfilePage('profile-a'));
+  assert.deepEqual(calls, ['launch']);
+});
+
+test('picker recovery: an unexplained X11 window prevents proceeding with the picker', async () => {
+  const { control, state, calls } = fixture();
+  await control.start();
+  state.windows.push('0x9');
+  const observed = await control.observe(location, 'profile-a');
+  if (observed.status !== 'owned-connected') assert.fail('expected connection');
+  await assert.rejects(() => observed.sdk.openProfilePage('profile-a'));
+  assert.deepEqual(calls, ['launch']);
+});
+
+test('picker recovery: a hidden tab at launch or before SDK open blocks the picker path', async () => {
+  for (const phase of ['launch', 'open']) {
+    const { control, state, calls } = fixture();
+    state.rawPickerInventoryKnown = phase !== 'launch';
+    await control.start();
+    state.rawPickerInventoryKnown = true;
+    const first = await control.observe(location, 'profile-a');
+    if (first.status !== 'owned-connected') assert.fail('expected connection');
+    assert.equal(first.surface.status, phase === 'launch' ? 'unsafe' : 'missing');
+    if (phase === 'open') state.rawPickerInventoryKnown = false;
+    await assert.rejects(() => first.sdk.openProfilePage('profile-a'));
+    assert.deepEqual(calls, ['launch']);
+  }
+});
+
+test('picker recovery: ownership loss, a changed picker or a foreign tab at close time holds the open', async () => {
+  for (const change of ['lock', 'picker', 'foreign-tab', 'foreign-window', 'work-window-id']) {
+    const { control, state, calls, windowIds } = fixture();
+    await control.start();
+    const first = await control.observe(location, 'profile-a');
+    if (first.status !== 'owned-connected') assert.fail('expected connection');
+    state.beforePickerClose = () => {
+      if (change === 'lock') state.ownership = 'unknown';
+      if (change === 'picker') state.targets[0].url = 'about:blank';
+      if (change === 'foreign-tab') state.targets.push({ id: 'foreign', kind: 'page', url: 'about:blank' });
+      if (change === 'foreign-window') state.windows[0] = '0x9';
+      if (change === 'work-window-id') windowIds.set('work', 99);
+    };
+    await assert.rejects(() => first.sdk.openProfilePage('profile-a'));
+    await assert.rejects(() => first.sdk.openProfilePage('profile-a'));
+    await assert.rejects(() => control.start());
+    assert.deepEqual(calls, ['launch', 'open:profile-a', 'navigate:page-a:about:blank', 'prepare']);
+  }
+});
+
+test('review: process close is opt-in and late window, tab, and URL changes invalidate it', async () => {
+  const disabled = fixture(false);
+  disabled.state.targets = [];
+  disabled.state.windows = [];
+  await disabled.control.start();
+  await assert.rejects(() => disabled.control.close(), /not enabled/);
+
+  const { control, state, calls } = fixture();
+  await control.start();
+  const initial = await control.observe(location, 'profile-a');
+  if (initial.status !== 'owned-connected') assert.fail('expected connection');
+  await initial.sdk.openProfilePage('profile-a');
+  await verifyPreparedWorkspace(control);
+  const [work] = state.targets;
+  // No target events are delivered here. The final synchronous inventory must still see changes.
+  for (const change of [
+    () => { state.windows.push('0x9'); },
+    () => { state.targets.push({ ...work, id: 'unexpected-tab' }); },
+    () => { state.targets = [{ ...work, url: 'about:blank' }]; },
+  ]) {
+    state.beforeClose = change;
+    await assert.rejects(() => control.close(), /proof rejected/);
+    assert.equal(calls.includes('close'), false);
+    state.targets = [work];
+    state.windows = ['0x2'];
+  }
+  state.beforeClose = undefined;
+  await control.close();
+  assert.equal(calls.filter((call) => call === 'close').length, 1);
+});
+
+test('does not open after inventory changes or close a replacement picker', async () => {
+  const { control, state, calls, changeTargets, runtime, windowIds } = fixture();
+  await control.start();
+  const first = await control.observe(location, 'profile-a');
+  if (first.status !== 'owned-connected' || first.surface.status !== 'missing') assert.fail('expected missing page');
+  const expected = { ...first, surface: first.surface };
+  state.targets.push({ id: 'unknown', kind: 'page', url: 'https://example.invalid/' });
+  changeTargets();
+  assert.equal(control.isCurrent(location, 'profile-a', expected), false);
+  await assert.rejects(() => first.sdk.openProfilePage('profile-a'));
+  assert.deepEqual(calls, ['launch']);
+
+  state.targets.pop();
+  changeTargets();
+  await control.observe(location, 'profile-a');
+  const open = runtime.sdk.openProfilePage;
+  runtime.sdk.openProfilePage = async (profileId) => {
+    const opened = await open(profileId);
+    state.targets = state.targets.map((target) => target.id === 'picker' ? { ...target, id: 'replacement' } : target);
+    windowIds.set('replacement', 1);
+    changeTargets();
+    return opened;
+  };
+  await assert.rejects(() => first.sdk.openProfilePage('profile-a'));
+  assert.deepEqual(calls, ['launch', 'open:profile-a']);
+});
+
+test('holds unexpected initial origin and refuses normal close with unknown draft or window', async () => {
+  const unsafe = fixture();
+  await unsafe.control.start();
+  const first = await unsafe.control.observe(location, 'profile-a');
+  if (first.status !== 'owned-connected') assert.fail('expected connection');
+  const open = unsafe.runtime.sdk.openProfilePage;
+  unsafe.runtime.sdk.openProfilePage = async (profileId) => {
+    const opened = await open(profileId);
+    unsafe.state.targets[1].url = 'https://example.invalid/';
+    unsafe.changeTargets();
+    return opened;
+  };
+  await assert.rejects(() => first.sdk.openProfilePage('profile-a'));
+  await assert.rejects(() => unsafe.control.close());
+  assert.deepEqual(unsafe.calls, ['launch', 'open:profile-a']);
+
+  const { control, state, calls } = fixture();
+  await control.start();
+  const ready = await control.observe(location, 'profile-a');
+  if (ready.status !== 'owned-connected') assert.fail('expected connection');
+  await ready.sdk.openProfilePage('profile-a');
+  await verifyPreparedWorkspace(control);
+  state.canUseMuse = false;
+  await assert.rejects(() => control.close());
+  state.canUseMuse = true;
+  state.windows.push('0x3');
+  await assert.rejects(() => control.close());
+  state.windows.pop();
+  await control.close();
+  assert.equal(calls.filter((call) => call === 'close').length, 1);
+});
+
+test('holds a previously owned target if its proven CDP or X11 window changes', async () => {
+  const { control, state, windowIds } = fixture();
+  await control.start();
+  const initial = await control.observe(location, 'profile-a');
+  if (initial.status !== 'owned-connected') assert.fail('expected connection');
+  await initial.sdk.openProfilePage('profile-a');
+  await verifyPreparedWorkspace(control);
+  for (const [xWindow, cdpWindow] of [['0x3', 2], ['0x2', 3]] satisfies Array<[string, number]>) {
+    state.windows = [xWindow];
+    windowIds.set('work', cdpWindow);
+    const changed = await control.observe(location, 'profile-a');
+    if (changed.status !== 'owned-connected') assert.fail('expected connection');
+    assert.equal(changed.surface.status, 'unsafe');
+    await assert.rejects(() => control.close());
+  }
+});
+
+test('frozen session rechecks identity on reuse and waits for the residual window to disappear before recovering', async () => {
+  const { control, state, calls, changeTargets } = fixture();
+  const session = new BrowserSession({
+    processControl: control,
+    bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+    async observeMuse() { calls.push('identity'); return { status: 'editor-ready', nativeAccountId: '101' }; },
+    async alertOwner() { assert.fail('unexpected owner alert'); },
+  });
+  await control.start();
+  assert.equal((await session.ensureReady('profile-a')).status, 'ready');
+  assert.equal((await session.ensureReady('profile-a')).status, 'ready');
+  assert.equal(calls.filter((call) => call === 'identity').length, 2);
+
+  state.targets = [];
+  changeTargets();
+  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'surface-unsafe' });
+  assert.equal(calls.filter((call) => call === 'open:profile-a').length, 1);
+  state.windows = [];
+  assert.equal((await session.ensureReady('profile-a')).status, 'ready');
+  assert.equal(calls.filter((call) => call === 'open:profile-a').length, 2);
+});
+
+test('reconciles a confirmed open when its existing Muse draft proof later becomes safe', async () => {
+  const { control, state, calls } = fixture();
+  const session = new BrowserSession({
+    processControl: control,
+    bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+    async observeMuse() { return { status: 'editor-ready', nativeAccountId: '101' }; },
+    async alertOwner() { assert.fail('unexpected owner alert'); },
+  });
+  state.canUseMuse = false;
+  state.targets = [];
+  state.windows = [];
+  await control.start();
+  assert.equal((await session.ensureReady('profile-a')).status, 'blocked');
+  state.canUseMuse = true;
+  assert.equal((await session.ensureReady('profile-a')).status, 'ready');
+  assert.equal(calls.filter((call) => call === 'open:profile-a').length, 1);
+});
+
+test('refuses to close the picker when work and picker share a CDP window or use a stale page', async () => {
+  for (const cause of ['shared-window', 'stale-page']) {
+    const { control, calls, runtime, windowIds } = fixture();
+    await control.start();
+    const initial = await control.observe(location, 'profile-a');
+    if (initial.status !== 'owned-connected') assert.fail('expected connection');
+    const open = runtime.sdk.openProfilePage;
+    runtime.sdk.openProfilePage = async (profileId) => {
+      const result = await open(profileId);
+      if (cause === 'shared-window') windowIds.set('work', 1);
+      if (cause === 'stale-page') return { ...result, page: 'closed-page' };
+      return result;
+    };
+    await assert.rejects(() => initial.sdk.openProfilePage('profile-a'));
+    await assert.rejects(() => initial.sdk.openProfilePage('profile-a'));
+    assert.deepEqual(calls, ['launch', 'open:profile-a']);
+  }
+});

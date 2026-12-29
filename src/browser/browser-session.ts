@@ -1,0 +1,307 @@
+import type {
+  BlockedProfile,
+  BlockReason,
+  BrowserObservation,
+  BrowserSessionOptions,
+  ExpectedProfile,
+  MuseReadiness,
+  Occupancy,
+  OwnerAlert,
+  ProfilePage,
+  ProfileSurface,
+  ReadyResult,
+} from './session-control.ts';
+
+const BRIDGE_BROWSER_LOCATION = Object.freeze({
+  display: ':90',
+  xdgDataDir: '/home/admin/.config/muse-bridge-vnc/1browser',
+});
+const OWNER_ALERT_TIMEOUT_MS = 5_000;
+
+type ConnectedBrowser<Page> = Extract<BrowserObservation<Page>, { status: 'owned-connected' }>;
+type PendingPreparation<Page> = Extract<ProfileSurface<Page>, { status: 'preparation-pending' }>;
+type ProfileCheck<Page> = ReadyResult<Page> | { status: 'notify-owner'; alert: OwnerAlert };
+const UNAVAILABLE_CONTROL_REASONS = {
+  'owned-disconnected': 'control-disconnected',
+  foreign: 'foreign-process',
+  locked: 'directory-locked',
+  unknown: 'ownership-unknown',
+} satisfies Record<string, BlockReason>;
+
+function positiveAccountId(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
+    return String(value);
+  }
+  if (typeof value === 'string' && /^[1-9]/u.test(value) && !/[^0-9]/u.test(value)) {
+    return value;
+  }
+  return undefined;
+}
+
+/** One controller per Bridge-owned browser. */
+export class BrowserSession<Page> {
+  private readonly options: BrowserSessionOptions<Page>;
+  private readonly accountIds = new Map<string, string>();
+  private readonly pending = new Map<string, Promise<ReadyResult<Page>>>();
+  private readonly uncertainOpens = new Map<string, Set<string>>();
+  private readonly attemptedRelaunches = new Set<string>();
+  private queue = Promise.resolve();
+  private occupancy: Occupancy | undefined;
+
+  constructor(options: BrowserSessionOptions<Page>) {
+    this.options = options;
+    for (const { profileId, museAccountId } of options.bindings) {
+      const accountId = positiveAccountId(museAccountId);
+      if (!accountId || this.accountIds.has(profileId)) {
+        throw new Error('Browser session requires unique profile bindings with positive Muse account IDs');
+      }
+      this.accountIds.set(profileId, accountId);
+    }
+  }
+
+  /** Callers must recheck readiness before browser effects. A ready result is not a lease. */
+  ensureReady(profileId: string): Promise<ReadyResult<Page>> {
+    const accountId = this.accountIds.get(profileId);
+    if (!accountId) return Promise.resolve({ status: 'blocked', reason: 'profile-unbound' });
+    const existing = this.pending.get(profileId);
+    if (existing) return existing;
+
+    // Serialize across profiles too: ownership, startup picker and relaunch are process-wide.
+    const check = this.queue
+      .then(() => this.prepareProfile(profileId, accountId))
+      .catch((): BlockedProfile => {
+        this.invalidateCurrentCounts();
+        return { status: 'blocked', reason: 'control-unavailable' };
+      });
+    // Owner notification must not hold the process queue for other profiles.
+    this.queue = check.then(() => undefined);
+    const request = check
+      .then((result) => result.status === 'notify-owner' ? this.notifyOwner(result.alert) : result)
+      .finally(() => { this.pending.delete(profileId); });
+    this.pending.set(profileId, request);
+    return request;
+  }
+
+  /** Last proven counts. A disconnect clears current counts but retains observed peaks. */
+  getOccupancy(): Occupancy | undefined {
+    return this.occupancy && { ...this.occupancy };
+  }
+
+  private async prepareProfile(profileId: string, accountId: string): Promise<ProfileCheck<Page>> {
+    let browser = await this.observeBrowser(profileId);
+    if (browser.status === 'owned-dead') {
+      const recovery = await this.recoverBrowser(browser, profileId);
+      if (recovery.status === 'blocked') return recovery;
+      browser = recovery;
+    }
+
+    if (browser.status !== 'owned-connected') {
+      return { status: 'blocked', reason: UNAVAILABLE_CONTROL_REASONS[browser.status] };
+    }
+
+    if (await browser.sdk.authenticate() !== 'authenticated') {
+      return { status: 'notify-owner', alert: { profileId, reason: 'sdk-login-required' } };
+    }
+    if (!await browser.sdk.hasExactProfile(profileId)) {
+      return { status: 'blocked', reason: 'profile-unavailable' };
+    }
+
+    const current = await this.observeBrowser(profileId);
+    if (!this.isSameControl(browser, current)) {
+      return { status: 'blocked', reason: 'control-unavailable' };
+    }
+    const result = await this.resolvePage(current, profileId);
+    if (result.status === 'preparation-pending') return this.resumePreparation(result, accountId, current.processId);
+    if (result.status === 'blocked') return result;
+    const verified = await this.observeBrowser(profileId);
+    if (!this.isSameControl(current, verified)) {
+      return { status: 'blocked', reason: 'control-unavailable' };
+    }
+    if (!this.hasSamePage(verified, result.page) || verified.occupancy.startupPickerWindows !== 0) {
+      return { status: 'blocked', reason: 'surface-unsafe' };
+    }
+    const expected = { processId: verified.processId, sdk: verified.sdk, surface: verified.surface };
+    if (!this.isCurrent(profileId, expected)) return { status: 'blocked', reason: 'control-unavailable' };
+
+    // Identity must be the last asynchronous check: the account can change on the same target.
+    const page = verified.surface.page;
+    const readiness = await this.observeMuse(page);
+    const currentAfterVerification = this.isCurrent(profileId, expected);
+    const resultAfterVerification = this.checkMuseReadiness(page, accountId, readiness);
+    if (!currentAfterVerification && resultAfterVerification.status === 'ready') {
+      return { status: 'blocked', reason: 'control-unavailable' };
+    }
+    return resultAfterVerification;
+  }
+
+  private async resumePreparation(
+    pending: PendingPreparation<Page>, accountId: string, processId: string,
+  ): Promise<ProfileCheck<Page>> {
+    const probe: { result?: ProfileCheck<Page> } = {};
+    this.invalidateCurrentCounts();
+    const occupancy = await pending.resumePreparation(async (page) => {
+      probe.result = this.checkMuseReadiness(page, accountId, await this.observeMuse(page));
+      return probe.result.status === 'ready';
+    });
+    const result = probe.result;
+    if (!result) return { status: 'blocked', reason: 'surface-unsafe' };
+    if (result.status === 'ready') {
+      if (!occupancy || occupancy.startupPickerWindows !== 0) return { status: 'blocked', reason: 'surface-unsafe' };
+      this.recordOccupancy(occupancy);
+      this.uncertainOpens.get(processId)?.delete(result.page.profileId);
+    }
+    return result;
+  }
+
+  private async observeMuse(page: ProfilePage<Page>): Promise<MuseReadiness> {
+    try {
+      return await this.options.observeMuse(page);
+    } catch {
+      return { status: 'unavailable' };
+    }
+  }
+
+  private async observeBrowser(profileId: string): Promise<BrowserObservation<Page>> {
+    // If the observation fails, previous current counts are no longer evidence.
+    this.invalidateCurrentCounts();
+    const browser = await this.options.processControl.observe(BRIDGE_BROWSER_LOCATION, profileId);
+    if (browser.status === 'owned-connected') this.recordOccupancy(browser.occupancy);
+    return browser;
+  }
+
+  private recordOccupancy(counts: Occupancy): void {
+    this.occupancy = {
+      ...counts,
+      peakWindows: Math.max(this.occupancy?.peakWindows ?? 0, counts.peakWindows),
+      peakPages: Math.max(this.occupancy?.peakPages ?? 0, counts.peakPages),
+      peakStartupPickerWindows: Math.max(
+        this.occupancy?.peakStartupPickerWindows ?? 0, counts.peakStartupPickerWindows,
+      ),
+    };
+  }
+
+  private invalidateCurrentCounts(): void {
+    if (this.occupancy) {
+      this.occupancy = { ...this.occupancy, windows: null, pages: null, startupPickerWindows: null };
+    }
+  }
+
+  private isCurrent(profileId: string, expected: ExpectedProfile<Page>): boolean {
+    const isCurrent = this.options.processControl.isCurrent(BRIDGE_BROWSER_LOCATION, profileId, expected);
+    if (!isCurrent) this.invalidateCurrentCounts();
+    return isCurrent;
+  }
+
+  private async recoverBrowser(
+    browser: Extract<BrowserObservation<Page>, { status: 'owned-dead' }>, profileId: string,
+  ): Promise<ConnectedBrowser<Page> | BlockedProfile> {
+    if (browser.directory === 'locked') return { status: 'blocked', reason: 'directory-locked' };
+    if (browser.directory !== 'free') return { status: 'blocked', reason: 'ownership-unknown' };
+    if (this.attemptedRelaunches.has(browser.processId)) {
+      return { status: 'blocked', reason: 'relaunch-uncertain' };
+    }
+    this.attemptedRelaunches.add(browser.processId);
+    this.uncertainOpens.delete(browser.processId);
+    try {
+      await this.options.processControl.relaunchIfStillDead(BRIDGE_BROWSER_LOCATION, browser.processId);
+      const recovered = await this.observeBrowser(profileId);
+      if (recovered.status === 'owned-connected' && recovered.processId !== browser.processId) {
+        return recovered;
+      }
+    } catch {
+      return { status: 'blocked', reason: 'relaunch-uncertain' };
+    }
+    return { status: 'blocked', reason: 'relaunch-uncertain' };
+  }
+
+  private async resolvePage(
+    browser: ConnectedBrowser<Page>, profileId: string,
+  ): Promise<ReadyResult<Page> | PendingPreparation<Page>> {
+    const { surface } = browser;
+    const uncertain = this.uncertainOpens.get(browser.processId) ?? new Set<string>();
+    if (surface.status === 'unsafe') return { status: 'blocked', reason: 'surface-unsafe' };
+    if (surface.status === 'preparation-pending') return surface;
+    if (surface.status === 'present') {
+      if (surface.page.profileId !== profileId || !surface.page.targetId ||
+          browser.occupancy.startupPickerWindows !== 0) {
+        return { status: 'blocked', reason: 'surface-unsafe' };
+      }
+      uncertain.delete(profileId);
+      return { status: 'ready', page: surface.page };
+    }
+    if (uncertain.has(profileId)) return { status: 'blocked', reason: 'open-uncertain' };
+    if (!this.isCurrent(profileId, { processId: browser.processId, sdk: browser.sdk, surface })) {
+      return { status: 'blocked', reason: 'control-unavailable' };
+    }
+
+    // Set the guard before the effect: an SDK error can arrive after the window was created.
+    uncertain.add(profileId);
+    this.uncertainOpens.set(browser.processId, uncertain);
+    this.invalidateCurrentCounts();
+    let opened: ProfilePage<Page> | undefined;
+    try {
+      opened = await browser.sdk.openProfilePage(profileId);
+    } catch {
+      // Only a same-generation, explicitly confirmed preparation state can recover here.
+    }
+    try {
+      const observed = await this.observeBrowser(profileId);
+      if (this.isSameControl(browser, observed)) {
+        if (observed.surface.status === 'preparation-pending') return observed.surface;
+        if (opened?.profileId === profileId && opened.targetId && this.hasSamePage(observed, opened)) {
+          uncertain.delete(profileId);
+          if (observed.occupancy.startupPickerWindows !== 0) return { status: 'blocked', reason: 'surface-unsafe' };
+          return { status: 'ready', page: observed.surface.page };
+        }
+      }
+    } catch {
+      // A failed observation is not evidence that the SDK open did not happen.
+    }
+    if (!opened) this.invalidateCurrentCounts();
+    return { status: 'blocked', reason: 'open-uncertain' };
+  }
+
+  private isSameControl(previous: ConnectedBrowser<Page>, observed: BrowserObservation<Page>):
+    observed is ConnectedBrowser<Page> {
+    return observed.status === 'owned-connected' && observed.processId === previous.processId &&
+      observed.sdk === previous.sdk;
+  }
+
+  private hasSamePage(browser: ConnectedBrowser<Page>, page: ProfilePage<Page>):
+    browser is ConnectedBrowser<Page> & { surface: { status: 'present'; page: ProfilePage<Page> } } {
+    return browser.surface.status === 'present' && browser.surface.page.targetId === page.targetId &&
+      browser.surface.page.profileId === page.profileId;
+  }
+
+  private checkMuseReadiness(page: ProfilePage<Page>, accountId: string, readiness: MuseReadiness): ProfileCheck<Page> {
+    const { profileId } = page;
+    if (readiness.status === 'login-required') {
+      return { status: 'notify-owner', alert: { profileId, reason: 'muse-login-required' } };
+    }
+    const actualId = 'nativeAccountId' in readiness ? positiveAccountId(readiness.nativeAccountId) : undefined;
+    if (!actualId) {
+      return { status: 'notify-owner', alert: { profileId, reason: 'account-unverified' } };
+    }
+    if (actualId !== accountId) {
+      return { status: 'notify-owner', alert: { profileId, reason: 'account-mismatch' } };
+    }
+    if (readiness.status !== 'editor-ready') return { status: 'blocked', reason: 'editor-not-ready' };
+    return { status: 'ready', page };
+  }
+
+  private async notifyOwner(alert: OwnerAlert): Promise<BlockedProfile> {
+    const { reason } = alert;
+    const deadline = Promise.withResolvers<false>();
+    const timer = setTimeout(() => deadline.resolve(false), OWNER_ALERT_TIMEOUT_MS);
+    try {
+      const delivery = this.options.alertOwner(alert).then(() => true);
+      const delivered = await Promise.race([delivery, deadline.promise]);
+      if (delivered) return { status: 'blocked', reason };
+      return { status: 'blocked', reason, ownerAlertFailed: true };
+    } catch {
+      return { status: 'blocked', reason, ownerAlertFailed: true };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}

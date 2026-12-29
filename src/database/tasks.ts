@@ -1,0 +1,168 @@
+import type { DatabaseSync } from 'node:sqlite';
+import type { conversationRoutes, Principal, TelegramLocation } from './conversation-routes.ts';
+import { conflict, denied, integer, nullableText, requireId, requireInteger, text, transaction, type Row } from './sqlite.ts';
+
+interface AgentOrigin {
+  sessionId: string;
+  notificationTarget: string;
+}
+
+export interface TaskInput {
+  taskId: string;
+  conversationId: string;
+  requestId: string;
+  instruction: string;
+  inputCount: number;
+  mode: 'auto' | 'manual' | 'continue';
+  /** Required only for Hermes. Both fields come from the trusted session context. */
+  agentOrigin?: AgentOrigin;
+}
+
+type Destination = { kind: 'agent'; agentId: string } & AgentOrigin
+  | { kind: 'telegram'; botId: string; chatId: string; location: TelegramLocation };
+
+export type TaskStatus = 'queued' | 'running' | 'waiting-input' | 'completed' | 'failed' | 'cancelled';
+
+export interface Task extends Omit<TaskInput, 'agentOrigin'> {
+  destination: Destination;
+  queuePosition: number;
+  status: TaskStatus;
+  checkpoint: string | null;
+  checkpointRevision: number;
+  problemCode: string | null;
+}
+
+function readDestination(row: Row): Destination {
+  if (row.owner_kind === 'agent') {
+    return {
+      kind: 'agent', agentId: text(row, 'owner_id'), sessionId: text(row, 'session_id'),
+      notificationTarget: text(row, 'notification_target'),
+    };
+  }
+  const location: TelegramLocation = row.location === 'main'
+    ? { kind: 'main' } : { kind: 'topic', telegramTopicId: text(row, 'topic_id') };
+  return { kind: 'telegram', botId: text(row, 'bot_id'), chatId: text(row, 'chat_id'), location };
+}
+
+function readTask(row: Row): Task {
+  const { mode, status } = row;
+  if (mode !== 'manual' && mode !== 'auto' && mode !== 'continue') conflict();
+  if (status !== 'queued' && status !== 'running' && status !== 'waiting-input'
+    && status !== 'completed' && status !== 'failed' && status !== 'cancelled') conflict();
+  return {
+    taskId: text(row, 'task_id'), conversationId: text(row, 'conversation_id'), requestId: text(row, 'request_id'),
+    queuePosition: integer(row, 'queue_position'), instruction: text(row, 'instruction'), inputCount: integer(row, 'input_count'),
+    mode, status, destination: readDestination(row), checkpoint: nullableText(row, 'checkpoint'), problemCode: nullableText(row, 'problem_code'),
+    checkpointRevision: integer(row, 'checkpoint_revision'),
+  };
+}
+
+function validateTask(principal: Principal, input: TaskInput): void {
+  requireId(input.taskId);
+  requireId(input.requestId);
+  requireInteger(input.inputCount, 0);
+  if (typeof input.instruction !== 'string' || (!input.instruction.trim() && !input.inputCount)) conflict();
+  if (input.mode !== 'manual' && input.mode !== 'auto' && input.mode !== 'continue') conflict();
+  if (principal.kind === 'agent') {
+    requireId(input.agentOrigin?.sessionId);
+    requireId(input.agentOrigin?.notificationTarget);
+  } else if (input.agentOrigin !== undefined) denied();
+}
+
+function verifyReplay(task: Task, input: TaskInput): void {
+  if (task.requestId !== input.requestId || task.conversationId !== input.conversationId
+    || task.instruction !== input.instruction || task.inputCount !== input.inputCount || task.mode !== input.mode) conflict();
+  const destination = task.destination;
+  const origin = input.agentOrigin;
+  if (destination.kind === 'agent' && (!origin || destination.sessionId !== origin.sessionId
+    || destination.notificationTarget !== origin.notificationTarget)) conflict();
+}
+
+export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof conversationRoutes>) {
+  const selectTask = `SELECT tasks.*, owner_kind, owner_id, bot_id, chat_id, location, topic_id
+    FROM tasks JOIN conversations USING (conversation_id)`;
+
+  function getTask(principal: Principal, taskId: string): Task {
+    requireId(taskId);
+    const row = database.prepare(`${selectTask} WHERE task_id = ?`).get(taskId);
+    if (!row) denied();
+    routes.getRoute(principal, text(row, 'conversation_id'));
+    return readTask(row);
+  }
+
+  function listQueue(principal: Principal, conversationId: string): Task[] {
+    routes.getRoute(principal, conversationId);
+    return database.prepare(`${selectTask} WHERE conversation_id = ? AND status = 'queued' ORDER BY queue_position`)
+      .all(conversationId).map(readTask);
+  }
+
+  function listTasks(principal: Principal, conversationId: string): Task[] {
+    routes.getRoute(principal, conversationId);
+    return database.prepare(`${selectTask} WHERE conversation_id = ? ORDER BY queue_position`).all(conversationId).map(readTask);
+  }
+
+  function enqueueTask(principal: Principal, input: TaskInput): Task {
+    routes.getRoute(principal, input.conversationId);
+    validateTask(principal, input);
+    const requesterId = principal.kind === 'agent' ? principal.agentId : JSON.stringify([principal.botId, principal.chatId]);
+    return transaction(database, () => {
+      const inserted = database.prepare(`INSERT INTO tasks (task_id, conversation_id, requester_kind, requester_id,
+        request_id, instruction, input_count, mode, session_id, notification_target)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(input.taskId, input.conversationId,
+        principal.kind, requesterId, input.requestId, input.instruction, input.inputCount, input.mode,
+        input.agentOrigin?.sessionId ?? null, input.agentOrigin?.notificationTarget ?? null);
+      let taskId = input.taskId;
+      if (inserted.changes === 0) {
+        const existing = database.prepare(`SELECT task_id FROM tasks
+          WHERE requester_kind = ? AND requester_id = ? AND request_id = ?`).get(principal.kind, requesterId, input.requestId);
+        if (!existing) conflict();
+        taskId = text(existing, 'task_id');
+        if (taskId !== input.taskId && database.prepare('SELECT 1 FROM tasks WHERE task_id = ?').get(input.taskId)) conflict();
+      }
+      const task = getTask(principal, taskId);
+      verifyReplay(task, input);
+      return task;
+    });
+  }
+
+  /** Record a terminal outcome only after it is supported by the Muse observation. */
+  function finishTask(principal: Principal, taskId: string, outcome: 'completed' | 'failed' | 'cancelled'): Task {
+    if (outcome !== 'completed' && outcome !== 'failed' && outcome !== 'cancelled') conflict();
+    return transaction(database, () => {
+      const task = getTask(principal, taskId);
+      if (task.status === outcome) return task;
+      if (task.status !== 'running' && task.status !== 'queued' && task.status !== 'waiting-input') conflict();
+      if (outcome === 'completed') {
+        if (task.status !== 'running') conflict();
+        const result = database.prepare(`SELECT 1 FROM messages WHERE task_id = ? AND role = 'muse'
+          UNION ALL SELECT 1 FROM files WHERE task_id = ? AND direction = 'output' AND state = 'stored' LIMIT 1`).get(taskId, taskId);
+        const incomplete = database.prepare("SELECT 1 FROM files WHERE task_id = ? AND direction = 'output' AND state <> 'stored'").get(taskId);
+        if (!result || incomplete) conflict();
+      }
+      const unresolved = database.prepare(`SELECT 1 FROM action_claims
+        WHERE task_id = ? AND kind <> 'delivery' AND status IN ('claimed', 'uncertain')`).get(taskId);
+      if (unresolved) conflict();
+      if (task.status === 'waiting-input') database.prepare('UPDATE questions SET consumed = 1 WHERE task_id = ? AND consumed = 0').run(taskId);
+      database.prepare('UPDATE tasks SET status = ? WHERE task_id = ?').run(outcome, taskId);
+      return getTask(principal, taskId);
+    });
+  }
+
+  /** Save recovery state only if it has not changed since the caller last read it. */
+  function recordTaskCheckpoint(principal: Principal, taskId: string,
+    update: Pick<Task, 'checkpoint' | 'problemCode'> & { expectedRevision: number }): Task {
+    requireInteger(update.expectedRevision, 0);
+    if (update.checkpoint !== null) requireId(update.checkpoint);
+    if (update.problemCode !== null) requireId(update.problemCode);
+    return transaction(database, () => {
+      const task = getTask(principal, taskId);
+      if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') conflict();
+      const updated = database.prepare(`UPDATE tasks SET checkpoint = ?, problem_code = ?, checkpoint_revision = checkpoint_revision + 1
+        WHERE task_id = ? AND checkpoint_revision = ?`).run(update.checkpoint, update.problemCode, taskId, update.expectedRevision);
+      if (updated.changes !== 1) conflict();
+      return getTask(principal, taskId);
+    });
+  }
+
+  return { enqueueTask, getTask, listTasks, listQueue, finishTask, recordTaskCheckpoint };
+}

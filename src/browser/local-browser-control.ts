@@ -1,0 +1,88 @@
+import { LOCAL_BROWSER_LOCATION } from './local-browser-platform.ts';
+import type { LocalBrowserLocation, LocalBrowserOptions } from './local-browser-platform.ts';
+import { OwnedBrowserGeneration } from './owned-browser-generation.ts';
+import type { BrowserObservation, BrowserProcessControl, ExpectedProfile } from './session-control.ts';
+
+export type { LocalBrowserPlatform, ManagedBrowser } from './local-browser-platform.ts';
+export type { WindowTarget } from './local-browser-inventory.ts';
+
+function isLocalDesktop(location: LocalBrowserLocation): boolean {
+  return location.display === LOCAL_BROWSER_LOCATION.display && location.xdgDataDir === LOCAL_BROWSER_LOCATION.xdgDataDir;
+}
+
+/** Opt-in control of one local process; constructing this object does not probe the desktop. */
+export class LocalBrowserControl<Page> implements BrowserProcessControl<Page> {
+  private readonly options: LocalBrowserOptions<Page>;
+  private readonly profiles: ReadonlySet<string>;
+  private generation?: OwnedBrowserGeneration<Page>;
+  private launchUnresolved = false;
+
+  constructor(options: LocalBrowserOptions<Page>) {
+    this.options = options;
+    this.profiles = new Set(options.profileIds);
+    if (this.profiles.size !== options.profileIds.length || !this.profiles.size ||
+        options.profileIds.some((id) => !id || id.trim() !== id)) {
+      throw new Error('Local browser requires exact unique profile IDs');
+    }
+  }
+
+  async start(): Promise<void> {
+    if (this.generation) throw new Error('Local browser was already started');
+    await this.launch();
+  }
+
+  async observe(location: LocalBrowserLocation, profileId: string): Promise<BrowserObservation<Page>> {
+    if (!isLocalDesktop(location) || !this.profiles.has(profileId) || this.launchUnresolved) {
+      return { status: 'unknown' };
+    }
+    const generation = this.generation;
+    if (!generation) {
+      const status = this.options.platform.directoryStatus();
+      return { status: status === 'free' ? 'unknown' : status };
+    }
+    const status = generation.status;
+    if (status === 'dead') {
+      const directory = this.options.platform.directoryStatus();
+      return { status: 'owned-dead', processId: generation.id, directory: directory === 'foreign' ? 'locked' : directory };
+    }
+    if (status !== 'owned') return { status: 'unknown' };
+    if (!generation.isConnected()) return { status: 'owned-disconnected' };
+    const observed = await generation.observe(profileId);
+    if (this.generation !== generation || this.launchUnresolved || !generation.isConnected()) {
+      return { status: 'unknown' };
+    }
+    return { status: 'owned-connected', processId: generation.id, sdk: generation.sdk, ...observed };
+  }
+
+  isCurrent(location: LocalBrowserLocation, profileId: string, expected: ExpectedProfile<Page>): boolean {
+    const generation = this.generation;
+    return isLocalDesktop(location) && !this.launchUnresolved && generation?.id === expected.processId &&
+      generation.sdk === expected.sdk && generation.isCurrent(profileId, expected.surface);
+  }
+
+  async relaunchIfStillDead(location: LocalBrowserLocation, processId: string): Promise<void> {
+    if (!isLocalDesktop(location) || this.generation?.id !== processId || this.generation.status !== 'dead') {
+      throw new Error('No confirmed dead owned generation');
+    }
+    await this.launch();
+  }
+
+  /** Explicit graceful close only; an uncertain close never triggers a relaunch. */
+  async close(): Promise<void> {
+    if (this.launchUnresolved || !this.generation) throw new Error('No confirmed local browser to close');
+    await this.generation.close();
+  }
+
+  private async launch(): Promise<void> {
+    if (this.launchUnresolved || this.options.platform.directoryStatus() !== 'free') {
+      throw new Error('Local browser data directory is not proven free');
+    }
+    this.launchUnresolved = true;
+    const browser = await this.options.platform.launch();
+    if (browser.ownership() !== 'owned' || !browser.isConnected()) {
+      throw new Error('Launched browser ownership or control is unproven');
+    }
+    this.generation = new OwnedBrowserGeneration(browser, this.profiles, this.options.prepareMuse);
+    this.launchUnresolved = false;
+  }
+}

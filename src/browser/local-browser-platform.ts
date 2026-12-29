@@ -1,0 +1,59 @@
+import type { InventorySource, WindowTarget } from './local-browser-inventory.ts';
+import type { BrowserProcessControl, ProfilePage, ProfileSdk } from './session-control.ts';
+
+export const LOCAL_BROWSER_LOCATION = Object.freeze({
+  display: ':90',
+  xdgDataDir: '/home/admin/.config/muse-bridge-vnc/1browser',
+});
+
+export type LocalBrowserLocation = Parameters<BrowserProcessControl<unknown>['observe']>[0];
+
+const INITIAL_PAGES = new Set([
+  'about:blank', 'chrome://newtab/', 'chrome://new-tab-page/', 'chrome://one-browser-auth/',
+]);
+const NEW_TAB_URLS = new Set(['chrome://newtab/', 'chrome://new-tab-page/']);
+
+export function isInitialProfileUrl(url: string): boolean {
+  return INITIAL_PAGES.has(url);
+}
+
+export function isSameProfilePageUrl(left: string, right: string): boolean {
+  return left === right || (NEW_TAB_URLS.has(left) && NEW_TAB_URLS.has(right));
+}
+
+export function isMusePage(url: string): boolean {
+  const parsed = URL.parse(url);
+  return parsed?.origin === 'https://muse.ai' && parsed.protocol === 'https:' && !parsed.username && !parsed.password;
+}
+
+export interface ManagedBrowser<Page> extends InventorySource {
+  sdk: ProfileSdk<Page>;
+  ownership(): 'owned' | 'dead' | 'unknown';
+  isConnected(): boolean;
+  isLivePage(page: ProfilePage<Page>): boolean;
+  pageUrl(page: Page): string;
+  closePicker(targetId: string, proof: {
+    targets: readonly WindowTarget[];
+    workWindowId: number;
+    authorize(): boolean;
+  }): Promise<void>;
+  navigate(page: Page, from: string): Promise<void>;
+  closeNormally(): Promise<void>;
+}
+
+export interface LocalBrowserPlatform<Page> {
+  directoryStatus(): 'free' | 'locked' | 'foreign' | 'unknown';
+  launch(): Promise<ManagedBrowser<Page>>;
+}
+
+export interface LocalBrowserOptions<Page> {
+  profileIds: readonly string[];
+  platform: LocalBrowserPlatform<Page>;
+  /**
+   * Verify the exact profile's trusted Muse account identity (F01) and editor readiness before
+   * returning a synchronous, live draft-safety predicate. Return undefined if identity or readiness
+   * is unproven. Check stillCurrent before using the page, including after awaits. Never read draft
+   * text or chat history here. The session controller repeats its own checks before use.
+   */
+  prepareMuse(page: ProfilePage<Page>, stillCurrent: () => boolean): Promise<(() => boolean) | undefined>;
+}
