@@ -63,10 +63,12 @@ function fixture(allowClose = true, audit?: (browser: ManagedBrowser<string>) =>
     onTargetChange(listener) { targetChanged = listener; },
     async closePicker(targetId, proof) {
       state.beforePickerClose?.();
+      await proof.refreshDraft?.();
       if (!proof.authorize()) throw new Error('Synthetic picker close proof rejected');
       if (targetId !== launchPicker?.targetId) throw new Error('Synthetic picker ID changed');
       const work = proof.targets.find(({ kind }) => kind === 'page');
       if (!work || windowIds.get(work.id) !== proof.workWindowId) throw new Error('Synthetic work window changed');
+      proof.markCloseAttempted();
       calls.push(`picker:${targetId}`);
       state.targets = state.targets.filter(({ id }) => id !== targetId);
       state.windows = state.windows.filter((id) => id !== launchPicker?.xWindow);
@@ -103,7 +105,7 @@ function fixture(allowClose = true, audit?: (browser: ManagedBrowser<string>) =>
     async prepareMuse() {
       calls.push('prepare');
       if (state.museReady === false) return undefined;
-      return () => state.canUseMuse;
+      return { isSafe: () => state.canUseMuse };
     },
   });
   return { control, state, calls, changeTargets: () => targetChanged(), runtime, windowIds };
@@ -162,6 +164,45 @@ test('does not start another child after an uncertain launch even if the directo
   await assert.rejects(() => control.start());
   assert.deepEqual(await control.observe(location, 'profile-a'), { status: 'unknown' });
   assert.deepEqual(calls, ['launch']);
+});
+
+test('normal-close observation and disconnect reach the owned generation without requesting a close', async () => {
+  const { control, calls, runtime } = fixture();
+  const closed = Promise.withResolvers<void>();
+  runtime.waitForNormalClose = () => { calls.push('wait'); return closed.promise; };
+  runtime.disconnect = async () => { calls.push('disconnect'); };
+  await assert.rejects(() => control.waitForNormalClose());
+  await control.start();
+  const waiting = control.waitForNormalClose();
+  assert.deepEqual(calls, ['launch', 'wait']);
+  closed.resolve();
+  await waiting;
+  await control.disconnect();
+  assert.deepEqual(calls, ['launch', 'wait', 'disconnect']);
+  assert.deepEqual(await control.observe(location, 'profile-a'), { status: 'unknown' });
+});
+
+test('losing the SDK open acknowledgement preserves the work target without retrying', async () => {
+  const { control, calls, runtime, state } = fixture();
+  const open = runtime.sdk.openProfilePage;
+  runtime.sdk.openProfilePage = async (profileId) => {
+    await open(profileId);
+    throw new Error('Lost open reply');
+  };
+  const session = new BrowserSession({
+    processControl: control,
+    bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+    async observeMuse() { assert.fail('unacknowledged page'); },
+    async alertOwner() { assert.fail('unexpected owner alert'); },
+  });
+  await control.start();
+  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'open-uncertain' });
+  state.connected = false;
+  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'control-disconnected' });
+  state.connected = true;
+  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'surface-unsafe' });
+  assert.deepEqual(calls, ['launch', 'open:profile-a']);
+  assert.deepEqual(state.windows, ['0x1', '0x2']);
 });
 
 test('startup audit waits for a delayed browser_ui picker before exposing the generation', async () => {
@@ -273,7 +314,7 @@ test('staged picker close: navigates the exact new-tab page and proves Muse befo
     if (work) {
       const tab = { targetId: 'tab', type: 'tab', url: work.url };
       const iframe = {
-        targetId: 'iframe', type: 'iframe', url: 'chrome-untrusted://new-tab-page/?fixture=1',
+        targetId: 'iframe', type: 'iframe', url: 'chrome-untrusted://new-tab-page/one-google-bar?fixture=1',
         parentId: work.id, parentFrameId: 'work-main-frame',
       };
       raw.push(tab, ...(work.url === 'chrome://newtab/' ? [iframe] : []));
@@ -466,6 +507,43 @@ test('F01 retry: loss of Muse login proof during picker close keeps the same wor
     'prepare', 'picker:picker', 'prepare']);
 });
 
+test('focus cannot publish readiness after the CDP work WindowID changes without a target event', async () => {
+  const { control, runtime, windowIds, calls } = fixture();
+  runtime.focusPage = async () => { windowIds.set('work', 9); };
+  const session = new BrowserSession({
+    processControl: control,
+    bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+    async observeMuse() { return { login: 'logged-in', editorReady: true }; },
+    async alertOwner() {},
+  });
+  await control.start();
+  assert.equal((await session.ensureReady('profile-a')).status, 'blocked');
+  assert.equal((await session.ensureReady('profile-a')).status, 'blocked');
+  assert.equal(calls.filter((call) => call === 'open:profile-a').length, 1);
+});
+
+test('a draft detected before picker close allows retry on the same page when safe', async () => {
+  const { control, calls, state } = fixture();
+  state.beforePickerClose = () => {
+    state.canUseMuse = false;
+    state.beforePickerClose = undefined;
+  };
+  const session = new BrowserSession({
+    processControl: control,
+    bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+    async observeMuse() { return { login: 'logged-in', editorReady: state.canUseMuse }; },
+    async alertOwner() {},
+  });
+  await control.start();
+  assert.equal((await session.ensureReady('profile-a')).status, 'blocked');
+  assert.deepEqual(state.windows, ['0x1', '0x2']);
+  assert.equal(calls.includes('picker:picker'), false);
+  state.canUseMuse = true;
+  assert.equal((await session.ensureReady('profile-a')).status, 'ready');
+  assert.equal(calls.filter((call) => call === 'open:profile-a').length, 1);
+  assert.deepEqual(state.windows, ['0x2']);
+});
+
 for (const outcome of ['picker gone', 'picker remains', 'foreign window', 'foreign target',
   'changed work window', 'changed CDP window', 'ownership lost']) {
   test(`F01 retry: reconcile lost picker close acknowledgement with ${outcome}`, async () => {
@@ -479,6 +557,7 @@ for (const outcome of ['picker gone', 'picker remains', 'foreign window', 'forei
       closeAttempts += 1;
       assert.equal(proof.authorize(), true);
       if (outcome !== 'picker remains') await closePicker(targetId, proof);
+      else proof.markCloseAttempted();
       if (outcome === 'foreign window') state.windows.push('0x9');
       if (outcome === 'foreign target') {
         state.targets.push({ id: 'extra', url: 'about:blank', kind: 'page' });

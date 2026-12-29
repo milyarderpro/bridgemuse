@@ -73,6 +73,16 @@ export class LocalBrowserControl<Page> implements BrowserProcessControl<Page> {
     await this.generation.close();
   }
 
+  async waitForNormalClose(): Promise<void> {
+    if (this.launchUnresolved || !this.generation) throw new Error('No confirmed local browser to observe');
+    await this.generation.waitForNormalClose();
+  }
+
+  /** Release automation control without closing the window or process. */
+  async disconnect(): Promise<void> {
+    await this.generation?.disconnect();
+  }
+
   private async launch(): Promise<void> {
     if (this.launchUnresolved || this.options.platform.directoryStatus() !== 'free') {
       throw new Error('Local browser data directory is not proven free');
@@ -80,6 +90,7 @@ export class LocalBrowserControl<Page> implements BrowserProcessControl<Page> {
     this.launchUnresolved = true;
     const browser = await this.options.platform.launch();
     if (browser.ownership() !== 'owned' || !browser.isConnected()) {
+      await browser.disconnect?.();
       throw new Error('Launched browser ownership or control is unproven');
     }
     this.generation = new OwnedBrowserGeneration(browser, this.profiles, this.options.prepareMuse);

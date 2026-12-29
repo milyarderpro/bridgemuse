@@ -3,7 +3,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import type { Page } from 'puppeteer-core';
 import type { BrowserSessionOptions, MuseObservationMode } from '../../src/browser/session-control.ts';
-import { observeMuse, type MuseEvaluationPage, type MuseWindow } from '../../src/muse/muse-session.ts';
+import { observeMuse, prepareMuseWorkspace, type MuseEvaluationPage, type MuseWindow } from '../../src/muse/muse-session.ts';
 
 const provider = 'a:"AuthContextProvider"\n';
 const moduleRow = 'b:I[42,[],"$a"]\n';
@@ -69,6 +69,31 @@ test('direct active provider auth props establish login across chunks', async ()
   const row = element(signedIn);
   const scope = snapshot(push(links + row.slice(0, 12)), push(row.slice(12)));
   assert.deepEqual(await observe(scope), editorReady);
+});
+
+test('workspace draft proof is refreshed read-only and invalidated by a restored draft', async () => {
+  const scope = snapshot(push(links + element(signedIn)));
+  let disposed = false;
+  const evaluationPage: MuseEvaluationPage = { evaluate: async (inspect, mode) => inspect(mode, scope) };
+  const page = {
+    profileId: 'profile', targetId: 'target',
+    page: {
+      ...evaluationPage,
+      async waitForSelector(selector: string) {
+        assert.equal(selector, composerSelector);
+        return { async dispose() { disposed = true; } };
+      },
+    },
+  };
+  const draft = await prepareMuseWorkspace(page, () => true);
+  assert.equal(disposed, true);
+  assert.ok(draft);
+  assert.equal(draft.isSafe(), true);
+  scope.editors[0].value = 'synthetic draft';
+  await draft.refresh?.();
+  assert.equal(draft.isSafe(), false);
+  assert.equal(scope.editors[0].value, 'synthetic draft');
+  assert.equal(await prepareMuseWorkspace(page, () => true), undefined);
 });
 
 function textFrame(rowId: string, text: string) {

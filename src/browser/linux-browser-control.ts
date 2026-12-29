@@ -1,14 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { once } from 'node:events';
-import { statSync } from 'node:fs';
+import { lstatSync, readFileSync, statSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { launch } from 'puppeteer-core';
 import type { Browser, CDPSession, LaunchOptions, Page, Target } from 'puppeteer-core';
+import { prepareMuseWorkspace } from '../muse/muse-session.ts';
 import { LocalBrowserControl } from './local-browser-control.ts';
 import type { StartupPicker, WindowTarget } from './local-browser-inventory.ts';
 import {
-  linuxChildStartTime, linuxDirectoryStatus, linuxWindowsForPid, ownsSingletonLock, resolveXauthority,
+  linuxDirectoryStatus, linuxWindowsForPid, resolveXauthority,
 } from './linux-browser-evidence.ts';
+import { launchLinuxBrowserProcess } from './linux-browser-process.ts';
 import { isMusePage, isSameProfilePageUrl, LOCAL_BROWSER_LOCATION } from './local-browser-platform.ts';
 import type { LocalBrowserOptions } from './local-browser-platform.ts';
 import { createOneBrowserSdkAdapter } from './one-browser-sdk.ts';
@@ -25,7 +25,7 @@ export interface TrustedXfceEnvironment {
   DBUS_SESSION_BUS_ADDRESS?: string;
 }
 
-const MUSE_HOME = 'https://muse.ai/';
+const MUSE_HOME = 'https://muse.ai/?aymh_complete=1';
 const STARTUP_SETTLE_MS = 1_900;
 const STARTUP_POLL_MS = 200;
 const STARTUP_EMPTY_SAMPLES = 11; // Two seconds between the first and last empty samples.
@@ -36,7 +36,10 @@ let linuxLaunchClaimed = false;
 
 type ResolvedDesktop = TrustedXfceEnvironment & { XAUTHORITY: string };
 
-export function linuxBrowserLaunchOptions(desktop: TrustedXfceEnvironment): LaunchOptions & { env: ResolvedDesktop } {
+export function linuxBrowserLaunchOptions(desktop: TrustedXfceEnvironment): LaunchOptions & {
+  executablePath: string;
+  env: ResolvedDesktop;
+} {
   // Pass only the trusted desktop environment fields. In particular, never inherit application secrets.
   const { DISPLAY, HOME, XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS } = desktop;
   if (DISPLAY !== LOCAL_BROWSER_LOCATION.display) {
@@ -52,6 +55,20 @@ export function linuxBrowserLaunchOptions(desktop: TrustedXfceEnvironment): Laun
     args: ['--remote-debugging-port=0', `--user-data-dir=${LOCAL_BROWSER_LOCATION.xdgDataDir}`,
       '--no-first-run', '--no-startup-window'],
   };
+}
+
+function discoverDesktop(): TrustedXfceEnvironment {
+  const pid = execFileSync('/usr/bin/pgrep', ['-x', 'xfdesktop'], { encoding: 'utf8', timeout: 2000 }).trim();
+  if (!/^[1-9]\d*$/u.test(pid) || lstatSync(`/proc/${pid}`).uid !== process.getuid?.()) {
+    throw new Error('Trusted Xfce desktop process is unavailable');
+  }
+  const env = Object.fromEntries(readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')
+    .filter((line) => line.includes('=')).map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+  if (env.DISPLAY !== LOCAL_BROWSER_LOCATION.display || env.HOME !== '/home/admin' ||
+      `${env.XDG_CONFIG_HOME}/1browser` !== LOCAL_BROWSER_LOCATION.xdgDataDir) {
+    throw new Error('Trusted Xfce desktop environment is unavailable');
+  }
+  return { ...env, DISPLAY: LOCAL_BROWSER_LOCATION.display, HOME: env.HOME };
 }
 
 function targetId(target: Target): string | undefined {
@@ -220,8 +237,14 @@ export async function closeVerifiedStartupPicker(
     target.url === 'chrome://profile-picker/');
   const pages = proof.targets.filter(({ kind }) => kind === 'page');
   if (!pickerTarget || !/^0x[1-9a-f][0-9a-f]{0,7}$/u.test(picker.xWindow) || pages.length !== 1 ||
-      !isMusePage(pages[0].url) || !matchesLinuxTargets(proof.targets, await readTargets(), workTargetId) ||
-      !proof.authorize()) {
+      !isMusePage(pages[0].url)) {
+    throw new Error('Startup picker close cannot be proven safe');
+  }
+  if (!matchesLinuxTargets(proof.targets, await readTargets(), workTargetId)) {
+    throw new Error('Startup picker close cannot be proven safe');
+  }
+  await proof.refreshDraft?.();
+  if (!proof.authorize()) {
     throw new Error('Startup picker close cannot be proven safe');
   }
   sendWindowDelete(picker.xWindow);
@@ -298,26 +321,22 @@ export async function closeVerifiedBrowser(
   const actual = (await readTargets()).filter(({ type }) => type !== 'browser');
   // The workspace matcher can ignore non-window targets, which do not qualify for process close.
   const hasOnlyFinalTargetTypes = actual.every(({ type }) => type === 'page' || type === 'tab' || type === 'browser_ui');
-  if (!hasOnlyFinalTargetTypes || !matchesLinuxTargets(proof.targets, actual, page.id) || !proof.authorize()) {
+  if (!hasOnlyFinalTargetTypes || !matchesLinuxTargets(proof.targets, actual, page.id)) {
+    throw new Error('Browser close cannot be proven safe');
+  }
+  // Refresh remote draft evidence after the asynchronous inventory, not before it.
+  await proof.refreshDraft?.();
+  if (!proof.authorize()) {
     throw new Error('Browser close cannot be proven safe');
   }
   await sendClose();
 }
 
 async function controlledBrowser(
-  browser: Browser, cdp: CDPSession, desktop: ResolvedDesktop, startTime: string, allowProcessClose: boolean,
+  child: Awaited<ReturnType<typeof launchLinuxBrowserProcess>>, cdp: CDPSession,
+  desktop: ResolvedDesktop, allowProcessClose: boolean, profileNames?: ReadonlyMap<string, string>,
 ): Promise<CloseCapableBrowser<Page>> {
-  const child = browser.process();
-  const pid = child?.pid;
-  if (!pid || !child || !ownsSingletonLock(pid) || linuxChildStartTime(pid) !== startTime) {
-    throw new Error('Unable to prove browser child ownership');
-  }
-
-  function ownership() {
-    if (!child || !pid) return 'unknown';
-    if (child.exitCode !== null || child.signalCode !== null) return 'dead';
-    return ownsSingletonLock(pid) && linuxChildStartTime(pid) === startTime ? 'owned' : 'unknown';
-  }
+  const { browser, pid, ownership } = child;
 
   function hasControl(): boolean {
     return ownership() === 'owned' && browser.connected && !cdp.detached;
@@ -352,7 +371,7 @@ async function controlledBrowser(
     }
   }
 
-  const sdk = createOneBrowserSdkAdapter({ browser, cdp });
+  const sdk = createOneBrowserSdkAdapter({ browser, cdp }, profileNames);
   // Capture the picker before exposing this generation. The first observation must prove it again.
   const launchPicker = await observeLinuxStartup({
     authenticate: sdk.authenticate, hasControl, targets: () => targetsWithWindows(browser), windows,
@@ -366,7 +385,7 @@ async function controlledBrowser(
     sdk: {
       ...sdk,
       async openProfilePage(profileId) {
-        if (ownership() !== 'owned') throw new Error('Browser child ownership changed');
+        if (!hasControl()) throw new Error('Browser child control changed');
         const page = await sdk.openProfilePage(profileId);
         openedTargetId = page.targetId;
         return page;
@@ -396,6 +415,7 @@ async function controlledBrowser(
       }
       const authorize = () => proof.authorize() && hasControl() && work.id === openedTargetId;
       await closeVerifiedStartupPicker(launchPicker, { ...proof, authorize }, readRawTargets, (xWindow) => {
+        proof.markCloseAttempted();
         try {
           execFileSync('/usr/bin/python3', ['-I', '-S', '-c', SEND_X11_WINDOW_DELETE, xWindow, String(pid)], {
             env: { DISPLAY: desktop.DISPLAY, XAUTHORITY: desktop.XAUTHORITY }, stdio: 'ignore', timeout: 1_500,
@@ -415,6 +435,30 @@ async function controlledBrowser(
         throw new Error('Muse navigation is unconfirmed');
       }
     },
+    async focusPage(page) {
+      if (!hasControl() || page.isClosed() || !isMusePage(page.url())) throw new Error('Muse workspace changed');
+      await page.bringToFront();
+    },
+    async waitForNormalClose() {
+      const disconnected = Promise.withResolvers<void>();
+      const onDisconnect = () => disconnected.resolve();
+      const connection = cdp.connection();
+      const onSessionDetached = (session: CDPSession) => {
+        if (session === cdp) onDisconnect();
+      };
+      browser.once('disconnected', onDisconnect);
+      connection?.on('sessiondetached', onSessionDetached);
+      try {
+        if (hasControl()) await Promise.race([child.exited, disconnected.promise]);
+        if (!await Promise.race([child.exited, delay(5000, false, { ref: false })]) || child.exitCode() !== 0) {
+          throw new Error('Normal browser exit is unconfirmed');
+        }
+      } finally {
+        browser.off('disconnected', onDisconnect);
+        connection?.off('sessiondetached', onSessionDetached);
+      }
+    },
+    disconnect: child.disconnect,
     async closeNormally() {
       throw new Error('Process-wide close requires fresh inventory proof');
     },
@@ -428,25 +472,25 @@ async function controlledBrowser(
           // Chromium can disconnect before replying. The actual child exit is the confirmation.
         }
       });
-      if (ownership() === 'dead') return;
-      try {
-        await once(child, 'exit', { signal: AbortSignal.timeout(5_000) });
-      } catch {
+      if (!await Promise.race([child.exited, delay(5000, false, { ref: false })])) {
         throw new Error('Graceful browser close is unconfirmed');
       }
     } : undefined,
   };
 }
 
-export function createLinuxBrowserControl(options: Omit<LocalBrowserOptions<Page>, 'platform'> & {
-  desktop: TrustedXfceEnvironment;
+export function createLinuxBrowserControl(options: Pick<LocalBrowserOptions<Page>, 'profileIds'> & {
+  desktop?: TrustedXfceEnvironment;
+  prepareMuse?: LocalBrowserOptions<Page>['prepareMuse'];
+  profileNames?: ReadonlyMap<string, string>;
   allowProcessClose?: boolean;
 }): LocalBrowserControl<Page> {
-  const desktop = { ...options.desktop };
+  const desktop = options.desktop && { ...options.desktop };
+  const profileNames = options.profileNames && new Map(options.profileNames);
   const allowProcessClose = options.allowProcessClose === true;
   return new LocalBrowserControl({
     profileIds: options.profileIds,
-    prepareMuse: options.prepareMuse,
+    prepareMuse: options.prepareMuse ?? prepareMuseWorkspace,
     platform: {
       directoryStatus: linuxDirectoryStatus,
       async launch() {
@@ -456,23 +500,17 @@ export function createLinuxBrowserControl(options: Omit<LocalBrowserOptions<Page
           throw new Error('Local Linux launch ownership is not available');
         }
         if (!statSync('/usr/bin/onebrowser-browser-stable').isFile()) throw new Error('Fixed 1Browser executable unavailable');
-        const launchOptions = linuxBrowserLaunchOptions(desktop);
+        const launchOptions = linuxBrowserLaunchOptions(desktop ?? discoverDesktop());
         if (linuxDirectoryStatus() !== 'free') throw new Error('Local Linux launch ownership is not available');
         linuxLaunchClaimed = true;
+        let child: Awaited<ReturnType<typeof launchLinuxBrowserProcess>> | undefined;
         try {
-          const browser = await launch(launchOptions);
-          const child = browser.process();
-          if (!child?.pid || child.exitCode !== null || child.signalCode !== null ||
-              !ownsSingletonLock(child.pid) || !browser.connected) {
-            throw new Error('Launched browser did not prove its SingletonLock');
-          }
-          const startTime = linuxChildStartTime(child.pid);
-          if (!startTime) throw new Error('Launched browser child identity is unproven');
-          child.once('exit', () => { linuxLaunchClaimed = false; });
-          const cdp = await browser.target().createCDPSession();
-          return await controlledBrowser(browser, cdp, launchOptions.env, startTime, allowProcessClose);
-        } catch {
-          throw new Error('Local browser launch or ownership is unconfirmed');
+          child = await launchLinuxBrowserProcess(launchOptions, () => { linuxLaunchClaimed = false; });
+          const cdp = await child.browser.target().createCDPSession();
+          return await controlledBrowser(child, cdp, launchOptions.env, allowProcessClose, profileNames);
+        } catch (error) {
+          await child?.disconnect();
+          throw error;
         }
       },
     },

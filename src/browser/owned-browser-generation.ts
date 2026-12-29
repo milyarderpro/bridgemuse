@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { LocalBrowserInventory } from './local-browser-inventory.ts';
 import type { WindowInventory, WindowTarget } from './local-browser-inventory.ts';
-import type { LocalBrowserOptions, ManagedBrowser } from './local-browser-platform.ts';
+import type { DraftSafety, LocalBrowserOptions, ManagedBrowser } from './local-browser-platform.ts';
 import { isInitialProfileUrl, isMusePage, isSameProfilePageUrl } from './local-browser-platform.ts';
 import type { ExpectedProfile, Occupancy, ProfileControlSdk, ProfilePage, ProfileSurface } from './session-control.ts';
 
@@ -11,6 +11,7 @@ const WORKSPACE_POLL_MS = 100;
 
 export interface ProcessCloseProof {
   targets: readonly WindowTarget[];
+  refreshDraft?(): Promise<void>;
   /** Called synchronously at the transport boundary, immediately before sending Browser.close. */
   authorize(): boolean;
 }
@@ -23,7 +24,7 @@ interface WorkPage<Page> {
   page: ProfilePage<Page>;
   windowId: number;
   xWindow: string;
-  draftIsSafe?: () => boolean;
+  draftSafety?: DraftSafety;
   pendingPreparation?: 'prepare' | 'verify';
   pickerCloseUnconfirmed?: boolean;
 }
@@ -67,12 +68,30 @@ export class OwnedBrowserGeneration<Page> {
     return this.status === 'owned' && this.browser.isConnected();
   }
 
+  async waitForNormalClose(): Promise<void> {
+    if (!this.browser.waitForNormalClose) throw new Error('Normal close observation is unavailable');
+    await this.browser.waitForNormalClose();
+  }
+
+  async disconnect(): Promise<void> {
+    this.stopping = true;
+    await this.browser.disconnect?.();
+  }
+
   private assertConnected(): void {
     if (!this.isConnected()) throw new Error('Owned browser control is unavailable');
   }
 
   async observe(profileId: string) {
-    const snapshot = await this.refresh();
+    let snapshot = await this.refresh();
+    if (!this.busy && snapshot) {
+      const record = this.pages.get(profileId);
+      if (record && this.isCurrentMusePage(snapshot, record.page)) await record.draftSafety?.refresh?.();
+      if (!this.isCurrentInventory(snapshot)) {
+        this.snapshot = undefined;
+        snapshot = undefined;
+      }
+    }
     // During an open, inventory may contain an unacknowledged target. Do not expose it as owned.
     const surface = !this.busy && snapshot ? this.surface(profileId, snapshot) : { status: 'unsafe' } satisfies ProfileSurface<Page>;
     return { surface, occupancy: this.inventory.occupancy(snapshot) };
@@ -102,8 +121,8 @@ export class OwnedBrowserGeneration<Page> {
     if (!isMusePage(target.url) || !this.browser.isLivePage(record.page)) {
       return { status: 'unsafe' };
     }
-    if (!record.draftIsSafe?.()) {
-      if (record.draftIsSafe && !record.pendingPreparation && !record.pickerCloseUnconfirmed &&
+    if (!record.draftSafety?.isSafe()) {
+      if (record.draftSafety && !record.pendingPreparation && !record.pickerCloseUnconfirmed &&
           !snapshot.picker && this.isCurrentMusePage(snapshot, record.page)) {
         return { status: 'draft-unsafe', page: record.page };
       }
@@ -183,8 +202,10 @@ export class OwnedBrowserGeneration<Page> {
 
   private async preparePage(record: WorkPage<Page>): Promise<void> {
     const { page } = record;
-    const initial = await this.waitForWindowInventory(() => this.refresh(), (snapshot) =>
-      !!this.getPageTarget(snapshot, page.targetId));
+    const initial = await this.waitForWindowInventory(() => this.refresh(), (snapshot) => {
+      const target = this.getPageTarget(snapshot, page.targetId);
+      return !!target && isSameProfilePageUrl(target.url, this.browser.pageUrl(page.page));
+    });
     const origin = this.browser.pageUrl(page.page);
     const targetUrl = this.getPageTarget(initial, page.targetId)?.url;
     if (!initial || !this.isCurrentInventory(initial) || !this.browser.isLivePage(page) || !targetUrl ||
@@ -224,8 +245,16 @@ export class OwnedBrowserGeneration<Page> {
       }
       record.pendingPreparation = 'prepare';
       if (verified.picker) throw new Error('Startup picker remains');
-      if (!await verifyMuse(page) || !record.draftIsSafe?.() || !this.isCurrentMusePage(verified, page)) {
-        record.draftIsSafe = undefined;
+      if (this.browser.focusPage && record.draftSafety?.isSafe()) {
+        if (!this.hasOnlyWorkWindow(verified, record) || !this.isCurrentMusePage(verified, page)) return undefined;
+        await this.browser.focusPage(page.page);
+        verified = await this.refresh();
+        if (!verified || !this.hasOnlyWorkWindow(verified, record) || !this.isCurrentMusePage(verified, page)) {
+          return undefined;
+        }
+      }
+      if (!await verifyMuse(page) || !record.draftSafety?.isSafe() || !this.isCurrentMusePage(verified, page)) {
+        record.draftSafety = undefined;
         return undefined;
       }
       record.pendingPreparation = undefined;
@@ -251,17 +280,18 @@ export class OwnedBrowserGeneration<Page> {
     let verified = initial;
     const stillCurrent = () => this.isCurrentMusePage(verified, page);
     if (!stillCurrent()) throw new Error('Muse workspace is unverified');
-    record.draftIsSafe = await this.prepareMuse(page, stillCurrent);
+    record.draftSafety = await this.prepareMuse(page, stillCurrent);
     if (!stillCurrent()) throw new Error('Muse workspace is no longer verified');
-    if (!record.draftIsSafe || (verified.picker && !record.draftIsSafe())) {
+    if (!record.draftSafety || (verified.picker && !record.draftSafety.isSafe())) {
       record.pendingPreparation = 'prepare';
       return;
     }
-    record.pendingPreparation = undefined;
     if (verified.picker) {
+      record.pendingPreparation = 'prepare';
       verified = await this.closeStartupPicker(verified, record);
       if (!stillCurrent()) throw new Error('Muse workspace changed after picker close');
     }
+    record.pendingPreparation = undefined;
   }
 
   private hasMusePage(inventory: WindowInventory, page: ProfilePage<Page>): boolean {
@@ -285,12 +315,16 @@ export class OwnedBrowserGeneration<Page> {
       inventory.targets.length === 2 && inventory.windows.includes(picker.xWindow) &&
       inventory.windows.includes(work.xWindow) && inventory.windowIds.get(work.page.targetId) === work.windowId &&
       this.hasMusePage(inventory, work.page) && this.browser.isLivePage(work.page) &&
-      work.draftIsSafe?.() === true && this.isCurrentInventory(inventory);
+      work.draftSafety?.isSafe() === true && this.isCurrentInventory(inventory);
     if (work.pickerCloseUnconfirmed || !authorize()) throw new Error('Startup picker changed');
-    // A lost reply permits observation of the result, never another close attempt.
-    work.pickerCloseUnconfirmed = true;
     await this.browser.closePicker(picker.targetId, {
       targets: inventory.observedTargets, workWindowId: work.windowId, authorize,
+      // Once sending starts, a lost reply permits observation, never a second close.
+      markCloseAttempted: () => { work.pickerCloseUnconfirmed = true; },
+      async refreshDraft() {
+        if (!authorize()) throw new Error('Startup picker changed before draft check');
+        await work.draftSafety?.refresh?.();
+      },
     });
     const current = await this.waitForWindowInventory(() => this.refresh(), (snapshot) =>
       this.hasOnlyWorkWindow(snapshot, work));
@@ -308,6 +342,13 @@ export class OwnedBrowserGeneration<Page> {
       if (!snapshot || !this.canClose(snapshot)) throw new Error('Browser close cannot be proven safe');
       await this.browser.guardedClose({
         targets: snapshot.targets,
+        refreshDraft: async () => {
+          for (const { page, draftSafety } of this.pages.values()) {
+            if (!this.getPageTarget(snapshot, page.targetId)) continue;
+            if (!this.isCurrentMusePage(snapshot, page)) throw new Error('Muse workspace changed before draft check');
+            await draftSafety?.refresh?.();
+          }
+        },
         authorize: () => {
           if (!this.canClose(snapshot)) return false;
           this.stopping = true;

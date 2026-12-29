@@ -97,6 +97,12 @@ test('picker recovery: raw CDP permits the exact Linux companions only around th
   }, send, work.targetId));
   assert.deepEqual(commands, []);
   owned = true;
+  await assert.rejects(() => closeVerifiedStartupPicker(startupPicker, {
+    ...proof,
+    async refreshDraft() { owned = false; },
+  }, async () => [picker, ...museInventory], send, work.targetId));
+  assert.deepEqual(commands, []);
+  owned = true;
   await closeVerifiedStartupPicker(startupPicker, proof, async () => [picker, ...museInventory], send, work.targetId);
   assert.deepEqual(commands, ['0x100a']);
 });
@@ -322,6 +328,23 @@ test('review: opt-in close checks raw CDP targets and resamples synchronously be
   isCurrent = true;
   await close(true, guard, readTargets, sendClose);
   assert.equal(commands, 1);
+});
+
+test('process close refreshes draft proof after reading raw targets', async () => {
+  const page: WindowTarget = { id: 'work', kind: 'page', url: 'https://muse.ai/' };
+  let hasDraft = false;
+  let isDraftSafe = true;
+  let commands = 0;
+  const proof = {
+    targets: [page],
+    async refreshDraft() { isDraftSafe = !hasDraft; },
+    authorize: () => isDraftSafe,
+  };
+  await assert.rejects(() => closeVerifiedBrowser(true, proof, async () => {
+    hasDraft = true;
+    return [{ targetId: page.id, type: 'page', url: page.url }];
+  }, async () => { commands += 1; }));
+  assert.equal(commands, 0);
 });
 
 test('Linux companions: explicit foreign metadata blocks inventory and process close', async (context) => {

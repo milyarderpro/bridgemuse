@@ -35,9 +35,14 @@ export interface ManagedBrowser<Page> extends InventorySource {
   closePicker(targetId: string, proof: {
     targets: readonly WindowTarget[];
     workWindowId: number;
+    refreshDraft?(): Promise<void>;
     authorize(): boolean;
+    markCloseAttempted(): void;
   }): Promise<void>;
   navigate(page: Page, from: string): Promise<void>;
+  focusPage?(page: Page): Promise<void>;
+  waitForNormalClose?(): Promise<void>;
+  disconnect?(): Promise<void>;
   closeNormally(): Promise<void>;
 }
 
@@ -46,14 +51,20 @@ export interface LocalBrowserPlatform<Page> {
   launch(): Promise<ManagedBrowser<Page>>;
 }
 
+export interface DraftSafety {
+  isSafe(): boolean;
+  /** Remote pages may refresh their read-only proof before an observation or close. */
+  refresh?(): Promise<void>;
+}
+
 export interface LocalBrowserOptions<Page> {
   profileIds: readonly string[];
   platform: LocalBrowserPlatform<Page>;
   /**
    * Verify the exact profile's Muse login (F01) and editor readiness before
-   * returning a synchronous, live draft-safety predicate. Return undefined if login or readiness
+   * returning a draft-safety proof. Return undefined if login or readiness
    * is unproven. Check stillCurrent before using the page, including after awaits. Never read draft
    * text or chat history here. The session controller repeats its own checks before use.
    */
-  prepareMuse(page: ProfilePage<Page>, stillCurrent: () => boolean): Promise<(() => boolean) | undefined>;
+  prepareMuse(page: ProfilePage<Page>, stillCurrent: () => boolean): Promise<DraftSafety | undefined>;
 }

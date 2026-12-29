@@ -106,6 +106,30 @@ test('uses error-mode authentication, exact eligible profile lookup and SDK open
   assert.deepEqual(calls, [{ mode: 'error' }, 'profile-a']);
 });
 
+test('profile 01 is corroborated by its exact SDK name when exposed and never resolved by name', async () => {
+  let boundProfiles: Array<{ id: string; name?: string; localName?: string }> = [];
+  const sdk = adaptOneBrowserClient({
+    async ensureAuthenticated() { return { signedIn: true }; },
+    async getProfiles() { return [{ id: 'other-id', name: '01' }, ...boundProfiles]; },
+    async openProfilePage() { assert.fail('lookup must not open a window'); },
+  }, new Map([['bound-id', '01']]));
+  assert.equal(await sdk.hasExactProfile('bound-id'), false);
+  for (const name of ['1', '01 ', '', 'previous-name']) {
+    boundProfiles = [{ id: 'bound-id', name }];
+    assert.equal(await sdk.hasExactProfile('bound-id'), false);
+  }
+  boundProfiles = [{ id: 'bound-id', name: '01' }];
+  assert.equal(await sdk.hasExactProfile('bound-id'), true);
+  boundProfiles = [{ id: 'bound-id', name: '01', localName: 'previous-name' }];
+  assert.equal(await sdk.hasExactProfile('bound-id'), false);
+  boundProfiles = [{ id: 'bound-id', localName: '01' }];
+  assert.equal(await sdk.hasExactProfile('bound-id'), true);
+  boundProfiles.push({ id: 'bound-id' });
+  assert.equal(await sdk.hasExactProfile('bound-id'), false);
+  boundProfiles = [{ id: 'bound-id' }];
+  assert.equal(await sdk.hasExactProfile('bound-id'), true);
+});
+
 test('distinguishes manual SDK login from a transport failure', async () => {
   const loginError = Object.assign(new Error('synthetic private detail'), {
     code: 'ERR_ONE_BROWSER_AUTH_INTERACTIVE_DISABLED',

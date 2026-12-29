@@ -1,4 +1,7 @@
 import type { MuseObservationMode, MuseReadiness, ProfilePage } from '../browser/session-control.ts';
+import type { DraftSafety } from '../browser/local-browser-platform.ts';
+
+const MUSE_EDITOR_SELECTOR = 'textarea[data-hatch-composer-prehydration-input]';
 
 interface MuseTextarea {
   readonly value: string;
@@ -14,7 +17,7 @@ export interface MuseWindow {
   readonly location: { readonly origin: string };
   readonly document: {
     readonly scripts: ArrayLike<Pick<HTMLScriptElement, 'textContent' | 'hasAttribute'>>;
-    querySelectorAll(selector: 'textarea[data-hatch-composer-prehydration-input]'): ArrayLike<MuseTextarea>;
+    querySelectorAll(selector: typeof MUSE_EDITOR_SELECTOR): ArrayLike<MuseTextarea>;
   };
 }
 
@@ -32,6 +35,30 @@ export async function observeMuse(
   } catch {
     return { login: 'unknown' };
   }
+}
+
+/** Wait for initial editor hydration; only the read-only R25 probe can confirm readiness. */
+export async function prepareMuseWorkspace(page: ProfilePage<MuseEvaluationPage & {
+  waitForSelector(selector: string, options: { visible: true; timeout: number }): Promise<{ dispose(): Promise<void> } | null>;
+}>, stillCurrent: () => boolean): Promise<DraftSafety | undefined> {
+  if (!stillCurrent()) return undefined;
+  try {
+    const editor = await page.page.waitForSelector(MUSE_EDITOR_SELECTOR, { visible: true, timeout: 20_000 });
+    await editor?.dispose();
+  } catch {
+    // BrowserSession will distinguish logout, unknown login and unavailable editor on the held page.
+  }
+  if (!stillCurrent()) return undefined;
+
+  let isSafe = false;
+  async function refresh() {
+    isSafe = false;
+    const readiness = await observeMuse(page);
+    isSafe = readiness.login === 'logged-in' && readiness.editorReady;
+  }
+  await refresh();
+  if (!isSafe || !stillCurrent()) return undefined;
+  return { isSafe: () => isSafe, refresh };
 }
 
 function inspectMusePage(mode?: MuseObservationMode, scope: MuseWindow = window): MuseReadiness {

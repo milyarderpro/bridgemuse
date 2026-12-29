@@ -7,7 +7,9 @@ interface ControlledSdkClient<Page> extends Pick<OneBrowser, 'ensureAuthenticate
 }
 
 /** Use the existing browser-level CDP session. SDK 0.2.0 launch() would create a bootstrap page. */
-export function createOneBrowserSdkAdapter(control: { browser: Browser; cdp: CDPSession }) {
+export function createOneBrowserSdkAdapter(control: { browser: Browser; cdp: CDPSession },
+  profileNames?: ReadonlyMap<string, string>,
+) {
   const { browser, cdp } = control;
   // The pinned SDK exports this constructor at runtime but omits its arguments from index.d.ts.
   // Keep the version-sensitive call here and set the default too, for SDK-internal auth checks.
@@ -15,7 +17,7 @@ export function createOneBrowserSdkAdapter(control: { browser: Browser; cdp: CDP
     auth: { mode: 'error' },
   }]);
   if (!(client instanceof OneBrowser)) throw new Error('Unexpected 1Browser SDK client');
-  const adapter = adaptOneBrowserClient(client);
+  const adapter = adaptOneBrowserClient(client, profileNames);
   return {
     ...adapter,
     async openProfilePage(profileId: string) {
@@ -25,7 +27,9 @@ export function createOneBrowserSdkAdapter(control: { browser: Browser; cdp: CDP
   };
 }
 
-export function adaptOneBrowserClient<Page>(client: ControlledSdkClient<Page>): ProfileSdk<Page> {
+export function adaptOneBrowserClient<Page>(client: ControlledSdkClient<Page>,
+  profileNames?: ReadonlyMap<string, string>,
+): ProfileSdk<Page> {
   return {
     async authenticate() {
       try {
@@ -44,6 +48,11 @@ export function adaptOneBrowserClient<Page>(client: ControlledSdkClient<Page>): 
       const matches = profiles.filter((profile) => profile.id === profileId);
       if (matches.length !== 1) return false;
       const [profile] = matches;
+      const expectedName = profileNames?.get(profileId);
+      if (expectedName !== undefined) {
+        const names = [profile.name, profile.localName];
+        if (names.some((name) => name !== undefined && name !== expectedName)) return false;
+      }
       return !profile.omitted && !profile.signinRequired && !profile.ephemeral;
     },
     async openProfilePage(profileId) {
