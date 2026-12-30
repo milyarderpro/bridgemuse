@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { BrowserSession } from '../browser/browser-session.ts';
 import type { BlockReason, ProfilePage } from '../browser/session-control.ts';
 import type { AgentProfile } from '../config/account-access.ts';
-import { observeMuse, type MuseEvaluationPage } from './muse-session.ts';
+import type { MuseEvaluationPage } from './muse-session.ts';
 
 export interface ChatMessage {
   id: string;
@@ -18,11 +18,27 @@ export interface ChatSnapshot {
 
 export class BusyChat extends Error {}
 
-type Operation = { kind: 'read' } | { kind: 'insert' | 'send'; baseline: ChatSnapshot; text: string };
+type ReadOperation = { kind: 'read' };
+type WriteOperation = { kind: 'insert' | 'send'; baseline: ChatSnapshot; text: string };
 type UiProbe = { kind: 'preflight' };
 const UI_STATUSES = ['ready', 'not-main', 'page-obstructed', 'editor-unsafe', 'login-conflict', 'busy',
-  'chats-unverified', 'send-missing', 'send-ambiguous', 'send-disabled', 'send-unbound', 'input-unavailable'] as const;
+  'composer-unverified', 'composer-changed', 'draft-mismatch', 'chat-changed', 'chats-unverified',
+  'send-missing', 'send-ambiguous', 'send-disabled', 'send-unbound', 'input-unavailable'] as const;
 export type UiStatus = typeof UI_STATUSES[number];
+export type SendProblem = Exclude<UiStatus, 'ready'> | BlockReason | 'workspace-changed' | 'workspace-unverified' |
+  'draft-unverified' | 'send-unverified' | 'page-evaluation';
+type ReportSendProblem = (reason: SendProblem) => void;
+
+interface InsertedDraft {
+  root: Element;
+  editor: HTMLTextAreaElement;
+  used: boolean;
+}
+type ChatInspection = ChatSnapshot | UiStatus | InsertedDraft | undefined;
+interface DraftHandle {
+  evaluate(inspect: (result: ChatInspection) => UiStatus): Promise<UiStatus>;
+  dispose(): Promise<void>;
+}
 
 export class WorkspaceBlocked extends Error {
   readonly reason: BlockReason;
@@ -34,9 +50,10 @@ export class WorkspaceBlocked extends Error {
 }
 
 /** Runs entirely inside the managed page. Never navigate, clear a draft or guess a control. */
-export function inspectMainChat(operation: Operation | UiProbe, scope: Window = window): ChatSnapshot | UiStatus | undefined {
+export function inspectMainChat(operation: ReadOperation | WriteOperation | UiProbe, draft?: ChatInspection,
+  scope: Window = window): ChatInspection {
   const { document, location } = scope;
-  const blocked = (status: UiStatus) => operation.kind === 'preflight' ? status : undefined;
+  const blocked = (status: UiStatus) => operation.kind === 'read' ? undefined : status;
   if (scope.top !== scope || location.origin !== 'https://muse.ai' || location.pathname !== '/' ||
       !['', '?aymh_complete=1'].includes(location.search) || location.hash) return blocked('not-main');
   if (document.querySelector('[aria-label="Remove attachment"], [role="dialog"], input[type="password"]')) {
@@ -47,17 +64,25 @@ export function inspectMainChat(operation: Operation | UiProbe, scope: Window = 
   const editors = Array.from(document.querySelectorAll('textarea')).filter(visible);
   const [editor] = editors;
   if (editors.length !== 1 || !editor.matches('textarea[data-hatch-composer-prehydration-input]:enabled') ||
-      editor.readOnly || editor.closest('[inert], [aria-disabled="true"], [aria-readonly="true"]') ||
-      editor.value !== (operation.kind === 'send' ? operation.text : '')) return blocked('editor-unsafe');
-  const controls = Array.from(document.querySelectorAll<HTMLElement>('button, [role="button"], a, [role="link"]')).filter(visible);
-  const labels = (control: HTMLElement) => [control.innerText.trim(), control.title, control.getAttribute('aria-label')];
+      editor.readOnly || editor.closest('[inert], [aria-disabled="true"], [aria-readonly="true"]')) return blocked('editor-unsafe');
+  if (operation.kind === 'send' ? editor.value !== operation.text : editor.value !== '') {
+    return blocked(operation.kind === 'send' ? 'draft-mismatch' : 'editor-unsafe');
+  }
+  const allControls = Array.from(document.querySelectorAll<HTMLElement>(
+    'button, [role="button"], a, [role="link"], input[type="submit"], input[type="button"], input[type="image"], [aria-label="Send" i]',
+  ));
+  const controls = allControls.filter(visible);
+  const labels = (control: HTMLElement) => [control.innerText?.trim(), control.title, control.getAttribute('aria-label'),
+    control.matches('input[type="submit"], input[type="button"]') ? control.getAttribute('value') : null];
   if (controls.some(control => labels(control).some(label => label && /^(log in|sign in|sign up)$/iu.test(label.trim())))) {
     return blocked('login-conflict');
   }
-  const sends = controls.filter(button => button.getAttribute('aria-label') === 'Send');
+  const sends = operation.kind === 'read' ? controls.filter(control => control.getAttribute('aria-label') === 'Send') :
+    allControls.filter(control => labels(control).some(label => label && /^send$/iu.test(label.trim())));
   if (sends.length > 1) return blocked('send-ambiguous');
   const busy = !!document.querySelector('[aria-label="Stop"], [aria-label="Stop task"]');
   const [send] = sends;
+  let root: Element | null = null;
   if (operation.kind !== 'read') {
     if (busy) return blocked('busy');
     // Flight props survive in-place logout. Require the live Chats control observed in spike 005/nav.cjs.
@@ -66,13 +91,34 @@ export function inspectMainChat(operation: Operation | UiProbe, scope: Window = 
     if (chats.length !== 1 || chats[0].closest('[inert], [aria-disabled="true"], :disabled, [data-message-id]')) {
       return blocked('chats-unverified');
     }
-    if (!send) return blocked('send-missing');
-    if (!(send instanceof HTMLButtonElement) || !send.matches(':enabled') ||
-        send.closest('[inert], [aria-disabled="true"], [data-message-id]')) return blocked('send-disabled');
-    // Native ownership accounts for form overrides. Proximity alone cannot establish the composer.
+    const composerSelector = 'div[data-hatch-composer-chrome][data-hatch-composer-variant]';
+    const markedRoots = Array.from(document.querySelectorAll(composerSelector)).filter(visible);
+    const markedRoot = editor.closest(composerSelector);
     const form = editor.form;
-    if (!form || send.form !== form || !form.contains(editor) || !form.contains(send) ||
-        form.querySelectorAll('textarea').length !== 1) return blocked('send-unbound');
+    if (markedRoot || markedRoots.length || editor.closest('[data-hatch-composer-chrome], [data-hatch-composer-variant]')) {
+      if (!markedRoot || markedRoots.length !== 1 || markedRoots[0] !== markedRoot) return blocked('composer-unverified');
+      root = markedRoot;
+    } else {
+      root = form;
+    }
+    if (!root || !root.contains(editor) || root.querySelectorAll('textarea').length !== 1 ||
+        root.closest('[inert], [aria-disabled="true"], [data-message-id]')) return blocked('composer-unverified');
+    if (operation.kind === 'send' && (!draft || typeof draft !== 'object' || !('root' in draft) ||
+        draft.used || draft.root !== root || draft.editor !== editor)) return blocked('composer-changed');
+    const composer = root;
+    if (controls.some(control => control !== send && composer.contains(control) &&
+        control.matches('button[type="submit"], input[type="submit"], input[type="image"]'))) return blocked('send-unbound');
+
+    // Only the marked composer is known to omit Send when empty.
+    if (!send && (!markedRoot || operation.kind === 'send')) return blocked('send-missing');
+    if (send) {
+      if (!visible(send)) return blocked('send-missing');
+      if (!(send instanceof HTMLButtonElement) || !send.matches(':enabled') ||
+          send.closest('[inert], [aria-disabled="true"], [data-message-id]')) return blocked('send-disabled');
+      if (send.getAttribute('aria-label') !== 'Send' || !root.contains(send) ||
+          (markedRoot && send.closest(composerSelector) !== root) || send.form !== form ||
+          (form && (!form.contains(editor) || !form.contains(send)))) return blocked('send-unbound');
+    }
     if (operation.kind === 'preflight') {
       return Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set ? 'ready' : 'input-unavailable';
     }
@@ -83,30 +129,34 @@ export function inspectMainChat(operation: Operation | UiProbe, scope: Window = 
     if (row.closest('aside, nav, [role="menu"], [role="navigation"], [role="complementary"]')) continue;
     const { messageId: id, messageRole: role, messageTurnId: turn } = row.dataset;
     if (role !== 'user' && role !== 'assistant') continue;
-    if (!id?.trim() || !turn?.trim() || ids.has(id) || row.parentElement?.closest('[data-message-id]')) return;
+    if (!id?.trim() || !turn?.trim() || ids.has(id) || row.parentElement?.closest('[data-message-id]')) return blocked('chat-changed');
     ids.add(id);
     // A message with embedded controls has no proven plain-text boundary in VS1.
-    if (!visible(row) || row.querySelector('button, [role="button"], [role="menu"], [role="status"], nav, aside')) return;
+    if (!visible(row) || row.querySelector('button, [role="button"], [role="menu"], [role="status"], nav, aside')) return blocked('chat-changed');
     messages.push({ id, turn, role, text: row.innerText });
   }
   const snapshot = { messages, busy };
   if (operation.kind === 'read') return snapshot;
-  if (JSON.stringify(snapshot) !== JSON.stringify(operation.baseline)) return;
+  if (JSON.stringify(snapshot) !== JSON.stringify(operation.baseline)) return blocked('chat-changed');
   if (operation.kind === 'insert') {
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-    if (!setter) return;
+    if (!setter || !root) return blocked('input-unavailable');
     setter.call(editor, operation.text);
     editor.dispatchEvent(new Event('input', { bubbles: true }));
-  } else {
-    send.click();
+    return { root, editor, used: false };
   }
-  return snapshot;
+  if (!send || !draft || typeof draft !== 'object' || !('used' in draft)) return blocked('composer-changed');
+  draft.used = true;
+  send.click();
+  return 'ready';
 }
 
 export interface ChatPage extends MuseEvaluationPage {
   evaluate(inspect: typeof waitForChatMutation): Promise<void>;
-  evaluate(inspect: typeof inspectMainChat, operation: Operation): Promise<ChatSnapshot | undefined>;
+  evaluate(inspect: typeof inspectMainChat, operation: ReadOperation): Promise<ChatSnapshot | undefined>;
   evaluate(inspect: typeof inspectMainChat, operation: UiProbe): Promise<UiStatus>;
+  evaluate(inspect: typeof inspectMainChat, operation: WriteOperation, draft: DraftHandle): Promise<UiStatus>;
+  evaluateHandle(inspect: typeof inspectMainChat, operation: WriteOperation): Promise<DraftHandle>;
   evaluate(...args: Parameters<MuseEvaluationPage['evaluate']>): ReturnType<MuseEvaluationPage['evaluate']>;
 }
 
@@ -131,32 +181,35 @@ function waitForChatMutation(): Promise<void> {
   });
 }
 
-type Session = Pick<BrowserSession<ChatPage>, 'hasBinding' | 'captureManualLoginGuard' | 'ensureReady' | 'recheckReadyPage'>;
+type Session = Pick<BrowserSession<ChatPage>, 'hasBinding' | 'captureManualLoginGuard' | 'ensureReady' |
+  'recheckReadyPage' | 'recheckDraftPage'>;
 type ChatPreflight = { status: Exclude<UiStatus, 'ready'> } | { status: 'ready'; prepare(): Promise<MainChat> };
 
-export function prepareMainChat(session: Session, profile: AgentProfile): Promise<MainChat>;
-export function prepareMainChat(session: Session, profile: AgentProfile, preflight: true): Promise<ChatPreflight>;
-export async function prepareMainChat(session: Session, profile: AgentProfile, preflight = false): Promise<MainChat | ChatPreflight> {
+export function prepareMainChat(session: Session, profile: AgentProfile, preflight?: false, reportSendProblem?: ReportSendProblem): Promise<MainChat>;
+export function prepareMainChat(session: Session, profile: AgentProfile, preflight: true, reportSendProblem?: ReportSendProblem): Promise<ChatPreflight>;
+export async function prepareMainChat(session: Session, profile: AgentProfile, preflight = false,
+  reportSendProblem?: ReportSendProblem): Promise<MainChat | ChatPreflight> {
   const { profileId, museAccountId } = profile;
   if (!session.hasBinding(profileId, museAccountId)) throw new Error('Profile mismatch');
   const active = session.captureManualLoginGuard(profileId);
   const ready = await session.ensureReady(profileId);
   if (ready.status === 'blocked') throw new WorkspaceBlocked(ready.reason, 'Muse unavailable');
   if (ready.page.profileId !== profileId || !active()) throw new WorkspaceBlocked('control-unavailable', 'Muse unavailable');
-  const chat = bindMainChat(session, ready.page, active);
+  const chat = bindMainChat(session, ready.page, active, reportSendProblem);
   if (!preflight) return chat.prepare();
   const status = await chat.preflight();
   return status === 'ready' ? { status, prepare: chat.prepare } : { status };
 }
 
-export function bindMainChat(session: Pick<Session, 'recheckReadyPage'>, workspace: ProfilePage<ChatPage>, active: () => boolean) {
+export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'recheckDraftPage'>,
+  workspace: ProfilePage<ChatPage>, active: () => boolean, reportSendProblem?: ReportSendProblem) {
   const profileId = workspace.profileId;
   const { page, targetId } = workspace;
   const current = () => active() && !!targetId && workspace.targetId === targetId &&
     workspace.page === page && workspace.profileId === profileId;
 
-  async function recheckTarget() {
-    const checked = await session.recheckReadyPage(workspace);
+  async function recheckTarget(hasInsertedDraft = false) {
+    const checked = await (hasInsertedDraft ? session.recheckDraftPage(workspace) : session.recheckReadyPage(workspace));
     if (checked.status === 'blocked') throw new WorkspaceBlocked(checked.reason, 'Workspace changed');
     if (checked.page.page !== page || checked.page.targetId !== targetId || checked.page.profileId !== profileId || !current()) {
       throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
@@ -190,19 +243,44 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage'>, workspa
   async function prepare(): Promise<MainChat> {
     const baseline = await read();
     if (baseline.busy) throw new BusyChat('Chat locked');
+    let attempted = false;
+    function sendFailure(reason: SendProblem) {
+      reportSendProblem?.(reason);
+      return new Error(`Send ${reason === 'page-evaluation' ? 'unconfirmed' : 'blocked'}: ${reason}`);
+    }
     async function submit(text: string, signal: Pick<AbortSignal, 'aborted'>) {
-      // BrowserSession requires an empty editor; after insertion the draft blocks a readiness check.
       await recheckTarget();
-      if (signal.aborted || !current() || !await page.evaluate(inspectMainChat, { kind: 'insert', baseline, text })) {
-        throw new Error('Editor changed');
-      }
-      // Allow the controlled editor to settle, then verify the held page and live controls again.
-      await delay(450);
-      if (signal.aborted || !current()) throw new Error('Workspace changed');
-      const login = await observeMuse(workspace);
-      if (signal.aborted || !current() || login.login !== 'logged-in' ||
-          !await page.evaluate(inspectMainChat, { kind: 'send', baseline, text })) {
-        throw new Error('Send unverified');
+      if (signal.aborted || !current() || attempted || !text.trim()) throw new Error('Editor changed');
+      // Textareas normalize CR and CRLF; do not write text the editor cannot retain exactly.
+      if (text.includes('\r')) throw new Error('Insert blocked: input-unavailable');
+      attempted = true;
+      // Keep the actual DOM identities in the page, without mutating the composer to mark it.
+      const draft = await page.evaluateHandle(inspectMainChat, { kind: 'insert', baseline, text }).catch(() => {
+        throw sendFailure('draft-unverified');
+      });
+      try {
+        const inserted = await draft.evaluate(result => {
+          if (typeof result === 'object' && 'root' in result) return 'ready';
+          return typeof result === 'string' ? result : 'input-unavailable';
+        }).catch(() => { throw sendFailure('draft-unverified'); });
+        if (inserted !== 'ready') throw new Error(`Insert blocked: ${UI_STATUSES.includes(inserted) ? inserted : 'input-unavailable'}`);
+        await delay(450);
+        if (signal.aborted || !current()) throw sendFailure('workspace-changed');
+        try {
+          await recheckTarget(true);
+        } catch (error) {
+          throw sendFailure(error instanceof WorkspaceBlocked ? error.reason : 'workspace-unverified');
+        }
+        if (signal.aborted || !current()) throw sendFailure('workspace-changed');
+        let status: UiStatus;
+        try {
+          status = await page.evaluate(inspectMainChat, { kind: 'send', baseline, text }, draft);
+        } catch {
+          throw sendFailure('page-evaluation');
+        }
+        if (status !== 'ready') throw sendFailure(UI_STATUSES.includes(status) ? status : 'send-unverified');
+      } finally {
+        await draft.dispose();
       }
     }
     return { baseline, submit, read, waitForChange };

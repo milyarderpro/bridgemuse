@@ -10,7 +10,7 @@ import {
 } from './linux-browser-evidence.ts';
 import { launchLinuxBrowserProcess } from './linux-browser-process.ts';
 import { isMusePage, isSameProfilePageUrl, LOCAL_BROWSER_LOCATION } from './local-browser-platform.ts';
-import type { LocalBrowserOptions } from './local-browser-platform.ts';
+import type { LocalBrowserOptions, WorkspaceStage } from './local-browser-platform.ts';
 import { createOneBrowserSdkAdapter } from './one-browser-sdk.ts';
 import type { CloseCapableBrowser, ProcessCloseProof } from './owned-browser-generation.ts';
 import type { ProfileSdk } from './session-control.ts';
@@ -184,13 +184,16 @@ export async function observeLinuxStartup(source: {
   targets(): readonly WindowTarget[];
   windows(): readonly string[] | undefined;
   readTargets(timeoutMs: number): Promise<readonly CloseTarget[]>;
+  reportStage?(stage: WorkspaceStage): void;
 }, wait: (delayMs: number) => Promise<void> = (delayMs) => delay(delayMs)): Promise<StartupPicker | undefined> {
   // Match the proven launcher: allow startup to settle, then check auth in non-interactive mode.
+  source.reportStage?.('startup-sdk-auth');
   await wait(STARTUP_SETTLE_MS);
   if (!source.hasControl()) throw new Error('Browser control changed during startup');
   // The session controller still checks auth and reports login-required before opening a profile.
-  await source.authenticate();
+  if (await source.authenticate() === 'login-required') source.reportStage?.('startup-sdk-login-required');
 
+  source.reportStage?.('startup-inventory');
   const deadline = performance.now() + STARTUP_INVENTORY_TIMEOUT_MS;
   let emptySamples = 0;
   let sawWindow = false;
@@ -335,6 +338,7 @@ export async function closeVerifiedBrowser(
 async function controlledBrowser(
   child: Awaited<ReturnType<typeof launchLinuxBrowserProcess>>, cdp: CDPSession,
   desktop: ResolvedDesktop, allowProcessClose: boolean, profileNames?: ReadonlyMap<string, string>,
+  reportStage?: (stage: WorkspaceStage) => void,
 ): Promise<CloseCapableBrowser<Page>> {
   const { browser, pid, ownership } = child;
 
@@ -371,12 +375,14 @@ async function controlledBrowser(
     }
   }
 
+  reportStage?.('startup-sdk-client');
   const sdk = createOneBrowserSdkAdapter({ browser, cdp }, profileNames);
   // Capture the picker before exposing this generation. The first observation must prove it again.
   const launchPicker = await observeLinuxStartup({
     authenticate: sdk.authenticate, hasControl, targets: () => targetsWithWindows(browser), windows,
-    readTargets: readRawTargets,
+    readTargets: readRawTargets, reportStage,
   });
+  reportStage?.('startup-inventory-verified');
   browser.on('targetdestroyed', (target) => {
     if (openedTargetId === targetId(target)) openedTargetId = undefined;
   });
@@ -506,9 +512,10 @@ export function createLinuxBrowserControl(options: Pick<LocalBrowserOptions<Page
         linuxLaunchClaimed = true;
         let child: Awaited<ReturnType<typeof launchLinuxBrowserProcess>> | undefined;
         try {
-          child = await launchLinuxBrowserProcess(launchOptions, () => { linuxLaunchClaimed = false; });
+          child = await launchLinuxBrowserProcess(launchOptions, () => { linuxLaunchClaimed = false; }, options.reportStage);
+          options.reportStage?.('startup-cdp-session');
           const cdp = await child.browser.target().createCDPSession();
-          return await controlledBrowser(child, cdp, launchOptions.env, allowProcessClose, profileNames);
+          return await controlledBrowser(child, cdp, launchOptions.env, allowProcessClose, profileNames, options.reportStage);
         } catch (error) {
           await child?.disconnect();
           throw error;

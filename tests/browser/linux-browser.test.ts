@@ -9,6 +9,7 @@ import {
   closeVerifiedBrowser, closeVerifiedStartupPicker, linuxBrowserLaunchOptions, matchesLinuxTargets, observeLinuxStartup,
 } from '../../src/browser/linux-browser-control.ts';
 import type { WindowTarget } from '../../src/browser/local-browser-inventory.ts';
+import type { WorkspaceStage } from '../../src/browser/local-browser-platform.ts';
 import {
   inspectLinuxDirectory, linuxDirectoryStatus, parseX11ClientIds, parseX11WindowPid, matchesOwnedLock, usesLocalBrowserDataDir,
 } from '../../src/browser/linux-browser-evidence.ts';
@@ -111,6 +112,7 @@ test('startup audit requires repeated empty CDP and X11 evidence after auth', as
   let authChecked = false;
   let reads = 0;
   let waitMs = 0;
+  const stages: WorkspaceStage[] = [];
   const pickerId = await observeLinuxStartup({
     async authenticate() { authChecked = true; return 'login-required'; },
     hasControl: () => true,
@@ -121,10 +123,34 @@ test('startup audit requires repeated empty CDP and X11 evidence after auth', as
       reads += 1;
       return [];
     },
+    reportStage: stage => stages.push(stage),
   }, async (delayMs) => { waitMs += delayMs; });
   assert.equal(pickerId, undefined);
   assert.ok(reads > 1);
   assert.ok(waitMs >= 3_900);
+  assert.deepEqual(stages, ['startup-sdk-auth', 'startup-sdk-login-required', 'startup-inventory']);
+});
+
+test('startup stages distinguish a failed SDK check from unsafe picker inventory', async () => {
+  for (const failsAuth of [true, false]) {
+    const stages: WorkspaceStage[] = [];
+    const details = new Error('synthetic private error');
+    await assert.rejects(observeLinuxStartup({
+      async authenticate() {
+        if (failsAuth) throw details;
+        return 'authenticated';
+      },
+      hasControl: () => true,
+      targets: () => [],
+      windows: () => ['0x1'],
+      async readTargets() {
+        assert.equal(failsAuth, false);
+        return [{ type: 'page', targetId: 'unexpected-target', url: 'about:blank' }];
+      },
+      reportStage: stage => stages.push(stage),
+    }, async () => {}), failsAuth ? details : /Unexpected browser startup inventory/);
+    assert.deepEqual(stages, failsAuth ? ['startup-sdk-auth'] : ['startup-sdk-auth', 'startup-inventory']);
+  }
 });
 
 test('fixed Xfce launch preserves a valid explicit XAUTHORITY and allowlists the environment', (context) => {

@@ -65,8 +65,8 @@ export interface BrowserProcessControl<Page> {
    * identity (not a reusable PID), one SDK adapter per control connection, and event-based peaks.
    * `present` requires a proven Bridge-owned window with one page for this exact profile. `missing`
    * requires affirmative absence of both. A confirmed first-open page awaiting Muse preparation
-   * can be probed through `preparation-pending`; it is not usable. `draft-unsafe` permits only
-   * a logout probe on the already-owned page. Report foreign surfaces,
+   * can be probed through `preparation-pending`; it is not usable. `draft-unsafe` permits read-only
+   * checks on the already-owned page; it does not authorize an edit or a click. Report foreign surfaces,
    * residual windows, duplicate tabs or other unproven surfaces as `unsafe`.
    */
   observe(location: BrowserLocation, profileId: string): Promise<BrowserObservation<Page>>;

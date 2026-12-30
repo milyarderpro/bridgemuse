@@ -8,13 +8,16 @@ export const LOCAL_BROWSER_LOCATION = Object.freeze({
 
 export type LocalBrowserLocation = Parameters<BrowserProcessControl<unknown>['observe']>[0];
 
-const INITIAL_PAGES = new Set([
-  'about:blank', 'chrome://newtab/', 'chrome://new-tab-page/', 'chrome://one-browser-auth/',
-]);
 const NEW_TAB_URLS = new Set(['chrome://newtab/', 'chrome://new-tab-page/']);
 
-export function isInitialProfileUrl(url: string): boolean {
-  return INITIAL_PAGES.has(url);
+type InitialUrlKind = 'empty' | 'blank' | 'newtab' | 'auth' | 'muse' | 'foreign';
+
+export function classifyInitialProfileUrl(url: string): InitialUrlKind {
+  if (!url) return 'empty';
+  if (url === 'about:blank') return 'blank';
+  if (NEW_TAB_URLS.has(url)) return 'newtab';
+  if (url === 'chrome://one-browser-auth/') return 'auth';
+  return isMusePage(url) ? 'muse' : 'foreign';
 }
 
 export function isSameProfilePageUrl(left: string, right: string): boolean {
@@ -70,6 +73,14 @@ export interface LocalBrowserOptions<Page> {
   prepareMuse(page: ProfilePage<Page>, stillCurrent: () => boolean): Promise<DraftSafety | undefined>;
 }
 
-export type WorkspaceStage = 'sdk-open' | 'sdk-target-check' | 'window-attribution' | 'initial-page-check' |
+export type WorkspaceStage = 'startup-launch' | 'startup-child-identity' | 'startup-stderr-endpoint' |
+  'startup-singleton-lock' | 'startup-puppeteer-connect' | 'startup-cdp-session' | 'startup-sdk-client' |
+  'startup-sdk-auth' | 'startup-sdk-login-required' | 'startup-inventory' | 'startup-inventory-verified' |
+  'sdk-auth' | 'sdk-profile-check' | 'sdk-profile-verified' |
+  'sdk-open' | 'sdk-target-check' | 'window-attribution' | 'initial-page-check' |
+  'initial-page-control-lost' | 'initial-page-no-inventory' | 'initial-page-window-changed' |
+  'initial-page-target-lost' | 'initial-page-inventory-changed' | 'initial-page-url-mismatch' |
+  'initial-page-url-unallowed' | 'initial-page-settling' | 'initial-page-verified' |
+  `initial-page-target-url-${InitialUrlKind}` | `initial-page-page-url-${InitialUrlKind}` |
   'muse-navigation' | 'muse-target-check' | 'muse-draft-check' | 'picker-close-proof' |
   'picker-close-attempted' | 'picker-close-confirmation' | 'workspace-final-check';

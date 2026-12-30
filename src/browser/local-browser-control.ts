@@ -84,6 +84,7 @@ export class LocalBrowserControl<Page> implements BrowserProcessControl<Page> {
   }
 
   private async launch(): Promise<void> {
+    this.options.reportStage?.('startup-launch');
     if (this.launchUnresolved || this.options.platform.directoryStatus() !== 'free') {
       throw new Error('Local browser data directory is not proven free');
     }

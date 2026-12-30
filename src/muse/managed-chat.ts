@@ -7,7 +7,7 @@ import type { WorkspaceStage } from '../browser/local-browser-platform.ts';
 import type { Principal } from '../database/conversation-routes.ts';
 import { planTaskRecovery } from '../recovery/task-recovery.ts';
 import { observeMuse } from './muse-session.ts';
-import { bindMainChat, prepareMainChat, WorkspaceBlocked, type MainChat, type UiStatus } from './main-chat.ts';
+import { bindMainChat, prepareMainChat, WorkspaceBlocked, type MainChat, type SendProblem, type UiStatus } from './main-chat.ts';
 
 type RecoveryStore = Parameters<typeof planTaskRecovery>[0]['store'];
 export type ChatObserver = Pick<MainChat, 'read' | 'waitForChange'>;
@@ -24,7 +24,7 @@ interface PreflightWorkspace extends ManagedChat {
 }
 
 export function createManagedChat(binding: Readonly<AccountBinding>, alertOwner: () => Promise<void>,
-  reportStage?: (stage: WorkspaceStage) => void): PreflightWorkspace {
+  reportStage?: (stage: WorkspaceStage) => void, reportSendProblem?: (reason: SendProblem) => void): PreflightWorkspace {
   const { profileId } = binding;
   const control = createLinuxBrowserControl({
     profileIds: [profileId], profileNames: new Map([[profileId, PROVISIONED_PROFILE_LABEL]]), reportStage,
@@ -37,8 +37,8 @@ export function createManagedChat(binding: Readonly<AccountBinding>, alertOwner:
   async function prepare(preflight = false): Promise<MainChat | UiStatus> {
     startup ??= control.start();
     await startup;
-    if (!preflight) return prepareCheckedPage ? prepareCheckedPage() : prepareMainChat(session, binding);
-    const checked = await prepareMainChat(session, binding, true);
+    if (!preflight) return prepareCheckedPage ? prepareCheckedPage() : prepareMainChat(session, binding, false, reportSendProblem);
+    const checked = await prepareMainChat(session, binding, true, reportSendProblem);
     if (checked.status === 'ready') prepareCheckedPage = checked.prepare;
     return checked.status;
   }

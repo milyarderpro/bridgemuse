@@ -34,7 +34,7 @@ export async function runApp(signal: AbortSignal, {
       if (!preflighting) await notify('BridgeMuse: silakan login manual di profil 01.');
     }, preflight ? stage => {
       if (preflighting) report(`BridgeMuse preflight: stage ${stage}.`);
-    } : undefined);
+    } : undefined, reason => report(`BridgeMuse: Muse Send (${reason}).`));
     try {
       if (preflight) {
         report('BridgeMuse preflight: bot verified; preparing workspace.');

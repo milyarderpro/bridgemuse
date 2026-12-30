@@ -5,8 +5,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { connect, defaultArgs } from 'puppeteer-core';
 import type { Browser, LaunchOptions } from 'puppeteer-core';
 import { linuxChildStartTime, linuxDirectoryStatus, ownsSingletonLock } from './linux-browser-evidence.ts';
+import type { WorkspaceStage } from './local-browser-platform.ts';
 
-export async function launchLinuxBrowserProcess(options: LaunchOptions & { executablePath: string }, onExit: () => void) {
+export async function launchLinuxBrowserProcess(options: LaunchOptions & { executablePath: string }, onExit: () => void,
+  reportStage?: (stage: WorkspaceStage) => void) {
   const ignored = options.ignoreDefaultArgs;
   if (!Array.isArray(ignored)) throw new Error('Expected the fixed Linux launch arguments');
   const args = (await defaultArgs(options)).filter((arg) => !ignored.includes(arg));
@@ -18,7 +20,7 @@ export async function launchLinuxBrowserProcess(options: LaunchOptions & { execu
   });
   const exited = once(child, 'exit').then(() => { onExit(); return true; }, () => false);
   const pid = child.pid;
-  const startTime = pid && linuxChildStartTime(pid);
+  let startTime: string | undefined;
   let browser: Browser | undefined;
 
   function ownership() {
@@ -33,9 +35,15 @@ export async function launchLinuxBrowserProcess(options: LaunchOptions & { execu
   }
 
   try {
+    reportStage?.('startup-child-identity');
+    startTime = pid === undefined ? undefined : linuxChildStartTime(pid);
     if (!pid || !startTime) throw new Error('Launched browser child identity is unproven');
+    reportStage?.('startup-stderr-endpoint');
     const endpoint = await readLoopbackEndpoint(child.stderr);
-    if (!endpoint || ownership() !== 'owned') throw new Error('Launched browser did not prove its SingletonLock');
+    if (!endpoint) throw new Error('Launched browser did not prove its stderr endpoint');
+    reportStage?.('startup-singleton-lock');
+    if (ownership() !== 'owned') throw new Error('Launched browser did not prove its SingletonLock');
+    reportStage?.('startup-puppeteer-connect');
     const connection = connect({ browserWSEndpoint: endpoint, defaultViewport: null, protocolTimeout: options.protocolTimeout });
     browser = await Promise.race([connection, delay(10_000, undefined, { ref: false })]);
     if (!browser) {

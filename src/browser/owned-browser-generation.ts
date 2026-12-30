@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { LocalBrowserInventory } from './local-browser-inventory.ts';
 import type { WindowInventory, WindowTarget } from './local-browser-inventory.ts';
 import type { DraftSafety, LocalBrowserOptions, ManagedBrowser, WorkspaceStage } from './local-browser-platform.ts';
-import { isInitialProfileUrl, isMusePage, isSameProfilePageUrl } from './local-browser-platform.ts';
+import { classifyInitialProfileUrl, isMusePage, isSameProfilePageUrl } from './local-browser-platform.ts';
 import type { ExpectedProfile, Occupancy, ProfileControlSdk, ProfilePage, ProfileSurface } from './session-control.ts';
 
 const WORKSPACE_SETTLE_TIMEOUT_MS = 6_000;
@@ -29,6 +29,9 @@ interface WorkPage<Page> {
   pickerCloseUnconfirmed?: boolean;
 }
 
+type InitialPageEvidence = { stages: WorkspaceStage[]; origin?: never } |
+  { stages: WorkspaceStage[]; origin: string; needsNavigation: boolean };
+
 export class OwnedBrowserGeneration<Page> {
   readonly id = randomUUID();
   readonly sdk: ProfileControlSdk<Page>;
@@ -52,12 +55,16 @@ export class OwnedBrowserGeneration<Page> {
     this.reportStage = reportStage;
     this.sdk = {
       authenticate: () => {
+        this.reportStage?.('sdk-auth');
         this.assertConnected();
         return browser.sdk.authenticate();
       },
       hasExactProfile: async (profileId) => {
+        this.reportStage?.('sdk-profile-check');
         this.assertConnected();
-        return profiles.has(profileId) && await browser.sdk.hasExactProfile(profileId);
+        const matches = profiles.has(profileId) && await browser.sdk.hasExactProfile(profileId);
+        if (matches) this.reportStage?.('sdk-profile-verified');
+        return matches;
       },
       openProfilePage: (profileId) => this.openProfilePage(profileId),
     };
@@ -208,27 +215,71 @@ export class OwnedBrowserGeneration<Page> {
 
   private async preparePage(record: WorkPage<Page>): Promise<void> {
     const { page } = record;
-    this.reportStage?.('initial-page-check');
-    const initial = await this.waitForWindowInventory(() => this.refresh(), (snapshot) => {
-      const target = this.getPageTarget(snapshot, page.targetId);
-      return !!target && isSameProfilePageUrl(target.url, this.browser.pageUrl(page.page));
-    });
-    const origin = this.browser.pageUrl(page.page);
-    const targetUrl = this.getPageTarget(initial, page.targetId)?.url;
-    if (!initial || !this.isCurrentInventory(initial) || !this.browser.isLivePage(page) || !targetUrl ||
-        !isSameProfilePageUrl(origin, targetUrl) ||
-        (!isInitialProfileUrl(origin) && !isMusePage(origin))) {
-      throw new Error('Unknown initial profile workspace');
-    }
-    if (isInitialProfileUrl(origin)) {
-      this.reportStage?.('muse-navigation');
-      await this.browser.navigate(page.page, origin);
-    }
+    await this.prepareInitialPage(record);
     this.reportStage?.('muse-target-check');
     const verified = await this.waitForWindowInventory(() => this.refresh(), (snapshot) =>
       this.hasMusePage(snapshot, page));
     if (!verified) throw new Error('Muse workspace is unverified');
     await this.completePreparation(record, verified);
+  }
+
+  private inspectInitialPage(record: WorkPage<Page>, snapshot: WindowInventory | undefined): InitialPageEvidence {
+    const { page } = record;
+    if (!this.isConnected()) return { stages: ['initial-page-control-lost'] };
+    if (!this.browser.isLivePage(page)) return { stages: ['initial-page-target-lost'] };
+    if (!snapshot) return { stages: ['initial-page-no-inventory'] };
+    const target = this.getPageTarget(snapshot, page.targetId);
+    if (!target) return { stages: ['initial-page-target-lost'] };
+    if (snapshot.windowIds.get(page.targetId) !== record.windowId || !snapshot.windows.includes(record.xWindow)) {
+      return { stages: ['initial-page-window-changed'] };
+    }
+    const origin = this.browser.pageUrl(page.page);
+    if (!this.hasKnownTargets(snapshot) || !this.isCurrentInventory(snapshot)) {
+      return { stages: ['initial-page-inventory-changed'] };
+    }
+    const pageKind = classifyInitialProfileUrl(origin);
+    const urls: WorkspaceStage[] = [`initial-page-target-url-${classifyInitialProfileUrl(target.url)}`,
+      `initial-page-page-url-${pageKind}`];
+    if (!isSameProfilePageUrl(origin, target.url)) return { stages: [...urls, 'initial-page-url-mismatch'] };
+    if (pageKind === 'empty' || pageKind === 'foreign') return { stages: [...urls, 'initial-page-url-unallowed'] };
+    return { stages: [...urls, 'initial-page-settling'], origin, needsNavigation: pageKind !== 'muse' };
+  }
+
+  private async prepareInitialPage(record: WorkPage<Page>): Promise<void> {
+    this.reportStage?.('initial-page-check');
+    const deadline = performance.now() + WORKSPACE_SETTLE_TIMEOUT_MS;
+    let previous: { snapshot: WindowInventory; origin: string } | undefined;
+    let lastStages = '';
+    while (this.isConnected() && performance.now() < deadline) {
+      const snapshot = await this.inventory.read();
+      const evidence = this.inspectInitialPage(record, snapshot);
+      const stages = evidence.stages.join(',');
+      if (stages !== lastStages) {
+        for (const stage of evidence.stages) this.reportStage?.(stage);
+        lastStages = stages;
+      }
+
+      if (evidence.origin !== undefined && snapshot) {
+        // A valid pair must survive a sampling interval. Use it here, without another awaited proof handoff.
+        if (previous?.origin === evidence.origin && this.isCurrentInventory(previous.snapshot) &&
+            this.browser.isLivePage(record.page) && this.browser.pageUrl(record.page.page) === evidence.origin &&
+            performance.now() < deadline) {
+          this.reportStage?.('initial-page-verified');
+          if (evidence.needsNavigation) {
+            this.reportStage?.('muse-navigation');
+            await this.browser.navigate(record.page.page, evidence.origin);
+          }
+          return;
+        }
+        previous = { snapshot, origin: evidence.origin };
+      } else {
+        previous = undefined;
+      }
+      if (!this.isConnected()) break;
+      await delay(Math.max(0, Math.min(WORKSPACE_POLL_MS, deadline - performance.now())));
+    }
+    if (!this.isConnected() && lastStages !== 'initial-page-control-lost') this.reportStage?.('initial-page-control-lost');
+    throw new Error('Initial profile workspace did not settle');
   }
 
   private async resumePreparation(

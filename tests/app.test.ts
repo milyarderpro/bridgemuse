@@ -132,7 +132,7 @@ test('opt-in preflight prepares once after identity, suppresses notices and poll
         async function prepare(preflight = false): Promise<MainChat | UiStatus> {
           assert.equal(preflight, true);
           calls.push('prepare');
-          reportStage?.('sdk-open');
+          reportStage?.(status === 'unexpected' ? 'startup-cdp-session' : 'sdk-open');
           await alertOwner();
           if (status === 'open-uncertain') throw new WorkspaceBlocked(status, synthetic.token);
           if (status === 'unexpected') throw new Error(synthetic.token);
@@ -145,7 +145,8 @@ test('opt-in preflight prepares once after identity, suppresses notices and poll
     assert.equal(result, status === 'ready' ? 0 : 1);
     assert.deepEqual(calls, ['getMe', 'workspace:sample-profile', 'prepare',
       ...(status === 'ready' ? ['store', 'poll'] : []), 'disconnect']);
-    assert.equal(reports[1], 'BridgeMuse preflight: stage sdk-open.');
+    assert.equal(reports[1], status === 'unexpected' ? 'BridgeMuse preflight: stage startup-cdp-session.' :
+      'BridgeMuse preflight: stage sdk-open.');
     assert.equal(reports[2], status === 'open-uncertain' ? 'BridgeMuse preflight: blocked (open-uncertain).' :
       status === 'unexpected' ? 'BridgeMuse preflight: workspace unavailable.' : `BridgeMuse preflight: UI ${status}.`);
     assert.ok(reports.every(line => !line.includes(synthetic.token)));

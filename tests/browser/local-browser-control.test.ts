@@ -27,6 +27,7 @@ function fixture(allowClose = true, audit?: (browser: ManagedBrowser<string>) =>
     launchUncertain?: boolean;
     beforeClose?: () => void;
     beforePickerClose?: () => void;
+    onStage?: (stage: WorkspaceStage) => void;
     pageUrl?: string;
     museReady?: boolean;
   } = {
@@ -91,7 +92,10 @@ function fixture(allowClose = true, audit?: (browser: ManagedBrowser<string>) =>
   };
   const control = new LocalBrowserControl<string>({
     profileIds: ['profile-a'],
-    reportStage: stage => stages.push(stage),
+    reportStage(stage) {
+      stages.push(stage);
+      state.onStage?.(stage);
+    },
     platform: {
       directoryStatus: () => state.directory,
       async launch() {
@@ -336,10 +340,58 @@ test('staged picker close: navigates the exact new-tab page and proves Muse befo
   assert.deepEqual(calls, ['launch', 'open:profile-a', 'navigate:page-a:chrome://new-tab-page/', 'prepare', 'picker:picker']);
   assert.deepEqual(state.windows, ['0x2']);
   assert.deepEqual([...acceptedInventories], [1, 6, 5, 4]);
-  assert.deepEqual(stages, ['sdk-open', 'sdk-target-check', 'window-attribution', 'initial-page-check',
+  assert.deepEqual(stages, ['startup-launch', 'sdk-auth', 'sdk-profile-check', 'sdk-profile-verified',
+    'sdk-open', 'sdk-target-check', 'window-attribution', 'initial-page-check',
+    'initial-page-target-url-newtab', 'initial-page-page-url-newtab', 'initial-page-settling', 'initial-page-verified',
     'muse-navigation', 'muse-target-check', 'muse-draft-check', 'picker-close-proof', 'picker-close-attempted',
     'picker-close-confirmation', 'workspace-final-check']);
 });
+
+for (const settlesOn of ['newtab', 'muse'] as const) {
+  test(`initial page waits out inventory and URL transitions on the same work window: ${settlesOn}`, async () => {
+    const { control, runtime, calls, stages, state, changeTargets, windowIds } = fixture();
+    function setUrls(targetUrl: string, pageUrl: string) {
+      state.targets = state.targets.map(target => target.kind === 'page' ? { ...target, url: targetUrl } : target);
+      state.pageUrl = pageUrl;
+      changeTargets();
+    }
+    const open = runtime.sdk.openProfilePage;
+    runtime.sdk.openProfilePage = async (profileId) => {
+      const page = await open(profileId);
+      setUrls('https://example.invalid/restoring', 'https://example.invalid/restoring');
+      return page;
+    };
+    let switchedToMuse = false;
+    state.onStage = stage => {
+      if (stage === 'initial-page-check') state.rawPickerInventoryKnown = false;
+      if (stage === 'initial-page-no-inventory') {
+        state.rawPickerInventoryKnown = true;
+        windowIds.set('work', 9);
+      }
+      if (stage === 'initial-page-window-changed') windowIds.set('work', 2);
+      if (stage === 'initial-page-url-unallowed') setUrls('chrome://newtab/', 'about:blank');
+      if (stage === 'initial-page-url-mismatch') setUrls('chrome://newtab/', 'chrome://new-tab-page/');
+      if (stage === 'initial-page-settling' && settlesOn === 'muse' && !switchedToMuse) {
+        switchedToMuse = true;
+        setUrls('https://muse.ai/', 'https://muse.ai/');
+      }
+    };
+    await control.start();
+    const initial = await control.observe(location, 'profile-a');
+    if (initial.status !== 'owned-connected') assert.fail('expected connection');
+    await initial.sdk.openProfilePage('profile-a');
+    await verifyPreparedWorkspace(control);
+    const checked = stages.slice(stages.indexOf('initial-page-check'), stages.indexOf('muse-target-check'));
+    assert.deepEqual(checked, ['initial-page-check', 'initial-page-no-inventory', 'initial-page-window-changed',
+      'initial-page-target-url-foreign', 'initial-page-page-url-foreign', 'initial-page-url-unallowed',
+      'initial-page-target-url-newtab', 'initial-page-page-url-blank', 'initial-page-url-mismatch',
+      'initial-page-target-url-newtab', 'initial-page-page-url-newtab', 'initial-page-settling',
+      ...(settlesOn === 'muse' ? ['initial-page-target-url-muse', 'initial-page-page-url-muse', 'initial-page-settling'] : []),
+      'initial-page-verified', ...(settlesOn === 'newtab' ? ['muse-navigation'] : [])]);
+    assert.deepEqual(calls, ['launch', 'open:profile-a',
+      ...(settlesOn === 'newtab' ? ['navigate:page-a:chrome://new-tab-page/'] : []), 'prepare', 'picker:picker']);
+  });
+}
 
 test('staged picker close: leaves the picker when F01 or editor readiness is unverified', async () => {
   const { control, calls, stages, state } = fixture();
@@ -795,6 +847,9 @@ test('holds unexpected initial origin and refuses normal close with unknown draf
   await assert.rejects(() => first.sdk.openProfilePage('profile-a'));
   await assert.rejects(() => unsafe.control.close());
   assert.deepEqual(unsafe.calls, ['launch', 'open:profile-a']);
+  assert.deepEqual(unsafe.stages.slice(-3), [
+    'initial-page-target-url-foreign', 'initial-page-page-url-foreign', 'initial-page-url-unallowed',
+  ]);
 
   const { control, state, calls } = fixture();
   await control.start();
