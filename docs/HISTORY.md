@@ -1,11 +1,12 @@
 # BridgeMuse · Riwayat
 
-[Progres aktif](CONTEXT.md) · [Spesifikasi](PRD.md) · [Hasil riset](../research/README.md)
+[Katalog Owner](../BRIDGEMUSE.md) · [Rencana dan progres](CONTEXT.md) · [Spesifikasi](PRD.md) · [Hasil riset](../research/README.md)
 
 Catatan berikut adalah rekaman pada waktu penerimaan, bukan instruksi kerja atau izin akses. Sebutan M2–M6 dan kriteria lama tidak mengatur rilis baru. Versi lengkap sebelum konsolidasi dapat dibaca dengan `git show 597b7b1:docs/MVP_IMPLEMENTATION_PLAN.md` atau `git show 597b7b1:docs/BLUEPRINT.md`.
 
 ## Keputusan produk
 
+- **30 Desember 2026 · R27** — Owner menilai produk dari `BRIDGEMUSE.md` saja. Kode FT01–FT08 menggantikan nomor versi sebagai acuan pemilihan fitur; nomor versi ditetapkan saat menyiapkan rilis. PRD memetakan persyaratan ke fitur, CONTEXT menyimpan rencana dan bukti, AGENTS hanya mengatur cara kerja. Prioritas boleh berubah tanpa mengganti kode. Rancangan alur teks R26 dipertahankan sebagai bahan FT01, bukan izin eksekusi. Pertanyaan Owner tetap terbuka. R25 tetap berlaku.
 - **29 Desember 2026 · R26** — MVP pertama adalah chat teks pribadi. Rilis bertahap menggantikan urutan modul M2–M6; fitur lain tetap ada di spesifikasi. R25 tetap berlaku. Fondasi Tahap A sudah masuk `main` melalui fast-forward ke `597b7b1`.
 
 - **29 Desember 2026 · R25** — Menggantikan verifikasi identitas native F01 pada R23–R24 dengan pemeriksaan sesi. Profil tetap dan login manual dipertahankan; pemilik bertanggung jawab atas ketepatan akun.

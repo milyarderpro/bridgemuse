@@ -1,6 +1,6 @@
 # BridgeMuse · Buku kerja riset Devo
 
-**28 Desember 2026 · Fase 9/9 — riset kelayakan selesai.** Baca [evaluasi akhir](spikes/006-final/README.md) dan [spesifikasi produk](../docs/PRD.md). Lihat [konteks proyek](../docs/CONTEXT.md) untuk mandat dan penunjuk progres aktif.
+**28 Desember 2026 · Fase 9/9 — riset kelayakan selesai.** [Evaluasi akhir](spikes/006-final/README.md) merangkum bukti historis, bukan kriteria penerimaan aplikasi. Untuk pekerjaan saat ini, mulai dari [fitur](../BRIDGEMUSE.md#peta-fitur), [persyaratan](../docs/PRD.md#peta-persyaratan) dan [progres](../docs/CONTEXT.md).
 
 ## Titik lanjut
 
@@ -22,7 +22,7 @@ Tidak ada prasyarat bot tambahan atau fase riset berikutnya. Bila implementasi d
 
 ## Lokasi referensi
 
-Skrip dan contoh yang dirujuk laporan tersedia di `research/spikes/` pada setiap checkout. Ini bukti historis untuk dibaca, bukan perintah eksekusi. Beberapa skrip lama memakai checkout SDK lokal `001-session/sdk/` yang bukan bagian Git. Untuk kode aplikasi gunakan dependensi proyek dari lockfile, bukan clone riset. Selama Tahap A dilarang menjalankan skrip browser.
+Skrip dan contoh yang dirujuk laporan tersedia di `research/spikes/` pada setiap checkout. Ini bukti historis untuk dibaca, bukan perintah eksekusi. Beberapa skrip lama memakai checkout SDK lokal `001-session/sdk/` yang bukan bagian Git. Untuk kode aplikasi gunakan dependensi proyek dari lockfile, bukan clone riset. Menjalankan skrip pada sesi nyata memerlukan [izin tersendiri](../AGENTS.md).
 
 ## Aturan eksperimen
 
@@ -48,7 +48,7 @@ Pisahkan observasi tanpa mengirim pesan dari uji aktif yang membuat chat dan mem
 
 **Batas bukti:** `M1` saja tidak membuktikan paralelisme antarprofil. Validasi lintas akun menunggu profil kedua yang diizinkan. Callback ke agen dan sesi Hermes yang tepat, pemisahan akses pengguna, serta pengiriman Telegram perlu uji integrasi terpisah. Jangan menandai lulus dari observasi browser saja.
 
-**Hasil riset:** catat per skenario kondisi, tindakan, hasil teramati, bukti tersanitasi, keterbatasan dan putusan (lulus / sebagian / gagal / belum diuji). Temuan tetap di research; hanya keputusan produk yang masuk blueprint. Hindari mengulang pengujian yang sudah memberi jawaban jelas.
+**Hasil riset:** catat per skenario kondisi, tindakan, hasil teramati, bukti tersanitasi, keterbatasan dan putusan (lulus / sebagian / gagal / belum diuji). Temuan tetap di research; hanya keputusan produk yang disetujui masuk katalog dan PRD. Hindari mengulang pengujian yang sudah memberi jawaban jelas.
 
 ## Riwayat riset dari revisi terdahulu (historis, bukan status terkini)
 

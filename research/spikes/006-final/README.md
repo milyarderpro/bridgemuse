@@ -22,4 +22,6 @@ MutationObserver mengelompokkan teks tidak kosong yang berbeda berdasarkan ID pe
 
 ## 9E — Evaluasi akhir
 
+> Rekomendasi berikut berasal dari fase riset. Skenario gabungan bukan syarat FT01. Gunakan [peta persyaratan](../../../docs/PRD.md#peta-persyaratan) dan [rencana fitur](../../../docs/CONTEXT.md) untuk menentukan cakupan uji.
+
 Pertahankan blueprint satu layanan dan satu tab per profil. Tidak perlu komponen tambahan untuk riset. Uji integrasi pertama saat development: bot Muse pertama yang disiapkan pemilik dalam lingkungan uji, dua topik, pesan berkembang, tombol, lampiran, restart dan hasil terlambat. Uji MCP/callback di sesi terisolasi, jangan gunakan bot Hermes aktif. Uji lintas profil dan beban hanya saat disetujui. Risiko sisa: perubahan DOM, jeda kunjungan ulang, identitas sesi callback dan konfirmasi pengiriman yang hilang. Tidak menjamin exactly-once lintas layanan.
