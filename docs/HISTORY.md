@@ -6,6 +6,7 @@ Catatan berikut adalah rekaman pada waktu penerimaan, bukan instruksi kerja atau
 
 ## Keputusan produk
 
+- **30 Desember 2026 · R28** — Owner memilih MVP sederhana. FT01: tanpa antrean saat chat sibuk; beri tahu untuk kirim ulang. Gunakan indikator mengetik saat menunggu jawaban teks. Tugas latar tidak mengunci chat yang siap. FT02: hanya pesan baru setelah penautan. FT03: tanpa penghapusan otomatis, file Owner yang melebihi batas Telegram diambil dari desktop VPS. Ini keputusan produk, bukan bukti integrasi.
 - **30 Desember 2026 · R27** — Owner menilai produk dari `BRIDGEMUSE.md` saja. Kode FT01–FT08 menggantikan nomor versi sebagai acuan pemilihan fitur; nomor versi ditetapkan saat menyiapkan rilis. PRD memetakan persyaratan ke fitur, CONTEXT menyimpan rencana dan bukti, AGENTS hanya mengatur cara kerja. Prioritas boleh berubah tanpa mengganti kode. Rancangan alur teks R26 dipertahankan sebagai bahan FT01, bukan izin eksekusi. Pertanyaan Owner tetap terbuka. R25 tetap berlaku.
 - **29 Desember 2026 · R26** — MVP pertama adalah chat teks pribadi. Rilis bertahap menggantikan urutan modul M2–M6; fitur lain tetap ada di spesifikasi. R25 tetap berlaku. Fondasi Tahap A sudah masuk `main` melalui fast-forward ke `597b7b1`.
 

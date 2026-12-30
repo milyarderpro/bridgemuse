@@ -1,6 +1,6 @@
 # BridgeMuse · Spesifikasi produk
 
-**R27 · 30 Desember 2026** · [Katalog Owner](../BRIDGEMUSE.md) · [Rencana dan progres](CONTEXT.md) · [Riwayat](HISTORY.md) · [Riset](../research/README.md)
+**R28 · 30 Desember 2026** · [Katalog Owner](../BRIDGEMUSE.md) · [Rencana dan progres](CONTEXT.md) · [Riwayat](HISTORY.md) · [Riset](../research/README.md)
 
 ## Peta persyaratan
 
@@ -10,7 +10,7 @@
 
 | Kartu Owner | Persyaratan khusus atau terkait | Batas penerimaan |
 |---|---|---|
-| [FT01](../BRIDGEMUSE.md#ft01) | T01.1 bagian General, T03 bagian teks, R01.3 | Teks privat satu profil, satu permintaan aktif. Uji pesan baru, lanjutan dan pemulihan; `/main` dari topik masuk FT02. |
+| [FT01](../BRIDGEMUSE.md#ft01) | T01.1 bagian General, T03 bagian teks, R01.3 | Teks privat satu profil, satu pengiriman pada satu waktu, tanpa antrean Owner. Uji pesan baru, lanjutan dan pemulihan; `/main` dari topik masuk FT02. |
 | [FT02](../BRIDGEMUSE.md#ft02) | T01–T02, T03, P02, P03, R01.2 | Navigasi dan rute beberapa chat tidak mensyaratkan pekerjaan serentak. Lampiran pertama memakai FT03. |
 | [FT03](../BRIDGEMUSE.md#ft03) | T05, T03.1, R02.2–R02.3, R03.3 | Transfer file bersama. Uji penerimaan Telegram dan Agent Hermes secara terpisah. Keberhasilan satu kanal bukan bukti kanal lain. |
 | [FT04](../BRIDGEMUSE.md#ft04) | T04, R01.3, R02.2, R03.4 | Owner menjawab di Telegram. Lintas topik memakai FT02. Tidak mengatur cara Agent Hermes menjawab. |
@@ -39,7 +39,7 @@ Jika B selesai dulu, X dapat menilai hasil B tanpa menunggu A. Jika A/X2 bertany
 - **R15–R17:** Telegram mencerminkan isi dan interaksi, bukan tampilan piksel atau laporan hasil. Topik menggantikan konsep satu chat aktif global. Satu layanan melayani semua bot pribadi, bukan bot Agent Hermes. Tidak ada `/account`.
 - **R25:** Owner bertanggung jawab atas akun di profil tetap. Jika Owner login dengan akun lain pada profil yang benar, Bridge tidak mendeteksinya dan data dapat masuk ke akun tersebut.
 - **Desain teknis:** satu layanan modular TypeScript di Node 24, SQLite dan disk privat pada VPS. 1Browser SDK dengan `puppeteer-core`, berjendela pada Xfce `:90`. Satu adaptor Muse untuk navigasi, aksi, pengamatan dan hasil. Tidak perlu tab baru untuk monitoring. Nama teknis `bridgemuse`, `bridgemuse.db`, `bridgemuse.service`, awalan `BRIDGEMUSE_`.
-- **Kandidat, bukan kewajiban instalasi:** grammY dengan long polling, penjadwalan dalam proses, SDK MCP TypeScript melalui Streamable HTTP lokal, webhook bertanda tangan, systemd dan journal. Tidak ada penghapusan file otomatis tanpa kebijakan retensi yang disetujui.
+- **Kandidat, bukan kewajiban instalasi:** grammY dengan long polling, penjadwalan dalam proses, SDK MCP TypeScript melalui Streamable HTTP lokal, webhook bertanda tangan, systemd dan journal.
 - **Di luar cakupan produk:** login otomatis, pengaturan akun/proxy/fingerprint, pemantauan kuota khusus, asisten AI atau subagent buatan Bridge, alat terpisah untuk setiap jenis konten, dashboard web, bot admin, sistem publik atau billing. Tidak ada janji bebas checkpoint atau isolasi memori internal Muse.
 
 ## 2. Siapa boleh melakukan apa
@@ -69,7 +69,7 @@ Perintah navigasi adalah kendali lokal; jangan mengirimnya sebagai prompt atau m
 | T01.2 | **F03.** Membuat topik sendiri tidak langsung membuka side chat Muse. Simpan rute sementara hingga kiriman pertama siap. | Buat tiga topik kosong, restart, lalu kirim hanya di B. Tidak ada chat baru sebelum kiriman B, lalu tepat satu side chat B dan satu kiriman. Tanpa prompt dummy. Tunggu ID permanen tanpa pengiriman ulang. |
 | T01.3 | `/new` membuat satu topik Telegram yang mengikuti T01.2. Perintah dan notifikasi pembuatan bukan isi pertama. | Pesan pertama bisa berupa teks atau lampiran. Event terlambat, berulang atau tak berurutan tidak membuat pasangan kedua. Topik hasil penautan `/chats` tetap memakai percakapan lama. |
 | T02.1 | Menjalankan `/chats`, memilih chat pribadi yang sudah punya topik. | Daftar hanya milik Owner di akun bot ini. Arahkan ke topik lama; pemilihan berulang tidak membuat apa pun. Setelah itu cukup buka topik seperti biasa. |
-| T02.2 | Memilih side chat pribadi lama terverifikasi yang belum punya topik. | Buat atau tautkan **hanya topik Telegram**; lanjutkan konteks Muse lama. Jika tidak bisa membuktikan asal chat web, jangan tawarkan. Menautkan tidak berarti menyalin seluruh riwayat. |
+| T02.2 | Memilih side chat pribadi lama terverifikasi yang belum punya topik. | Buat atau tautkan **hanya topik Telegram**; lanjutkan konteks Muse lama. Jika tidak bisa membuktikan asal chat web, jangan tawarkan. Catat batas saat penautan. Jangan menyalin pesan atau lampiran sebelumnya. Teruskan hanya pesan baru. Cek konteks lama tetap berlaku dan restart tidak mengimpor riwayat. |
 | T02.3 | Muse memberi judul otomatis setelah percakapan dimulai. | Hanya ganti judul sementara buatan Bridge bila sumber judul pasti. Pertahankan judul buatan atau suntingan Owner, judul yang sumbernya ragu dan kondisi tanpa judul otomatis. |
 | T02.4 | Pindah chat gagal, topik hilang atau update tak bisa dibedakan dari General. | Jangan kirim ke main, topik terakhir atau chat berjudul mirip. Simpan pekerjaan dan laporkan kendala layanan terpisah sampai rute terverifikasi. |
 
@@ -78,7 +78,7 @@ Perintah navigasi adalah kendali lokal; jangan mengirimnya sebagai prompt atau m
 | ID | Kontrak | Bukti penerimaan yang diperlukan |
 |---|---|---|
 | T03.1 | Teruskan isi Owner, bahasa, baris, caption, urutan dan lampiran tanpa penulisan ulang oleh AI. Pertahankan hubungan balasan bila pasangannya terpetakan. | Bandingkan input di kedua sisi. Tidak ada terjemahan otomatis, echo dari bot atau kutipan yang ditempel ke chat lain. Tidak mengarang hubungan balasan jika target tak ditemukan. |
-| T03.2 | Cerminkan setiap pesan Muse, termasuk progres yang benar-benar dikirim di chat. | Dua pesan dalam satu giliran tetap dua. Jangan salin sidebar, Activity, status teknis, rangkuman buatan, menu aksi, tombol unduh atau pemberitahuan “selesai” tambahan. |
+| T03.2 | Cerminkan setiap pesan baru Muse, termasuk progres yang benar-benar dikirim di chat. | Saat Muse menyiapkan balasan teks, gunakan indikator Telegram `typing`, bukan pesan bot tambahan. Dua pesan dalam satu giliran tetap dua. Jangan salin sidebar, Activity, status teknis, rangkuman buatan, menu aksi, tombol unduh atau pemberitahuan “selesai” tambahan. |
 | T03.3 | Saat satu pesan berubah, perbarui padanannya, bukan mengirim tiap perubahan sebagai pesan baru. | Perubahan termasuk koreksi di tengah teks, perpindahan chat dan teks panjang tetap berakhir dengan isi utuh dan urut. Jika harus dipecah, perbarui bagian terkait tanpa menggandakan versi lama. |
 | T04.1 | Pertanyaan teks atau pilihan native harus sampai ke Owner. Label, urutan dan konteks pilihan tetap sama. | Setelah pindah topik, satu pilihan yang masih aktif menekan kontrol asli pada pesan, giliran dan profil semula. Bukan mengirim label sebagai teks. Jawaban Muse selanjutnya kembali ke topik itu. |
 | T04.2 | Hanya Owner yang boleh memilih; cegah tindakan ganda dan jangan menyetujui tindakan sensitif otomatis. | Abaikan klik ganda, tombol kedaluwarsa, sudah dijawab, berubah atau salah pengirim. Nonaktifkan padanan setelah pilihan terkonfirmasi. Jika konfirmasi terputus, periksa status asli sebelum tindakan lain. |
@@ -94,9 +94,9 @@ Peminta dapat meminta apa pun yang didukung percakapan Muse lewat instruksi beba
 | T05.2 | Ambil setiap hasil asli dari pesan yang benar, termasuk hasil yang muncul setelah teks. | File dokumen dapat dibaca; gambar versi penuh, bukan screenshot atau thumbnail; video dapat diputar walau kartunya berupa gambar. Avatar, input, hasil lama dan file chat lain tidak ikut. |
 | T05.3 | Periksa file selesai, jenis dan keterbacaannya sebelum menyatakan siap. Lacak tiap lampiran terpisah. | File terpotong atau rusak tidak dikirim. Jika satu dari beberapa hasil terlambat atau gagal, pertahankan sisanya dan jangan menganggap paket lengkap atau mengulang bagian yang berhasil. |
 | T05.4 | Telegram menerima foto sebagai foto, video yang bisa diputar sebagai video, dokumen sebagai dokumen, dengan caption, urutan dan konteksnya. | Periksa di tujuan nyata, bukan hanya respons API. Simpan sumber asli privat; jangan menjanjikan foto Telegram identik per byte bila kanal mengompres. Tautan atau preview saja bukan keberhasilan. |
-| T05.5 | Batas ukuran, jenis atau kegagalan kanal harus terlihat sebagai kendala layanan, bukan ucapan Muse. | Input yang tak terambil tidak diteruskan setengah. Hasil yang ditolak tetap tersimpan dan belum terkirim. Jangan membuat tautan publik, mengganti jenis diam-diam atau membuat ulang konten. |
+| T05.5 | Batas ukuran, jenis atau kegagalan kanal dilaporkan sebagai kendala layanan, bukan ucapan Muse. Input yang tak terambil tidak diteruskan setengah. | Jika hasil Owner terlalu besar untuk Telegram, simpan file asli di VPS. Beri nama dan lokasi yang bisa ditemukan lewat desktop VPS hanya ke chat privat asal Owner. Pastikan file benar dan dapat dibuka. Pemberitahuan bukan pengiriman file. Jangan bocorkan lokasi hasil Agent Hermes, membuat tautan publik, mengubah format diam-diam, mengirim ulang tanpa perubahan kondisi atau membuat ulang hasil. |
 | T05.6 | Agent Hermes mendapat file yang dapat dibuka, beserta identitas tugas dan metadata, bukan URL sesi atau jalur bebas ke disk. | Agent Hermes X membuka berkasnya. Agent Hermes Y tidak bisa membaca atau melampirkannya ke tugas lain. Dua file bernama sama tidak saling menimpa. |
-| T05.7 | Bedakan input sementara, unduhan tidak lengkap, hasil belum terkirim, hasil terkirim dan file yang masih dibutuhkan Agent Hermes. | Restart tidak menghilangkan status atau referensi. File yang telah dikirim bisa tetap dibutuhkan Agent Hermes. **Tanpa penghapusan otomatis** untuk semua kategori sampai ada kebijakan yang disetujui. |
+| T05.7 | Bedakan input sementara, unduhan tidak lengkap, hasil belum terkirim, hasil terkirim dan file yang masih dibutuhkan Agent Hermes. | Restart tidak menghilangkan status atau referensi. File yang telah dikirim bisa tetap dibutuhkan Agent Hermes. Tidak ada penghapusan otomatis untuk semua kategori, termasuk setelah berhasil dikirim. Salinan VPS disimpan sampai dihapus manual oleh Owner. Tidak menghapus salinan Telegram atau Muse. |
 | T05.8 | **F05.** Agent Hermes menyerahkan input melalui jalur yang diizinkan dan memperoleh `fileId` privat. Gunakan ID untuk melampirkan input atau mengambil hasil. ID saja bukan izin akses. | Catat pemilik file, nama, jenis, ukuran, status dan kaitan tugas jika sudah ada. Tolak referensi asing, file belum siap dan jalur disk sembarang sebelum pengiriman. Agent Hermes yang memiliki file dapat membuka hasil sesuai haknya. |
 
 ## 4. Delegasi Agent Hermes dan pembagian kapasitas
@@ -125,8 +125,8 @@ Bridge tidak menjalankan atau mengendalikan subagent Muse. Yang diamati adalah p
 |---|---|---|
 | R01.1 | Giliran aman berikutnya: interaksi Owner → jawaban pertanyaan Muse → ambil hasil siap → tugas baru Agent Hermes → monitoring rutin. | Pesan Owner tidak menunggu seluruh pekerjaan Agent Hermes selesai. Jangan memotong pengetikan, unggahan, pengiriman, aksi pilihan atau urutan satu chat. Beri giliran monitoring meski pesan baru terus datang. |
 | R01.2 | Kunjungi bergiliran chat dengan tugas aktif dan cocokkan identitasnya setiap kali. | A bekerja saat B dibuka. Petunjuk A di sidebar B bukan hasil B. Hasil A ditemukan saat kembali ke A dan dikirim ke tujuan A. Tidak membuka tab lain atau menjanjikan deteksi instan pada chat diam. |
-| R01.3 | Urutkan instruksi dalam satu percakapan; jangan menahan chat lain selama menunggu Muse atau jawaban pemohon. | Dua instruksi berurutan tidak saling menukar respons. Klarifikasi untuk pekerjaan pertama bisa diselesaikan sebelum instruksi kedua diproses. |
-| R02.1 | Bedakan permintaan tercatat, diterima Muse, delegasi, progres dan hasil akhir. | “Sudah didelegasikan”, teks berhenti berubah, `Stop` hilang, atau jeda sebelum `Stop task` tidak cukup untuk menyatakan selesai. Bila sinyal belum jelas, tetap pantau tanpa membuat prompt baru. |
+| R01.3 | Kirim bergiliran di chat yang sama. Jika Muse belum bisa menerima instruksi baru, tolak pesan baru Owner sebelum mengirim. Jelaskan bahwa pesan tidak dikirim dan harus dikirim ulang oleh Owner. Tidak ada antrean atau replay otomatis. | Jika chat siap setelah delegasi, terima instruksi baru tanpa menunggu hasil tugas latar. Hasil terlambat tetap milik giliran awal. Jangan blokir chat lain. Klarifikasi aktif mengikuti T04/H01.3; antrean H03 bukan antrean Owner. Jika pengiriman sudah dicoba dan hasilnya tidak pasti, ikuti R03.3, bukan instruksi kirim ulang. |
+| R02.1 | Bedakan permintaan tercatat, diterima Muse, delegasi, progres dan hasil akhir. | “Sudah didelegasikan”, teks berhenti berubah, `Stop` hilang, atau jeda sebelum `Stop task` tidak cukup untuk menyatakan selesai. Nilai kesiapan menerima input terpisah dari penyelesaian tugas. Jangan anggap label aktivitas, editor yang terlihat atau indikator Telegram sebagai bukti tunggal. Pantau tugas lama tanpa mengulang prompt. |
 | R02.2 | Bedakan menunggu pemohon, menunggu file dan selesai. | Pertanyaan tanpa tombol juga dapat meminta input. Teks nyata boleh sudah terlihat di Telegram, tetapi hasil lengkap belum diumumkan ke Agent Hermes jika lampiran masih diproses. Tugas teks saja tidak dipaksa menunggu file fiktif. |
 | R02.3 | Pisahkan hasil Muse, penyimpanan dan penerimaan tiap tujuan. | Jika hasil tersimpan tetapi Telegram atau callback gagal, pekerjaan Muse tidak dijalankan ulang. Kegagalan Muse yang terkonfirmasi disampaikan sebagai kegagalan, bukan jawaban sukses. |
 | R03.1 | Pulihkan tab hanya bila benar-benar hilang. Jalankan ulang hanya browser kelolaan Bridge yang benar-benar berhenti dan direktori bebas. | Putus koneksi kontrol bukan bukti browser mati. Jika pemilik proses tidak jelas atau lock aktif, jangan buka proses baru. Sesudah pulih periksa ulang profil, chat dan giliran. |
@@ -139,13 +139,13 @@ Bridge tidak menjalankan atau mengendalikan subagent Muse. Yang diamati adalah p
 
 ## 6. Batas penerimaan yang masih terbuka
 
-[Keputusan Owner dan hal yang perlu dibuktikan](../BRIDGEMUSE.md#hal-yang-masih-terbuka) dicatat di katalog. Berikut dampaknya pada pengujian, bukan keputusan baru.
+[Hal yang perlu dibuktikan](../BRIDGEMUSE.md#hal-yang-masih-terbuka) mencatat batas integrasi yang berdampak pada Owner. Berikut pemeriksaan teknis terkait.
 
 | Fitur | Batas pemeriksaan |
 |---|---|
-| FT01 · T03, R01.3, R03.4 | Saat sibuk, beri tahu Owner tanpa memulai permintaan kedua secara paralel. Belum dipilih antara menyimpan pesan baru dalam antrean dan meminta Owner mengirimnya lagi. Uji urutan untuk instruksi yang diterima. Ini berbeda dari update ganda, ketidakpastian pengiriman dan antrean H03.1. |
-| FT02 · T01–T02 | Buktikan asal chat, dukungan topik, navigasi dan judul otomatis pada bot yang diizinkan. Jumlah riwayat lama belum diputuskan. Jangan mengimpor massal atau menambah tombol riwayat. |
-| FT03 · T05 | Uji format, kelengkapan dan transfer privat per kanal. Jangan menghapus otomatis, memublikasikan atau mengubah cara pengiriman tanpa keputusan Owner. Simpan hasil yang melampaui batas kanal dan laporkan kendalanya. |
+| FT01 · T03, R01.3, R03.4 | Uji chat terkunci, chat siap dengan hasil lama tertunda, dan hasil yang datang setelah jawaban baru. Uji [sendChatAction](https://core.telegram.org/bots/api#sendchataction) pada chat asal: perbarui `typing` hanya selama menunggu jawaban teks aktif. Hentikan pembaruan saat chat siap, menunggu Owner, gagal atau hanya tugas latar tersisa. Gangguan indikator tidak boleh mengubah penerimaan pesan. |
+| FT02 · T01–T02 | Buktikan asal chat, dukungan topik, navigasi, judul otomatis dan penautan tanpa impor riwayat. |
+| FT03 · T05 | Uji format dan transfer privat per kanal, file tetap ada setelah pengiriman dan restart, serta pengambilan lewat desktop untuk hasil Owner yang terlalu besar. |
 | FT04 · T04 | Buktikan kontrol asli dapat dipakai dari Telegram. Laporkan selisih jika platform tidak mendukungnya; mengirim label sebagai teks bukan pengganti. |
 | FT05 · H01–H02 | Uji transfer privat, pembatalan dan notifikasi per tugas. Mekanisme callback dan kemungkinan pengelompokan belum ditetapkan; jangan menunda pertanyaan. Sesi pengganti bukan bukti sesi asal berlanjut. Jangan mengalihkan hasil. |
 | FT06–FT08 · H03, R01–R04 | Ukur kelayakan akun, kapasitas, jeda, sinyal akhir dan pemulihan per profil. Jangan menetapkan angka paralelisme atau menjanjikan operasi tanpa intervensi pascareboot sebelum diuji. |

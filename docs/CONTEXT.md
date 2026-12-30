@@ -10,9 +10,9 @@ Saat Owner meminta rencana, gunakan satu bagian untuk fitur pilihan: hasil, bata
 
 [Chat teks lewat Telegram](../BRIDGEMUSE.md#ft01) · [Peta persyaratan](PRD.md#peta-persyaratan) · **0/3 alur diterima**. Rancangan di bawah berasal dari rencana awal chat teks. Belum ada mandat untuk memulai development FT01.
 
-**Hasil:** Teks Owner di General bot privat → main chat Muse → pesan Muse kembali ke General yang sama. Satu Owner, satu bot, profil `01`, satu jendela, satu tab, satu permintaan aktif. Tidak mensyaratkan topik, media, tombol, MCP, banyak akun atau pekerjaan paralel.
+**Hasil:** Teks Owner di General bot privat → main chat Muse → pesan Muse kembali ke General yang sama. Satu Owner, satu bot, profil `01`, satu jendela, satu tab, satu pengiriman pada satu waktu. Tidak mensyaratkan topik, media, tombol, MCP, banyak akun atau pekerjaan paralel.
 
-**Masih terbuka:** [FT01 · Pesan saat sibuk](../BRIDGEMUSE.md#hal-yang-masih-terbuka). Pemberitahuan sibuk wajib; antre otomatis atau kirim ulang oleh Owner belum dipilih. Jangan menetapkan salah satunya lewat kode atau tes. Ketentuan ini tidak mengubah pemulihan aksi yang hasilnya belum pasti.
+**FT01 · Ketersediaan chat:** Ikuti [kartu Owner](../BRIDGEMUSE.md#ft01) dan R01.3. Chat yang menolak pesan baru tidak sama dengan tugas latar yang belum selesai. [Riset video](../research/spikes/004-media/README.md) mencatat `Stop task` setelah `Stop` hilang, bukan bukti kapan chat yang sama menerima pesan baru. Validasi lewat alur teks; tidak perlu membangun transfer video atau pengatur banyak chat untuk FT01.
 
 | Alur | Hasil yang perlu dibuktikan | Status |
 |---|---|---|
@@ -30,7 +30,13 @@ Acuan: P01–P03 sesuai satu profil, T01.1 bagian General, T03 bagian teks, R02 
 
 ### VS2 · Uji kelanjutan
 
-Uji pertanyaan lanjutan yang bergantung pada jawaban pertama. Bandingkan bahasa, baris, pesan panjang, pesan terpisah, koreksi di tengah teks dan balasan yang terpetakan. Bedakan pengiriman ulang update yang sama dari dua pesan identik yang sengaja dikirim. Saat sibuk, uji pemberitahuan dan batas satu permintaan aktif; lengkapi skenario kedua setelah keputusan Owner. Acuan: T03, R01.3, R03.4.
+Uji pertanyaan lanjutan yang bergantung pada jawaban pertama. Bandingkan bahasa, baris, pesan panjang, pesan terpisah, koreksi di tengah teks dan balasan yang terpetakan. Bedakan pengiriman ulang update yang sama dari dua pesan identik yang sengaja dikirim.
+
+- Saat balasan teks sedang disiapkan, uji indikator `typing` sementara di chat asal, bukan pesan teks buatan. Jangan gunakan indikator untuk menentukan boleh tidaknya mengirim.
+- Saat chat benar-benar sibuk, pastikan pesan baru ditolak sebelum dikirim, ada pemberitahuan dan tidak ada kiriman otomatis setelah chat siap. Kiriman ulang oleh Owner saat siap masuk sekali.
+- Saat Muse menerima input meski tugas lama masih berjalan, kirim pesan baru. Pastikan hasil yang datang terlambat tidak tertukar. Jika belum dapat diamati, catat sebagai belum terbukti, bukan mengasumsikan semua pekerjaan berat didelegasikan.
+
+Acuan: T03, R01.3, R02.1, R03.3–R03.4.
 
 ### VS3 · Uji pemulihan
 

@@ -15,7 +15,7 @@ Agent Hermes          ↔  BridgeMuse  ↔  Chat khusus Agent Hermes di Muse
 
 - **Privat.** Bot hanya untuk Owner, bukan grup atau pengirim lain. Agent Hermes hanya bisa membuka chat dan file miliknya. Pekerjaan Agent Hermes tidak muncul di bot Owner.
 - **Tepat tujuan.** Hasil kembali ke asal permintaan, bukan chat terakhir. Jika tujuan meragukan, pengiriman ditahan dan kendala dilaporkan.
-- **Tidak terkirim ganda.** Jika koneksi putus saat mengirim, periksa dulu apakah pesan sudah masuk. Dua pesan identik yang sengaja dikirim terpisah tetap dua permintaan.
+- **Tidak terkirim ganda.** Jika koneksi putus saat mengirim, periksa dulu apakah pesan sudah masuk. Dua pesan identik yang dikirim terpisah bukan duplikat.
 - **Login manual.** Owner login saat profil dijeda. BridgeMuse tidak meminta sandi atau menimpa draf. Lanjut hanya jika profil tepat, Muse terkonfirmasi login dan kolom pesan siap.
 
 **Saat ini:** Pembukaan profil `01` dan kesiapan Muse sudah diuji. Chat dua arah lewat Telegram belum tersedia. Katalog berikut menjelaskan hasil yang diinginkan, bukan daftar fitur yang sudah dirilis.
@@ -56,15 +56,18 @@ Baca **Contoh** untuk membayangkan pemakaian dan **Selesai jika** untuk menilai 
 - Kirim teks lewat General, ruang utama bot. BridgeMuse mempertahankan bahasa, baris dan urutan tanpa menerjemahkan atau menulis ulang. Balasan tetap terhubung ke pesan asal jika pasangannya diketahui.
 - Terima setiap pesan Muse, termasuk kabar perkembangan di chat. Dua pesan tetap dua. Jika satu pesan disunting, salinannya ikut berubah tanpa menumpuk versi lama.
 - Tutup Telegram lalu kembali untuk membaca jawaban utuh, termasuk teks panjang, dan melanjutkan pembahasan.
-- Bedakan pesan Muse dari pemberitahuan layanan tentang bot sibuk, login atau kiriman yang belum pasti.
+- Lihat indikator **“sedang mengetik”** di Telegram saat Muse menyiapkan balasan teks. Status ini sementara. Hilangnya indikator bukan bukti semua tugas selesai.
 
-**Cara kerja:** General selalu menuju chat utama Muse. BridgeMuse tidak menyalin aktivitas internal Muse, membuat ringkasan sendiri atau menambahkan pesan “selesai”.
+**Cara kerja:** General selalu menuju chat utama Muse. Kabar seperti “Generate video” diteruskan jika Muse mengirimnya sebagai pesan, bukan jika hanya berupa label aktivitas. Pemberitahuan layanan dibedakan dari ucapan Muse.
 
 > **Contoh** · Pagi hari, Owner menulis “Beri tiga ide usaha rumahan.” Besoknya, Owner bertanya “Berapa modal untuk ide kedua?” Pertanyaan itu masuk ke percakapan yang sama, meski BridgeMuse sempat dimulai ulang.
 
-**Batasan:** Satu permintaan aktif pada FT01. Saat sibuk, bot memberi tahu Owner tanpa memulai tugas kedua. [Perlakuan pesan berikutnya masih terbuka.](#hal-yang-masih-terbuka)
+**Batasan:** Saat Owner mengirim pesan berikutnya, yang menentukan adalah kesiapan chat, bukan jumlah tugas yang belum selesai.
 
-**Selesai jika:** Jawaban utuh dan berurutan. Owner bisa melanjutkan chat setelah aplikasi dimulai ulang tanpa menerima jawaban lama sebagai jawaban baru.
+- **Chat belum bisa menerima pesan:** bot memberi tahu, “Muse masih sibuk. Pesan ini belum dikirim. Silakan kirim lagi nanti.” Pesan tidak masuk antrean dan tidak dikirim otomatis setelah chat siap.
+- **Chat sudah bisa menerima pesan:** Owner bisa melanjutkan obrolan meski tugas sebelumnya masih berjalan di latar belakang. Contohnya, saat Muse membuat video, Owner bisa menanyakan hal lain. Hasil video tetap terkait dengan permintaan awal (FT03).
+
+**Selesai jika:** Jawaban utuh dan berurutan. Pesan yang ditolak tidak terkirim belakangan. Setelah aplikasi dimulai ulang, Owner bisa melanjutkan chat tanpa menerima ulang jawaban lama.
 
 **Perlu:** Satu bot privat khusus Owner dan profil `01` yang sudah login ke Muse.
 
@@ -80,10 +83,10 @@ Baca **Contoh** untuk membayangkan pemakaian dan **Selesai jika** untuk menilai 
 
 - Buat topik sendiri atau ketik `/new`. Topik kosong tidak membuat chat di Muse. Chat baru dibuat saat kiriman pertama siap, termasuk jika berupa lampiran setelah FT03 tersedia.
 - Buka lagi topik untuk melanjutkan chat. `/main` kembali ke General tanpa memutus hubungan topik lain. Perintah navigasi tidak dikirim ke Muse sebagai pesan.
-- Gunakan `/chats` untuk membuka chat pribadi di akun bot ini. Pakai topik yang sudah ada atau tautkan topik baru tanpa menggandakan chat Muse.
+- Gunakan `/chats` untuk membuka chat pribadi di akun bot ini. Jika chat lama baru ditautkan, Telegram hanya menampilkan **pesan baru sejak penautan**. Riwayat dan konteks di Muse tetap utuh.
 - Beri nama topik sendiri. Judul otomatis dari Muse hanya boleh menggantikan judul sementara buatan BridgeMuse.
 
-**Cara kerja:** General tetap menuju chat utama. Setiap topik lain yang sudah dipakai terhubung ke satu chat tersendiri di Muse. Semuanya memakai satu tab browser secara bergantian.
+**Cara kerja:** General tetap menuju chat utama. `/chats` membuka topik yang sudah ada atau menautkan topik baru tanpa menggandakan chat Muse. Setiap topik yang dipakai punya chat sendiri. Semua memakai satu tab bergantian.
 
 > **Contoh** · Owner membahas modal di topik **Bisnis** dan desain dapur di **Rumah**. Saat Owner kembali ke **Bisnis** dan menulis “Tambahkan biaya sewa”, pesan itu masuk ke pembahasan modal.
 
@@ -106,15 +109,16 @@ Baca **Contoh** untuk membayangkan pemakaian dan **Selesai jika** untuk menilai 
 - Kirim satu atau beberapa lampiran yang didukung, dengan atau tanpa instruksi. Keterangan dan urutannya tetap terjaga.
 - Minta Muse mengolah dokumen, membuat gambar atau melanjutkan gambar menjadi video dalam chat yang sama, sesuai kemampuan Muse.
 - Terima hasil yang muncul setelah teks. Di Telegram, foto tampil sebagai foto, video yang didukung bisa diputar, dan dokumen bisa diunduh. Pratinjau saja belum dianggap berhasil.
-- Ketahui lampiran mana yang masih diproses atau gagal. Hasil yang sudah berhasil tidak dibuat ulang. Agent Hermes dapat membuka file miliknya, bukan milik pihak lain, meski nama filenya sama.
+- Ketahui lampiran mana yang masih diproses atau gagal. Hasil yang sudah berhasil tidak dibuat ulang. Agent Hermes hanya bisa membuka file miliknya, meski nama filenya sama.
+- Jika file hasil untuk Owner terlalu besar untuk Telegram, bot memberi tahu **nama dan lokasi file di VPS**. Owner bisa mengambil file asli lewat desktop VPS tanpa tautan publik.
 
 **Cara kerja:** BridgeMuse menunggu semua bahan siap sebelum mengirim permintaan. Hasil asli disimpan secara privat. BridgeMuse memeriksa setiap file dan tidak meneruskan file rusak. Nama file yang sama tidak membuat hasil saling menimpa.
 
 > **Contoh** · Owner mengirim dua foto kemasan dengan pesan “Bandingkan keduanya dan buat laporan.” Jika Muse menghasilkan PDF, Owner bisa mengunduhnya di chat yang sama. Jika foto kedua gagal diunggah, permintaan tidak diteruskan setengah lengkap.
 
-**Batasan:** Hasil yang ditolak tetap tersimpan, bukan diubah formatnya diam-diam atau dibagikan lewat tautan publik. Telegram bisa mengompres foto. Kualitas dan jenis kreasi bergantung pada Muse.
+**Batasan:** Salinan file di VPS tetap tersimpan sampai Owner menghapusnya secara manual. Tidak ada penghapusan otomatis, jadi pemakaian ruang bisa terus bertambah. Telegram bisa mengompres foto. BridgeMuse tidak diam-diam mengganti format. Kualitas hasil bergantung pada Muse.
 
-**Selesai jika:** Penerima yang berhak bisa membuka hasil dari tugasnya sendiri. Jika satu lampiran gagal, hasil lain tidak hilang dan paket tidak dinyatakan lengkap.
+**Selesai jika:** Penerima yang berhak bisa membuka hasil tugasnya. File terlalu besar bisa ditemukan di VPS dan tidak ditandai terkirim lewat Telegram. Jika satu lampiran gagal, hasil lain tidak hilang dan paket tidak dinyatakan lengkap.
 
 **Perlu:** FT01 untuk Telegram dan FT02 jika memakai topik. Kemampuan file yang sama dipakai di FT05 tanpa bot Telegram.
 
@@ -226,7 +230,7 @@ Baca **Contoh** untuk membayangkan pemakaian dan **Selesai jika** untuk menilai 
 
 > **Contoh** · Agent Hermes menunggu riset dari Muse. Owner meminta ringkasan di General. Jika ringkasan siap lebih dulu, Owner bisa menerimanya tanpa menunggu riset. Hasil riset tetap kembali ke Agent Hermes.
 
-**Batasan:** Pesan di chat yang sama tetap diproses berurutan. Menunggu klarifikasi di satu chat tidak menghentikan chat lain. Kapasitas bergantung pada Muse; pemeriksaan bergiliran tidak menjamin setiap hasil langsung terdeteksi.
+**Batasan:** Pengiriman dalam satu chat tetap bergiliran. Tugas latar belakang tidak mengunci chat yang sudah siap menerima pesan. Menunggu klarifikasi di satu chat tidak menghentikan chat lain. Kapasitas dan jeda deteksi bergantung pada Muse.
 
 **Selesai jika:** Hasil yang selesai tidak berurutan tetap sampai ke peminta masing-masing, tanpa ada tugas lain yang luput dipantau.
 
@@ -248,7 +252,7 @@ Baca **Contoh** untuk membayangkan pemakaian dan **Selesai jika** untuk menilai 
 
 **Cara kerja:** Koneksi putus tidak berarti browser berhenti. Pulihkan tab hanya jika benar-benar hilang. Buka kembali browser milik BridgeMuse hanya jika prosesnya berhenti dan profilnya bebas. Jangan ambil alih jendela lain atau tutup draf Owner.
 
-> **Contoh** · Muse sudah membuat laporan, tetapi Telegram menolak PDF-nya. Setelah kendala teratasi, BridgeMuse mengirim PDF yang tersimpan, bukan meminta Muse membuat ulang laporan.
+> **Contoh** · Pengiriman laporan gagal karena gangguan Telegram yang sudah terkonfirmasi. Setelah pulih, BridgeMuse mengirim PDF yang tersimpan, bukan meminta Muse membuat laporan baru. Jika PDF terlalu besar, gunakan cara pengambilan di FT03.
 
 **Batasan:** Kirim ulang dari hasil tersimpan hanya jika pengiriman sebelumnya dipastikan gagal. Jika tanda terima hilang, tombol berubah atau tujuan meragukan, periksa dulu. Bila tetap tidak jelas, tahan tindakan dan laporkan kendala tanpa membocorkan data pribadi.
 
@@ -260,15 +264,10 @@ Baca **Contoh** untuk membayangkan pemakaian dan **Selesai jika** untuk menilai 
 
 ## Hal yang masih terbuka
 
-**Keputusan Owner yang belum dibuat**
+**Yang perlu dibuktikan saat integrasi, bukan pertanyaan untuk Owner:**
 
-- **FT01 · Pesan saat sibuk.** Setelah pemberitahuan, apakah pesan kedua disimpan untuk diproses berurutan atau perlu dikirim lagi oleh Owner? Ini berbeda dari antrean tugas Agent Hermes di FT06.
-- **FT02 · Riwayat lama.** Seberapa banyak pesan lama yang ditampilkan saat menautkan chat? Belum ada persetujuan untuk menyalin seluruh riwayat.
-- **FT03 · Penyimpanan.** Belum ada masa simpan atau izin menghapus file otomatis. Hasil yang terlalu besar tetap disimpan secara privat. Cara pengiriman alternatif perlu persetujuan Owner.
-
-**Hal yang harus dibuktikan saat fitur terkait dikerjakan**
-
-- **FT01–FT04:** Deteksi login yang berubah tanpa memuat ulang halaman, dukungan topik dan judul bot pribadi, tombol serta format media yang benar-benar bisa digunakan. BridgeMuse tidak menjanjikan semua jenis pembuatan atau penyuntingan video.
+- **FT01:** Kapan chat siap menerima pesan lagi saat tugas lain masih berjalan? Pastikan balasan dan hasil yang datang belakangan tidak tertukar. Uji juga indikator mengetik dan perubahan status login tanpa memuat ulang halaman.
+- **FT02–FT04:** Dukungan topik dan judul bot pribadi, tombol serta format media yang benar-benar bisa digunakan. BridgeMuse tidak menjanjikan semua jenis pembuatan atau penyuntingan video.
 - **FT05:** Pemberitahuan otomatis tidak sama dengan sesi Agent Hermes yang otomatis aktif kembali. Kelanjutan sesi asal, transfer file privat dan dukungan pembatalan perlu diuji. Sesi baru tidak dihitung sebagai kelanjutan sesi lama.
 - **FT07–FT08:** Jumlah tugas serentak, waktu sampai hasil terdeteksi dan langkah manual setelah server dimulai ulang belum diketahui. Pesan “tugas sudah didelegasikan” atau jeda mengetik bukan bukti tugas selesai.
 
