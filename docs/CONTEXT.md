@@ -4,6 +4,8 @@
 
 **Titik awal:** M1 dan Tahap A ada di `main` (`597b7b1`). Pembukaan profil `01`, kesiapan Muse dan penutupan normal sudah diuji. Alur Telegram ↔ Muse belum terbukti di aplikasi. [Riwayat teknis](HISTORY.md) · [Aturan kerja](../AGENTS.md)
 
+**Katalog R30:** Satu kode tetap untuk satu kemampuan pengguna, tanpa subfitur. Perubahan prioritas tidak mengubah kode. Gunakan [peta penerimaan](PRD.md#peta-persyaratan) untuk membedakan hasil mandiri dan uji gabungan, serta [pemetaan lama ke baru](HISTORY.md#keputusan-produk) saat membaca catatan sebelum R30. Arsitektur R29 tetap berlaku.
+
 **Perapian sebelum development fitur:** fondasi tetap di tempatnya. Tes SQLite/recovery dan lock CLI tidak lagi bergantung pada `storage/` atau launcher aktif; SQL, API store dan aturan klaim tidak berubah. Node 24.24.0: typecheck dan 154 tes lokal lulus, tanpa browser atau integrasi nyata. Saat alur chat diimplementasikan, cocokkan guard tugas terdahulu pada `claimAction` dengan R01.3: pekerjaan latar tidak boleh menghalangi chat yang masih menerima pesan. [Catatan perapian](HISTORY.md#perapian-repository-sebelum-development-fitur).
 
 Saat Owner meminta rencana, gunakan satu bagian untuk fitur pilihan: hasil, batas, ketergantungan yang belum tersedia, urutan alur dan bukti penerimaan. Bedakan rancangan, persetujuan dan mandat eksekusi.
@@ -38,7 +40,7 @@ Gunakan satu aturan untuk semua kanal yang membutuhkannya. Misalnya, Telegram da
 
 ## FT01 · Bahan rencana, belum untuk dieksekusi
 
-[Chat teks lewat Telegram](../BRIDGEMUSE.md#ft01) · [Peta persyaratan](PRD.md#peta-persyaratan) · **0/3 alur diterima**. Rancangan di bawah berasal dari rencana awal chat teks. Belum ada mandat untuk memulai development FT01.
+[Chat Telegram](../BRIDGEMUSE.md#ft01) · [Peta persyaratan](PRD.md#peta-persyaratan) · **0/3 alur diterima**. Rancangan di bawah berasal dari rencana awal chat teks. Belum ada mandat untuk memulai development FT01.
 
 **Hasil:** Teks Owner di General bot privat → main chat Muse → pesan Muse kembali ke General yang sama. Satu Owner, satu bot, profil `01`, satu jendela, satu tab, satu pengiriman pada satu waktu. Tidak mensyaratkan topik, media, tombol, MCP, banyak akun atau pekerjaan paralel.
 
