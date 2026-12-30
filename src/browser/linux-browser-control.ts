@@ -8,7 +8,7 @@ import type { StartupPicker, WindowTarget } from './local-browser-inventory.ts';
 import {
   linuxDirectoryStatus, linuxWindowsForPid, resolveXauthority,
 } from './linux-browser-evidence.ts';
-import { launchLinuxBrowserProcess } from './linux-browser-process.ts';
+import { launchLinuxBrowserProcess, LINUX_STARTUP_TIMEOUT_MS } from './linux-browser-process.ts';
 import { isMusePage, isSameProfilePageUrl, LOCAL_BROWSER_LOCATION } from './local-browser-platform.ts';
 import type { LocalBrowserOptions, WorkspaceStage } from './local-browser-platform.ts';
 import { createOneBrowserSdkAdapter } from './one-browser-sdk.ts';
@@ -49,7 +49,8 @@ export function linuxBrowserLaunchOptions(desktop: TrustedXfceEnvironment): Laun
   return {
     executablePath: '/usr/bin/onebrowser-browser-stable', headless: false, defaultViewport: null,
     waitForInitialPage: false, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
-    timeout: 15_000, protocolTimeout: 5_000,
+    // The pinned SDK allows 30 s to resolve the one profile window. Do not abandon CDP after 5 s.
+    timeout: LINUX_STARTUP_TIMEOUT_MS, protocolTimeout: 30_000,
     env: { DISPLAY, HOME, XAUTHORITY, XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS },
     ignoreDefaultArgs: [...IGNORED_DEFAULT_ARGS],
     args: ['--remote-debugging-port=0', `--user-data-dir=${LOCAL_BROWSER_LOCATION.xdgDataDir}`,

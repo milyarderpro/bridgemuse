@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import fs, { mkdirSync, mkdtempDisposableSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
+import { PassThrough } from 'node:stream';
+import { readLoopbackEndpoint } from '../../src/browser/linux-browser-process.ts';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
@@ -151,6 +153,27 @@ test('startup stages distinguish a failed SDK check from unsafe picker inventory
     }, async () => {}), failsAuth ? details : /Unexpected browser startup inventory/);
     assert.deepEqual(stages, failsAuth ? ['startup-sdk-auth'] : ['startup-sdk-auth', 'startup-inventory']);
   }
+});
+
+test('a cold start can prove its own endpoint beyond 15 seconds, but never after the deadline', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const input = new PassThrough();
+  const desktop = authorityFixture(context);
+  writeFileSync(join(desktop.HOME, '.Xauthority'), '', { mode: 0o600 });
+  const options = linuxBrowserLaunchOptions(desktop);
+  assert.equal(options.timeout, 60_000);
+  assert.equal(options.protocolTimeout, 30_000);
+  const endpoint = readLoopbackEndpoint(input, options.timeout);
+  input.write('DevTools listening on ws://example.invalid:5555/devtools/browser/abc-def\n');
+  context.mock.timers.tick(38_000);
+  input.write('DevTools listening on ws://127.0.0.1:5555/devtools/browser/abc-def\n');
+  assert.equal(await endpoint, 'ws://127.0.0.1:5555/devtools/browser/abc-def');
+  input.end();
+  const late = new PassThrough();
+  const expired = readLoopbackEndpoint(late, options.timeout);
+  context.mock.timers.tick(60_000);
+  late.end('DevTools listening on ws://127.0.0.1:5555/devtools/browser/abc-def\n');
+  assert.equal(await expired, undefined);
 });
 
 test('fixed Xfce launch preserves a valid explicit XAUTHORITY and allowlists the environment', (context) => {

@@ -7,6 +7,9 @@ import type { Browser, LaunchOptions } from 'puppeteer-core';
 import { linuxChildStartTime, linuxDirectoryStatus, ownsSingletonLock } from './linux-browser-evidence.ts';
 import type { WorkspaceStage } from './local-browser-platform.ts';
 
+// Cold Xfce starts may take over 30 s to advertise DevTools. Do not open a second process.
+export const LINUX_STARTUP_TIMEOUT_MS = 60_000;
+
 export async function launchLinuxBrowserProcess(options: LaunchOptions & { executablePath: string }, onExit: () => void,
   reportStage?: (stage: WorkspaceStage) => void) {
   const ignored = options.ignoreDefaultArgs;
@@ -39,7 +42,7 @@ export async function launchLinuxBrowserProcess(options: LaunchOptions & { execu
     startTime = pid === undefined ? undefined : linuxChildStartTime(pid);
     if (!pid || !startTime) throw new Error('Launched browser child identity is unproven');
     reportStage?.('startup-stderr-endpoint');
-    const endpoint = await readLoopbackEndpoint(child.stderr);
+    const endpoint = await readLoopbackEndpoint(child.stderr, options.timeout);
     if (!endpoint) throw new Error('Launched browser did not prove its stderr endpoint');
     reportStage?.('startup-singleton-lock');
     if (ownership() !== 'owned') throw new Error('Launched browser did not prove its SingletonLock');
@@ -57,9 +60,9 @@ export async function launchLinuxBrowserProcess(options: LaunchOptions & { execu
   }
 }
 
-async function readLoopbackEndpoint(stderr: NodeJS.ReadableStream): Promise<string | undefined> {
+export async function readLoopbackEndpoint(stderr: NodeJS.ReadableStream, timeoutMs = LINUX_STARTUP_TIMEOUT_MS): Promise<string | undefined> {
   const lines = createInterface({ input: stderr });
-  const deadline = setTimeout(() => lines.close(), 15_000);
+  const deadline = setTimeout(() => lines.close(), timeoutMs);
   try {
     for await (const line of lines) {
       const endpoint = /^DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[\da-f-]+)$/u.exec(line)?.[1];
