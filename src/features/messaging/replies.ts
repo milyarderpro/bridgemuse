@@ -1,53 +1,50 @@
-import { randomUUID } from 'node:crypto';
-import type { Task } from '../../database/tasks.ts';
-import type { ChatMessage, ChatSnapshot, MainChat } from '../../muse/main-chat.ts';
+import type { ChatMessage, ChatSnapshot } from '../../muse/main-chat.ts';
+import type { ChatObserver } from '../../muse/managed-chat.ts';
 import { newMessages, type PromptContext } from './prompt.ts';
+import { DeliveryCoolingDown, deliverStoredReply, type DeliverText } from './text-delivery.ts';
 
-export type DeliverText = (destination: Task['destination'], text: string) => Promise<string>;
-
-async function deliverReply(context: PromptContext, message: ChatMessage, position: number, send: DeliverText) {
+export async function mirrorMessage(context: PromptContext, message: ChatMessage, position: number, send: DeliverText) {
   const { store, principal, task } = context;
-  const taskId = task.taskId;
-  const saved = store.saveMessage(principal, { taskId, museMessageId: message.id, role: 'muse',
-    position, version: 1, content: message.text });
-  const delivery = store.prepareDelivery(principal, { deliveryId: randomUUID(), taskId,
-    source: { kind: 'message', museMessageId: saved.museMessageId }, version: saved.version, part: 0 });
-  const claim = store.claimAction(principal, { kind: 'delivery', deliveryId: delivery.deliveryId }, randomUUID());
-  if (!claim.won) {
-    if (claim.action.status === 'confirmed') return;
-    throw new Error('Earlier delivery unresolved');
-  }
-  const { action, claimToken } = claim;
-  let telegramId: string;
-  try {
-    telegramId = await send(action.destination, saved.content);
-  } catch {
-    store.recordOutcome(principal, action.actionId, claimToken, 'uncertain');
-    throw new Error('Delivery unconfirmed');
-  }
-  store.recordOutcome(principal, action.actionId, claimToken, 'confirmed', telegramId);
+  const prior = store.listMessages(principal, task.taskId).findLast(row => row.museMessageId === message.id);
+  if (prior && (prior.position !== position || prior.role !== 'muse')) throw new Error('Reply position changed');
+  if (context.signal.aborted) return;
+  const saved = prior?.content === message.text ? prior : store.saveMessage(principal, {
+    taskId: task.taskId, museMessageId: message.id, role: 'muse', position,
+    version: (prior?.version ?? 0) + 1, content: message.text,
+  });
+  if (saved.position !== position || saved.role !== 'muse') throw new Error('Reply position changed');
+  await deliverStoredReply(context, saved, send);
 }
 
 export async function mirrorReplies(context: PromptContext, accepted: {
-  chat: MainChat; snapshot: ChatSnapshot; outgoing: ChatMessage;
+  chat: ChatObserver; snapshot: ChatSnapshot; outgoing: ChatMessage;
+  baseline: Parameters<typeof newMessages>[0];
 }, send: DeliverText): Promise<void> {
   const { chat, outgoing } = accepted;
+  const baseline = accepted.baseline;
   let snapshot = accepted.snapshot;
-  const knownTurns = new Set(chat.baseline.messages.map(row => row.turn));
-  const mirrored: ChatMessage[] = [];
+  const knownTurns = new Set(baseline.messages.map(row => row.turn));
+  const mirrored = new Map<string, string | undefined>(context.store.listMessages(context.principal, context.task.taskId)
+    .filter(row => row.role === 'muse').map(row => [row.museMessageId, undefined]));
   while (!context.signal.aborted) {
-    const [request, ...following] = newMessages(chat.baseline, snapshot);
+    const [request, ...following] = newMessages(baseline, snapshot);
     if (request?.id !== outgoing.id || request.role !== 'user' || request.turn !== outgoing.turn ||
         request.text !== outgoing.text || following.some(row => row.role !== 'assistant' ||
           (row.turn !== request.turn && !knownTurns.has(row.turn)))) throw new Error('Turn changed');
     const replies = following.filter(row => row.turn === request.turn);
-    if (mirrored.some((prior, index) => replies[index]?.id !== prior.id || replies[index].text !== prior.text)) {
-      throw new Error('Reply order or version changed');
-    }
-    for (const reply of replies.slice(mirrored.length)) {
-      if (!reply.text.trim() || context.signal.aborted) break;
-      await deliverReply(context, reply, mirrored.length + 1, send);
-      mirrored.push(reply);
+    if ([...mirrored.keys()].some((id, index) => replies[index]?.id !== id)) throw new Error('Reply order changed');
+    for (const [index, reply] of replies.entries()) {
+      if (context.signal.aborted || (!reply.text.trim() && !mirrored.has(reply.id))) break;
+      if (mirrored.get(reply.id) === reply.text) continue;
+      try {
+        await mirrorMessage(context, reply, index + 1, send);
+      } catch (error) {
+        if (!(error instanceof DeliveryCoolingDown)) throw error;
+        // Inspect the turn again before retrying: Muse can supersede this part during cooldown.
+        mirrored.set(reply.id, undefined);
+        break;
+      }
+      mirrored.set(reply.id, reply.text);
     }
     // VS1 has no proven completion signal. A DOM mutation only triggers another authorized read.
     if (context.signal.aborted) return;

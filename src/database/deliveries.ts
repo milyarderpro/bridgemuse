@@ -8,12 +8,16 @@ import { conflict, denied, integer, requireId, requireInteger, text, transaction
 type Notification = { kind: 'notification'; event: 'ready' | 'failed' }
   | { kind: 'notification'; event: 'question'; museMessageId: string };
 
+export type TelegramTextPart = { kind: 'send'; text: string } | { kind: 'edit'; messageId: string; text: string }
+  | { kind: 'delete'; messageId: string };
+
 interface DeliveryInput {
   deliveryId: string;
   taskId: string;
   source: { kind: 'file'; fileId: string } | { kind: 'message'; museMessageId: string } | Notification;
   version: number;
   part: number;
+  telegramTextPart?: TelegramTextPart;
 }
 
 interface Delivery extends DeliveryInput {
@@ -35,8 +39,24 @@ function readDelivery(row: Row, task: Task): Delivery {
   return {
     deliveryId: text(row, 'delivery_id'), taskId: task.taskId, destination: task.destination, status,
     version: integer(row, 'version'), part: integer(row, 'part'),
-    source: readSource(row),
+    source: readSource(row), ...(row.telegram_text_part === null ? {} : {
+      telegramTextPart: parseTextPart(JSON.parse(text(row, 'telegram_text_part'))),
+    }),
   };
+}
+
+function parseTextPart(input: unknown): TelegramTextPart {
+  if (!input || typeof input !== 'object' || !('kind' in input)) conflict();
+  if (input.kind === 'send' && 'text' in input && typeof input.text === 'string' && input.text.trim()) {
+    return { kind: 'send', text: input.text };
+  }
+  if (!('messageId' in input) || typeof input.messageId !== 'string' || !/^[1-9]\d*$/u.test(input.messageId) ||
+      !Number.isSafeInteger(Number(input.messageId))) conflict();
+  if (input.kind === 'delete') return { kind: 'delete', messageId: input.messageId };
+  if (input.kind === 'edit' && 'text' in input && typeof input.text === 'string' && input.text.trim()) {
+    return { kind: 'edit', messageId: input.messageId, text: input.text };
+  }
+  return conflict();
 }
 
 function validateNotification(database: DatabaseSync, task: Task, input: DeliveryInput, source: Notification): void {
@@ -69,12 +89,15 @@ export function deliveryRecords(database: DatabaseSync, records: ReturnType<type
   }
 
   function prepareDelivery(principal: Principal, input: DeliveryInput): Delivery {
-    const { deliveryId, taskId, source, version, part } = input;
+    const { deliveryId, taskId, source, version, part, telegramTextPart } = input;
     requireId(deliveryId);
     requireInteger(version, 1);
     requireInteger(part, 0);
     return transaction(database, () => {
       const task = records.getTask(principal, taskId);
+      if (telegramTextPart && (task.destination.kind !== 'telegram' || task.destination.location.kind !== 'main' ||
+          source.kind !== 'message')) conflict();
+      const encodedPart = telegramTextPart ? JSON.stringify(parseTextPart(telegramTextPart)) : null;
       let fileId: string | null = null;
       let messageId: string | null = null;
       let event: Notification['event'] | null = null;
@@ -95,16 +118,20 @@ export function deliveryRecords(database: DatabaseSync, records: ReturnType<type
         } else if (source.event !== 'ready' && source.event !== 'failed') conflict();
         event = source.event;
       } else conflict();
-      const row = database.prepare(`SELECT delivery_id FROM deliveries
+      const row = database.prepare(`SELECT delivery_id, telegram_text_part FROM deliveries
         WHERE task_id = ? AND file_id IS ? AND muse_message_id IS ? AND notification_event IS ? AND version = ? AND part = ?`)
         .get(taskId, fileId, messageId, event, version, part);
       const byId = database.prepare('SELECT 1 FROM deliveries WHERE delivery_id = ?').get(deliveryId);
       if (byId && row?.delivery_id !== deliveryId) conflict();
-      if (row) return getDelivery(principal, text(row, 'delivery_id'));
+      if (row) {
+        if (row.telegram_text_part !== encodedPart) conflict();
+        return getDelivery(principal, text(row, 'delivery_id'));
+      }
       // Only new notifications require an active event. Execution checks freshness separately.
       if (source.kind === 'notification') validateNotification(database, task, input, source);
-      database.prepare(`INSERT INTO deliveries (delivery_id, task_id, file_id, muse_message_id, notification_event, version, part)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(deliveryId, taskId, fileId, messageId, event, version, part);
+      database.prepare(`INSERT INTO deliveries
+        (delivery_id, task_id, file_id, muse_message_id, notification_event, version, part, telegram_text_part)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(deliveryId, taskId, fileId, messageId, event, version, part, encodedPart);
       return getDelivery(principal, deliveryId);
     });
   }

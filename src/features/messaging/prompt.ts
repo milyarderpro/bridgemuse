@@ -14,7 +14,7 @@ export interface PromptContext {
 }
 
 /** Require an append to the observed history, never just a matching last line. */
-export function newMessages(baseline: ChatSnapshot, snapshot: ChatSnapshot): ChatMessage[] {
+export function newMessages(baseline: { messages: Pick<ChatMessage, 'id' | 'turn' | 'role'>[] }, snapshot: ChatSnapshot): ChatMessage[] {
   if (baseline.messages.some((previous, index) => {
     const current = snapshot.messages[index];
     return current?.id !== previous.id || current.turn !== previous.turn || current.role !== previous.role;
@@ -57,7 +57,7 @@ export async function submitPrompt(context: PromptContext, muse: ManagedChat) {
       store.recordTaskCheckpoint(principal, taskId, { expectedRevision: prepared.checkpointRevision,
         checkpoint: JSON.stringify({ history, outgoingId: outgoing.id, turn: outgoing.turn }), problemCode: null });
       store.recordOutcome(principal, action.actionId, claimToken, 'confirmed', outgoing.id);
-      return { chat, snapshot, outgoing };
+      return { chat, baseline, snapshot, outgoing };
     }
   } catch {
     // Neither a control error nor a lost click response rules out acceptance.

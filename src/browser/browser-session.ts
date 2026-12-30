@@ -87,6 +87,10 @@ export class BrowserSession<Page> {
     return this.requestReadiness(profileId);
   }
 
+  ensureExistingReady(profileId: string): Promise<ReadyResult<Page>> {
+    return this.requestReadiness(profileId, {});
+  }
+
   /** Recovery must recheck the same page without reopening or switching workspaces. */
   recheckReadyPage(page: ProfilePage<Page>): Promise<ReadyResult<Page>> {
     return this.requestReadiness(page.profileId, { page });

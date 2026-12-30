@@ -54,12 +54,14 @@ export async function runApp(signal: AbortSignal, {
       const path = fileURLToPath(new URL('../storage/private/bridge.sqlite', import.meta.url));
       using store = openStore(path, config.access);
       const send = generalSender(api, String(bot.id), config.ownerTelegramUserId);
-      const worker = new AbortController();
+      const worker = new globalThis.AbortController();
       const stopping = () => worker.abort();
       signal.addEventListener('abort', stopping);
       const messaging = createMessaging({ store, access: config.access, muse, notify, send, signal: worker.signal, report });
       try {
         if (preflight) report('BridgeMuse preflight: ready to poll.');
+        messaging.recoverAtStartup({ kind: 'telegram', botId: String(bot.id), senderUserId: config.ownerTelegramUserId,
+          chatId: config.ownerTelegramUserId, chatType: 'private', location: { kind: 'main' } });
         await pollTelegram(api, signal, async update => {
           const input = readGeneralText(String(bot.id), update);
           if (input) await messaging.receive(input);

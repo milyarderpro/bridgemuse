@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { BrowserSession } from '../browser/browser-session.ts';
-import type { BlockReason } from '../browser/session-control.ts';
+import type { BlockReason, ProfilePage } from '../browser/session-control.ts';
 import type { AgentProfile } from '../config/account-access.ts';
 import { observeMuse, type MuseEvaluationPage } from './muse-session.ts';
 
@@ -143,7 +143,14 @@ export async function prepareMainChat(session: Session, profile: AgentProfile, p
   const ready = await session.ensureReady(profileId);
   if (ready.status === 'blocked') throw new WorkspaceBlocked(ready.reason, 'Muse unavailable');
   if (ready.page.profileId !== profileId || !active()) throw new WorkspaceBlocked('control-unavailable', 'Muse unavailable');
-  const workspace = ready.page;
+  const chat = bindMainChat(session, ready.page, active);
+  if (!preflight) return chat.prepare();
+  const status = await chat.preflight();
+  return status === 'ready' ? { status, prepare: chat.prepare } : { status };
+}
+
+export function bindMainChat(session: Pick<Session, 'recheckReadyPage'>, workspace: ProfilePage<ChatPage>, active: () => boolean) {
+  const profileId = workspace.profileId;
   const { page, targetId } = workspace;
   const current = () => active() && !!targetId && workspace.targetId === targetId &&
     workspace.page === page && workspace.profileId === profileId;
@@ -156,12 +163,12 @@ export async function prepareMainChat(session: Session, profile: AgentProfile, p
     }
   }
 
-  if (preflight) {
+  async function preflight(): Promise<UiStatus> {
     await recheckTarget();
     const status = await page.evaluate(inspectMainChat, { kind: 'preflight' });
     if (!current()) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
     if (!UI_STATUSES.includes(status)) throw new Error('Preflight status unavailable');
-    return status === 'ready' ? { status, prepare } : { status };
+    return status;
   }
 
   async function read(): Promise<ChatSnapshot> {
@@ -169,6 +176,15 @@ export async function prepareMainChat(session: Session, profile: AgentProfile, p
     const snapshot = await page.evaluate(inspectMainChat, { kind: 'read' });
     if (!snapshot || !current()) throw new Error('Main chat unavailable');
     return snapshot;
+  }
+
+  async function waitForChange() {
+    try {
+      await page.evaluate(waitForChatMutation);
+    } catch {
+      await recheckTarget();
+      throw new Error('Chat observation unavailable');
+    }
   }
 
   async function prepare(): Promise<MainChat> {
@@ -189,7 +205,7 @@ export async function prepareMainChat(session: Session, profile: AgentProfile, p
         throw new Error('Send unverified');
       }
     }
-    return { baseline, submit, read, waitForChange: () => page.evaluate(waitForChatMutation) };
+    return { baseline, submit, read, waitForChange };
   }
-  return prepare();
+  return { preflight, prepare, read, waitForChange };
 }

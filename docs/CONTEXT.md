@@ -49,8 +49,8 @@ Gunakan satu aturan untuk semua kanal yang membutuhkannya. Misalnya, Telegram da
 | Alur | Hasil yang perlu dibuktikan | Status |
 |---|---|---|
 | VS1 · Pesan pertama | Muse menerima satu kiriman dan balasan baru yang sesuai sampai ke General Owner. Membuka browser atau menekan Send saja belum lulus. | Simulasi lulus, integrasi belum diuji |
-| VS2 · Percakapan berlanjut | Konteks, isi, hubungan balasan dan urutan tetap benar tanpa duplikasi atau tab baru. | Belum dimulai |
-| VS3 · Pemakaian harian | Setelah restart rute tetap benar. Gangguan tidak memicu kiriman ganda. Owner tahu cara memulai, menghentikan dan memulihkan layanan. | Belum dimulai |
+| VS2 · Percakapan berlanjut | Konteks, isi, hubungan balasan dan urutan tetap benar tanpa duplikasi atau tab baru. | Koreksi per bagian lulus simulasi; bukti reply, kesiapan dan typing masih terbuka |
+| VS3 · Pemakaian harian | Setelah restart rute tetap benar. Gangguan tidak memicu kiriman ganda. Owner tahu cara memulai, menghentikan dan memulihkan layanan. | Pengiriman ulang terbatas lulus simulasi; pemulihan sesi masih terbuka |
 
 ### VS1 · Hubungkan alur pertama
 
@@ -73,6 +73,8 @@ Acuan: P01–P03 sesuai satu profil, T01.1 bagian General, T03 bagian teks, R02 
 
 ### VS2 · Uji kelanjutan
 
+**Bukti lokal (2.2):** simulasi memeriksa dua pesan, koreksi menurut bagian terkonfirmasi, serta pemisahan Unicode dan spasi tanpa mengubah teks. Koreksi melewati aksi versi lama yang belum dicoba atau dipastikan ditolak, dan ditahan bila hasil aksi belum pasti. Teks tanpa pembagian nonkosong yang valid tidak mengubah Telegram. Pertumbuhan ditahan bila bagian tambahan hanya bisa muncul sesudah pesan Muse lain. Reply native, pelepasan slot saat pekerjaan latar dan pemicu `typing` belum punya bukti UI; slot dan guard Send tetap berlaku.
+
 Uji pertanyaan lanjutan yang bergantung pada jawaban pertama. Bandingkan bahasa, baris, pesan panjang, pesan terpisah, koreksi di tengah teks dan balasan yang terpetakan. Bedakan pengiriman ulang update yang sama dari dua pesan identik yang sengaja dikirim.
 
 - Saat balasan teks sedang disiapkan, uji indikator `typing` sementara di chat asal, bukan pesan teks buatan. Jangan gunakan indikator untuk menentukan boleh tidaknya mengirim.
@@ -82,6 +84,12 @@ Uji pertanyaan lanjutan yang bergantung pada jawaban pertama. Bandingkan bahasa,
 Acuan: T03, R01.3, R02.1, R03.3–R03.4.
 
 ### VS3 · Uji pemulihan
+
+**Bukti lokal (3.2):** penolakan eksplisit 429 dengan `retry_after` mengizinkan satu percobaan ulang setelah tenggat, termasuk setelah restart, memakai operasi tersimpan dan otorisasi rute asal tanpa membuka Muse. Fixture SQLite menguji jeda 60 detik, pembatalan timer, penolakan akses dan versi yang sudah diganti. Klaim tanpa kepastian tetap ditahan. Polling mengulang gangguan transport terbatas dengan offset yang sama.
+
+Verifikasi perbaikan review pada Node `v24.24.0`: `npm run typecheck` dan 57 tes terkait keluar dengan kode 0. Suite penuh sebelumnya: 182 tes lulus sebelum perbaikan review.
+
+Pemulihan saat startup dan putus kontrol memeriksa rute dan checkpoint pada workspace kelolaan yang sudah terbukti. Proses baru tanpa workspace yang sudah diinisialisasi tidak mengambil alih browser yang ditinggalkan proses lama. Pertanyaan aktif dan prompt ambigu tetap ditahan, dan kelanjutan otomatis sesudah login manual belum terbukti. Tidak ada bukti integrasi nyata untuk VS2/VS3.
 
 Periksa restart, sesi kedaluwarsa, draf, koneksi terputus dan hasil tersimpan yang gagal terkirim. Jangan jalankan ulang pekerjaan Muse untuk memperbaiki pengiriman. Sinyal login awal belum membuktikan perubahan tanpa navigasi. Uji juga kelanjutan yang sah setelah login manual. Acuan: P01.3, R02.3, R03, R04.1–R04.2 untuk satu profil.
 

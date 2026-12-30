@@ -4,11 +4,17 @@ import { PROVISIONED_PROFILE_LABEL } from '../config/browser-profile-bindings.ts
 import { BrowserSession } from '../browser/browser-session.ts';
 import { createLinuxBrowserControl } from '../browser/linux-browser-control.ts';
 import type { WorkspaceStage } from '../browser/local-browser-platform.ts';
+import type { Principal } from '../database/conversation-routes.ts';
+import { planTaskRecovery } from '../recovery/task-recovery.ts';
 import { observeMuse } from './muse-session.ts';
-import { prepareMainChat, type MainChat, type UiStatus } from './main-chat.ts';
+import { bindMainChat, prepareMainChat, WorkspaceBlocked, type MainChat, type UiStatus } from './main-chat.ts';
+
+type RecoveryStore = Parameters<typeof planTaskRecovery>[0]['store'];
+export type ChatObserver = Pick<MainChat, 'read' | 'waitForChange'>;
 
 export interface ManagedChat {
   prepare(): Promise<MainChat>;
+  recover?(store: RecoveryStore, principal: Principal, taskId: string): Promise<ChatObserver>;
   disconnect(): Promise<void>;
 }
 
@@ -36,5 +42,26 @@ export function createManagedChat(binding: Readonly<AccountBinding>, alertOwner:
     if (checked.status === 'ready') prepareCheckedPage = checked.prepare;
     return checked.status;
   }
-  return { prepare, disconnect: () => control.disconnect() };
+  async function recover(store: RecoveryStore, principal: Principal, taskId: string): Promise<ChatObserver> {
+    // A disconnected or restarted app has no proof that it owns a running browser.
+    if (!startup) throw new Error('Recovery workspace not initialized');
+    await startup;
+    const browser = {
+      hasBinding: session.hasBinding.bind(session),
+      ensureReady: session.ensureExistingReady.bind(session),
+      recheckReadyPage: session.recheckReadyPage.bind(session),
+      captureManualLoginGuard: session.captureManualLoginGuard.bind(session),
+    };
+    const plan = await planTaskRecovery({ store, browser }, { principal, taskId });
+    if (plan.status === 'blocked') {
+      if (plan.reason === 'side-route-pending' || plan.reason === 'route-changed' || plan.reason === 'route-binding-mismatch') {
+        throw new Error('Recovery route unverified');
+      }
+      throw new WorkspaceBlocked(plan.reason, 'Recovery workspace unavailable');
+    }
+    if (plan.route.navigation.kind !== 'main' || plan.route.profileId !== profileId) throw new Error('Recovery route mismatch');
+    const { read, waitForChange } = bindMainChat(session, plan.page, plan.isSameLoginEpoch);
+    return { read, waitForChange };
+  }
+  return { prepare, recover, disconnect: () => control.disconnect() };
 }

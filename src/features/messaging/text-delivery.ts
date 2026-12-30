@@ -1,0 +1,172 @@
+import { randomUUID } from 'node:crypto';
+import type { TelegramTextPart } from '../../database/deliveries.ts';
+import type { Task } from '../../database/tasks.ts';
+import { TelegramRateLimited, type TextPartChange } from '../../telegram/delivery.ts';
+import type { PromptContext } from './prompt.ts';
+
+export type DeliverText = (destination: Task['destination'], text: string, change?: TextPartChange) => Promise<string>;
+type SavedMessage = ReturnType<PromptContext['store']['saveMessage']>;
+type Delivery = ReturnType<PromptContext['store']['getDelivery']>;
+
+const TEXT_PART_LIMIT = 4096;
+const DELETED = 'deleted';
+const MAX_DELIVERY_ATTEMPTS = 2;
+export class DeliveryCoolingDown extends Error {
+  constructor() { super('Delivery retry pending'); }
+}
+
+export function splitText(text: string): string[] {
+  const characters: { start: number; end: number; blank: boolean }[] = [];
+  let offset = 0;
+  for (const character of text) {
+    characters.push({ start: offset, end: offset + character.length, blank: !character.trim() });
+    offset += character.length;
+  }
+
+  // Work backwards so each cut leaves a suffix that can also be partitioned.
+  const feasible = [text.length];
+  const cuts = new Map<number, number>();
+  let furthest = 0;
+  let firstNonblankEnd = Infinity;
+  for (const { start, end, blank } of characters.reverse()) {
+    if (!blank) firstNonblankEnd = end;
+    while (feasible[furthest] > start + TEXT_PART_LIMIT) furthest++;
+    const cut = feasible[furthest];
+    if (cut === undefined || cut < firstNonblankEnd) continue;
+    cuts.set(start, cut);
+    feasible.push(start);
+  }
+  const parts: string[] = [];
+  for (let start = 0; start < text.length;) {
+    const cut = cuts.get(start);
+    if (cut === undefined) return [];
+    parts.push(text.slice(start, cut));
+    start = cut;
+  }
+  return parts;
+}
+
+function positiveMessageId(value: string | null): string | undefined {
+  if (!value || !/^[1-9]\d*$/u.test(value) || !Number.isSafeInteger(Number(value))) return;
+  return value;
+}
+
+function assertAppendOrder(context: PromptContext, message: SavedMessage, ownMessageId: string) {
+  const { store, principal, task } = context;
+  for (const current of store.listTasks(principal, task.conversationId)) {
+    const actions = store.listTaskActions(principal, current.taskId);
+    const deliveries = store.listDeliveries(principal, current.taskId);
+    if (actions.some(action => action.kind === 'delivery' && action.status === 'confirmed' &&
+      Number(action.evidence) > Number(ownMessageId) && deliveries.some(row => row.deliveryId === action.deliveryId &&
+        row.source.kind === 'message' &&
+        (row.taskId !== message.taskId || row.source.museMessageId !== message.museMessageId)))) {
+      throw new Error('Additional part cannot preserve Telegram order');
+    }
+  }
+}
+
+type Action = ReturnType<PromptContext['store']['getAction']>;
+
+export function retryDeadline(action: Action): bigint | undefined {
+  if (action.kind !== 'delivery' || action.status !== 'failed' || action.attempt >= MAX_DELIVERY_ATTEMPTS) return;
+  const due = /^telegram-rate-limited\.(\d+)$/u.exec(action.evidence ?? '');
+  if (due) return BigInt(due[1]);
+}
+
+export async function deliverPart(context: PromptContext, delivery: Delivery, operation: TelegramTextPart, send: DeliverText) {
+  const { store, principal, signal } = context;
+  if (signal.aborted) return;
+  let claim = store.claimAction(principal, { kind: 'delivery', deliveryId: delivery.deliveryId }, randomUUID());
+  if (!claim.won) {
+    const { action } = claim;
+    if (action.status === 'confirmed') return;
+    const due = retryDeadline(action);
+    if (due === undefined || !action.evidence) throw new Error('Earlier delivery unresolved');
+    if (due > BigInt(Date.now())) throw new DeliveryCoolingDown();
+    claim = store.retryDelivery(principal, action.actionId, {
+      expectedAttempt: action.attempt, holderId: randomUUID(), evidence: action.evidence,
+    });
+  }
+  const { action, claimToken } = claim;
+  const change = operation.kind === 'send' ? undefined : { kind: operation.kind, messageId: operation.messageId };
+  const content = operation.kind === 'delete' ? '' : operation.text;
+  let telegramId: string;
+  try {
+    const receipt = positiveMessageId(await send(action.destination, content, change));
+    if (!receipt || (change && receipt !== change.messageId)) throw new Error('Delivery receipt mismatch');
+    telegramId = receipt;
+  } catch (error) {
+    if (error instanceof TelegramRateLimited) {
+      const retryAt = BigInt(Date.now()) + BigInt(error.retryAfterSeconds) * 1_000n;
+      store.recordOutcome(principal, action.actionId, claimToken, 'failed', `telegram-rate-limited.${retryAt}`);
+      if (action.attempt < MAX_DELIVERY_ATTEMPTS) throw new DeliveryCoolingDown();
+      throw new Error('Delivery rejected');
+    }
+    store.recordOutcome(principal, action.actionId, claimToken, 'uncertain');
+    throw new Error('Delivery unconfirmed');
+  }
+  store.recordOutcome(principal, action.actionId, claimToken, 'confirmed', change?.kind === 'delete' ? DELETED : telegramId);
+}
+
+/** Rebuild the same per-part operations from immutable message versions and confirmed claims. */
+export async function deliverStoredReply(context: PromptContext, message: SavedMessage, send: DeliverText) {
+  const { store, principal, task, signal } = context;
+  const versions = store.listMessages(principal, task.taskId).filter(row => row.museMessageId === message.museMessageId);
+  const deliveries = store.listDeliveries(principal, task.taskId).filter(row =>
+    row.source.kind === 'message' && row.source.museMessageId === message.museMessageId);
+  const actions = new Map(store.listTaskActions(principal, task.taskId).map(action => [action.deliveryId, action]));
+  const prior = new Map<number, { id: string; text: string }>();
+  const current = new Map<number, Delivery>();
+  for (const delivery of deliveries.sort((a, b) => a.version - b.version)) {
+    if (delivery.status === 'claimed' || delivery.status === 'uncertain') throw new Error('Earlier delivery unresolved');
+    if (delivery.version === message.version) current.set(delivery.part, delivery);
+    if (delivery.version >= message.version) continue;
+    const action = actions.get(delivery.deliveryId);
+    if (!action || action.status === 'failed') continue;
+    if (action.status !== 'confirmed') throw new Error('Earlier delivery unresolved');
+    if (action.evidence === DELETED) {
+      prior.delete(delivery.part);
+      continue;
+    }
+    const id = positiveMessageId(action.evidence);
+    const operation = delivery.telegramTextPart;
+    const legacy = versions.find(row => row.version === delivery.version)?.content;
+    const text = operation ? (operation.kind === 'delete' ? undefined : operation.text) :
+      delivery.part === 0 && legacy && legacy.length <= TEXT_PART_LIMIT ? legacy : undefined;
+    if (!id || text === undefined) throw new Error('Earlier message mapping unverified');
+    prior.set(delivery.part, { id, text });
+  }
+  const parts = splitText(message.content);
+  if (!parts.length || parts.some(part => !part.trim())) throw new Error('Text part cannot be delivered');
+  const tail = prior.get(prior.size - 1);
+  if ([...prior.keys()].some(part => part >= prior.size)) throw new Error('Earlier message mapping has gaps');
+  if (tail && parts.length > prior.size && parts.slice(prior.size).some((_, index) =>
+    current.get(prior.size + index)?.status !== 'confirmed')) assertAppendOrder(context, message, tail.id);
+  // Remove from the end so a partial deletion still leaves a contiguous confirmed prefix.
+  const removedParts = [...prior.keys()].filter(part => part >= parts.length).sort((a, b) => b - a);
+  for (const part of [...parts.keys(), ...removedParts]) {
+    if (signal.aborted) return;
+    const previous = prior.get(part);
+    const text = parts[part];
+    if (previous?.text === text) continue;
+    const existing = current.get(part);
+    if (existing?.status === 'confirmed') continue;
+    const operation = planPart(text, previous?.id);
+    if (existing && !existing.telegramTextPart && (part !== 0 || parts.length !== 1 || operation.kind !== 'send')) {
+      throw new Error('Legacy delivery mapping unverified');
+    }
+    const delivery = existing ?? store.prepareDelivery(principal, { deliveryId: randomUUID(), taskId: task.taskId,
+      source: { kind: 'message', museMessageId: message.museMessageId }, version: message.version, part,
+      telegramTextPart: operation });
+    if (delivery.telegramTextPart && JSON.stringify(delivery.telegramTextPart) !== JSON.stringify(operation)) {
+      throw new Error('Stored text operation changed');
+    }
+    await deliverPart(context, delivery, operation, send);
+  }
+}
+
+function planPart(text: string | undefined, messageId: string | undefined): TelegramTextPart {
+  if (text !== undefined && messageId === undefined) return { kind: 'send', text };
+  if (messageId === undefined) throw new Error('Missing Telegram part mapping');
+  return text === undefined ? { kind: 'delete', messageId } : { kind: 'edit', messageId, text };
+}

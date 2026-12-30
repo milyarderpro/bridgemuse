@@ -101,6 +101,13 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
     return database.prepare(`${selectTask} WHERE conversation_id = ? ORDER BY queue_position`).all(conversationId).map(readTask);
   }
 
+  function listActiveGeneralTasks(principal: TelegramPrincipal, conversationId: string): Task[] {
+    if (principal.kind !== 'telegram' || routes.getRoute(principal, conversationId).navigation.kind !== 'main') denied();
+    return database.prepare(`${selectTask} WHERE conversation_id = ? AND status IN ('queued', 'running', 'waiting-input')
+      AND task_id IN (SELECT task_id FROM telegram_updates WHERE conversation_id = ? AND bot_id = ?) ORDER BY queue_position`)
+      .all(conversationId, conversationId, principal.botId).map(readTask);
+  }
+
   function enqueueTask(principal: Principal, input: TaskInput): Task {
     routes.getRoute(principal, input.conversationId);
     validateTask(principal, input);
@@ -193,5 +200,5 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
     });
   }
 
-  return { admitGeneral, enqueueTask, getTask, listTasks, listQueue, finishTask, recordTaskCheckpoint };
+  return { admitGeneral, enqueueTask, getTask, listTasks, listQueue, listActiveGeneralTasks, finishTask, recordTaskCheckpoint };
 }

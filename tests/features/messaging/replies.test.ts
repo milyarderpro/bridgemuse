@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { GrammyError } from 'grammy';
 import { openBridgeStore } from '../../../src/database/bridge-store.ts';
 import { mirrorReplies } from '../../../src/features/messaging/replies.ts';
 import { submitPrompt } from '../../../src/features/messaging/prompt.ts';
 import type { ChatMessage } from '../../../src/muse/main-chat.ts';
-import { generalSender } from '../../../src/telegram/delivery.ts';
+import { generalSender, TelegramRateLimited } from '../../../src/telegram/delivery.ts';
 import { owner, trustedAccess } from '../../database/fixtures.ts';
 
 test('uncertain Telegram delivery stops later parts and cannot be repeated by another observer', async () => {
@@ -58,4 +59,45 @@ test('wrong delivery destination never reaches the API and wrong receipt is not 
   assert.equal(calls, 0);
   await assert.rejects(send(target, 'sample'), /unconfirmed/);
   assert.equal(calls, 1);
+});
+
+test('only an explicit rate-limit response supplies definite retry evidence', async () => {
+  const rateLimit = new GrammyError('fixture', { ok: false, error_code: 429, description: 'fixture',
+    parameters: { retry_after: 10 } }, 'sendMessage', {});
+  let failure: Error = rateLimit;
+  const send = generalSender({
+    async getMe(): Promise<never> { throw new Error('Unexpected getMe'); },
+    async getUpdates(): Promise<never> { throw new Error('Unexpected poll'); },
+    async sendMessage() { throw failure; },
+  }, '123', '456');
+  const destination = { kind: 'telegram', botId: '123', chatId: '456', location: { kind: 'main' } } as const;
+  await assert.rejects(send(destination, 'sample'), error => error instanceof TelegramRateLimited && error.retryAfterSeconds === 10);
+  failure = new Error('Sample connection lost');
+  await assert.rejects(send(destination, 'sample'), error => error === failure);
+});
+
+test('a live snapshot correction edits the first reply without re-sending the second or attributing an older turn', async () => {
+  using store = openBridgeStore(':memory:', trustedAccess());
+  const principal = owner('bot-a', { kind: 'main' });
+  store.saveRoute(principal, { conversationId: 'main', profileId: 'profile-a', title: 'General' });
+  const input = store.admitGeneral(principal, { conversationId: 'main', messageId: 1, updateId: 1, text: 'ask' });
+  assert.ok(input.decision === 'accepted');
+  const signal = { aborted: false };
+  const context = { store, principal, task: input.task, signal };
+  const older: ChatMessage = { id: 'old', turn: 'prior', role: 'assistant', text: 'history' };
+  const outgoing: ChatMessage = { id: 'out', turn: 'now', role: 'user', text: 'ask' };
+  const response: ChatMessage = { id: 'one', turn: 'now', role: 'assistant', text: 'avant\n旧' };
+  const second: ChatMessage = { id: 'two', turn: 'now', role: 'assistant', text: 'second' };
+  const late = { ...older, id: 'late', text: 'older result' };
+  let waits = 0;
+  const calls: [string, string | undefined][] = [];
+  await mirrorReplies(context, { outgoing, baseline: { messages: [older] },
+    snapshot: { busy: true, messages: [older, outgoing, response, second] }, chat: {
+      async read() { return { busy: true, messages: [older, outgoing, { ...response, text: 'après\n新' }, second, late] }; },
+      async waitForChange() { if (++waits === 2) signal.aborted = true; },
+    } }, async (_target, text, change) => {
+    calls.push([text, change?.messageId]);
+    return change?.messageId ?? String(calls.length);
+  });
+  assert.deepEqual(calls, [['avant\n旧', undefined], ['second', undefined], ['après\n新', '1']]);
 });

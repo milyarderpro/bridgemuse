@@ -152,6 +152,11 @@ export function actionClaims(
   function verifyDelivery(principal: Principal, deliveryId: string): void {
     const delivery = records.getDelivery(principal, deliveryId);
     const { source } = delivery;
+    if (delivery.destination.kind === 'telegram' && delivery.destination.location.kind === 'main' && source.kind === 'message') {
+      const latest = database.prepare(`SELECT max(version) AS version FROM message_versions
+        WHERE task_id = ? AND muse_message_id = ?`).get(delivery.taskId, source.museMessageId);
+      if (latest?.version !== delivery.version) conflict();
+    }
     if (source.kind !== 'notification' || source.event !== 'question') return;
     const active = selectCurrentQuestion(database, delivery.taskId);
     if (active?.muse_message_id !== source.museMessageId || active.version !== delivery.version) conflict();
