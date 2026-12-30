@@ -1,0 +1,27 @@
+# Tasks
+
+## 1. VS1 — Pesan pertama dari General ke Muse dan kembali
+
+- [ ] 1.1 Tambahkan grammY dan lockfile, rangkai `src/app.ts` dengan satu poller dan konfigurasi privat; uji start/stop dengan transport sintetis, penolakan konfigurasi salah tanpa bocor token dan `npm run typecheck`.
+- [ ] 1.2 Hubungkan adaptor Telegram ke `compileAccountAccess`, rute main dan `features/messaging/`. Uji bot dan Owner sah, grup, topik, pengirim asing, perintah, suntingan dan echo; pastikan input tak sah tidak menyentuh Muse.
+- [ ] 1.3 Pakai store yang ada untuk keputusan per update, tugas dan klaim. Uji penerimaan ganda dari dua handler, slot sibuk tanpa antrean dan restart sesudah penolakan. Jika menambah skema, uji database baru serta migrasi sintetis tanpa kehilangan rute atau klaim lama.
+- [ ] 1.4 Gunakan `BrowserSession` dan perluas adaptor Muse untuk memeriksa profil `01`, login, draf, editor dan main, mencatat baseline lalu mengirim sekali setelah klaim. Uji kontrol ambigu, draf, login tidak pasti dan konfirmasi hilang tanpa klik atau replay yang tidak sah.
+- [ ] 1.5 Cocokkan pesan keluar, giliran serta balasan baru, simpan versi dan kirim ke General lewat klaim pengiriman. Uji lintas modul dengan riwayat lama, progres, hasil dan elemen nonpesan; pastikan hanya pesan Muse baru sampai sekali dan berurutan.
+- [ ] 1.6 Periksa diff untuk duplikasi aturan akses, rute dan klaim; jalankan regresi pemakai bersama termasuk CLI, config, browser dan database. Minta review independen untuk akses, salah tujuan dan efek ganda; selesaikan temuan berisiko sebelum uji nyata.
+- [ ] 1.7 Dokumentasikan cara memulai dan menghentikan bot uji tanpa rahasia. Hanya Devo dengan izin eksplisit di nonproduksi: buktikan satu pesan Owner diterima Muse dan jawaban baru kembali tepat sekali ke General. Catat bukti dan batas VS1 di `docs/CONTEXT.md`; tanpa bukti biarkan belum lulus.
+
+## 2. VS2 — Percakapan berlanjut
+
+- [ ] 2.1 Pertahankan konteks dan hubungan reply kedua arah. Uji pertanyaan lanjutan, target tak dikenal, teks multibaris, bahasa asli serta dua instruksi identik dengan ID berbeda pada chat siap.
+- [ ] 2.2 Lengkapi observasi perubahan, pemetaan ID Telegram per bagian dan edit. Uji dua pesan terpisah, koreksi tengah, pemanjangan dan pemendekan lintas batas Telegram; bandingkan urutan dan teks akhir tanpa versi lama. Uji migrasi pemetaan jika diperlukan.
+- [ ] 2.3 Pisahkan kesiapan chat dari tugas latar dalam alur messaging dan guard `claimAction`. Uji pelepasan slot hanya dengan bukti, penolakan persis sesuai spesifikasi, tidak ada replay, hasil A setelah B dan klaim ambigu. Jalankan regresi rute lain, klaim bersamaan dan pemulihan; periksa tidak ada aturan ganda atau pelemahan guard lewat review independen.
+- [ ] 2.4 Kelola indikator `typing` dan pemberitahuan layanan. Uji mulai, pembaruan, penghentian ketika siap, menunggu Owner, gagal atau hanya ada tugas latar, serta kegagalan indikator tanpa dampak pada prompt.
+- [ ] 2.5 Hanya Devo dengan izin di nonproduksi: buktikan lanjutan konteks, edit, reply, indikator, chat terkunci, chat siap saat tugas latar berjalan dan korelasi hasil terlambat di satu tab. Perbarui bukti VS2 di `docs/CONTEXT.md`; kondisi yang tidak teramati tetap terbuka.
+
+## 3. VS3 — Pemakaian harian dan pemulihan
+
+- [ ] 3.1 Hubungkan `planTaskRecovery` dan checkpoint ke startup serta sambung ulang. Uji restart dengan riwayat, pertanyaan aktif, pengiriman tertunda dan aksi ambigu; pastikan tidak ada prompt ganda, pengiriman riwayat atau peralihan tujuan.
+- [ ] 3.2 Pulihkan pengiriman per bagian dari hasil tersimpan. Simulasikan kegagalan pasti, hilangnya konfirmasi setelah pengiriman dan batas percobaan; hanya kegagalan pasti yang dicoba ulang tanpa menjalankan Muse lagi.
+- [ ] 3.3 Tangani logout tanpa navigasi, jeda untuk login manual, draf, jaringan putus dan hilangnya kontrol. Uji sesi tidak pasti, tab hilang, lock aktif dan pemulihan terbatas tanpa proses kedua; periksa log sintetis bebas data privat.
+- [ ] 3.4 Tinjau kembali pemakaian fungsi bersama dan duplikasi aturan pemulihan. Jalankan `npm run typecheck` dan `npm test` dengan Node 24 pada data terisolasi; minta review independen atas risiko kehilangan data, aksi ganda dan akses saat pemulihan. Selesaikan temuan sebelum integrasi.
+- [ ] 3.5 Lengkapi panduan operasi dan pemulihan. Hanya Devo dengan izin di nonproduksi: ikuti panduan untuk restart, perubahan login tanpa navigasi dan kelanjutan sesudah login manual. Cocokkan hasil dengan kartu FT01, catat bukti nyata terpisah dari simulasi, batas serta referensi commit di `docs/CONTEXT.md`. Jangan nyatakan FT01 selesai jika masih ada alur wajib yang belum terbukti.

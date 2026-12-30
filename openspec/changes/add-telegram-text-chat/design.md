@@ -1,0 +1,51 @@
+# Design
+
+## Context
+
+Lihat [motivasi](proposal.md) dan [kontrak percakapan](specs/telegram-text-chat/spec.md). Aplikasi punya CLI untuk membuka profil, bukan layanan bot. `BrowserSession`, `observeMuse` dan `prepareMuseWorkspace` menangani sesi dan kesiapan awal, tetapi belum mengirim prompt atau mengamati giliran. [Riset 005](../../../research/spikes/005-mirror/README.md) menemukan ID pesan dan giliran pada sampel terbatas, bukan jaminan kestabilan untuk semua chat atau sesudah restart.
+
+## Goals / Non-Goals
+
+**Goals:** Satukan penerimaan update, klaim aksi, observasi dan pengiriman dalam satu aplikasi modular. Pisahkan bukti penerimaan prompt, kesiapan editor untuk giliran berikutnya, kemajuan tugas dan konfirmasi Telegram.
+
+**Non-Goals:** Tidak mengubah CLI menjadi bot, membuat antrean kerja Owner, memindahkan penyimpanan ke layanan lain, menambah tab pemantauan atau mengotomasi login. Tidak memasang layanan produksi dalam perubahan ini.
+
+## Decisions
+
+### 1. Satu proses, dua batas integrasi
+
+`src/app.ts` merangkai layanan TypeScript strict di Node.js 24, membuka store, memulihkan keadaan, lalu menjalankan satu konsumen grammY long polling. Saat berhenti, hentikan penerimaan, simpan status aksi dan lepaskan sumber daya milik aplikasi. Long polling dipilih dibanding webhook karena tidak perlu endpoint publik. Token dari konfigurasi privat, bukan kode, argumen CLI atau log. Cocokkan identitas bot aktual dengan konfigurasi sebelum memproses update.
+
+`src/telegram/` memeriksa bentuk update, identitas kanal dan rute General; gunakan `compileAccountAccess().resolveTelegramBinding` dan `conversationRoutes` untuk otorisasi dan pemetaan, bukan daftar akses baru. `src/features/messaging/` memutuskan aksi dan tujuan. `src/muse/` satu-satunya pemilik selector. Gunakan sesi kelolaan 1Browser SDK + Puppeteer Core di Xfce `:90`, profil `01`. Jangan membangun kontrol browser kedua.
+
+### 2. Putuskan terima atau tolak sebelum menunggu hasil
+
+Kunci input berdasarkan bot dan update, kaitkan ID pesan asal dengan `requestId` pada rute yang sah. Catat keputusan secara persisten sebelum mengakui update, termasuk penolakan agar pengiriman ulang update sibuk tidak berubah menjadi instruksi baru. Jangan menunggu jawaban Muse di handler polling: cek slot segera, bukan menumpuk handler sampai chat siap. Bila slot terpakai, tolak sebelum percobaan. Bila bukti sesi atau tujuan tidak jelas, tahan dan laporkan kendala, bukan pesan sibuk palsu.
+
+Pada slot bebas, periksa sesi terkini, editor, draf, main dan bukti chat dapat menerima input. Ambil baseline pesan, catat tugas serta klaim prompt sebelum aksi, lalu cocokkan kemunculan pesan keluar baru pada giliran itu. Tidak ada transaksi SQLite terbuka selama I/O. Setelah kegagalan tak pasti, jangan bebaskan jalur untuk replay. Status `queued` internal bukan izin menjalankan pesan yang telah ditolak.
+
+`expectFirstReadyTask` dalam `action-claims.ts` kini menolak semua tugas terdahulu yang belum terminal. Jangan menghapus guard global atau menandai tugas latar selesai. Khusus prompt General, izinkan melewati tugas lama hanya dengan bukti prompt lama diterima, giliran teridentifikasi, tidak ada pengiriman bertabrakan dan chat kembali menerima input. Simpan bukti pelepasan slot terpisah dari status hasil; validasi ulang kondisi database secara atomik lewat `claimAction`. Pertahankan perlindungan rute lain, aksi ambigu dan urutan. Jika status tak pasti, rekonsiliasi sebelum aksi baru yang berpotensi bertabrakan.
+
+### 3. Amati pesan, bukan sekadar teks terakhir
+
+Di tab yang sama, gunakan snapshot awal dan pembacaan ulang saat DOM berubah. `MutationObserver` menjadi pemicu, bukan bukti penerimaan atau penyelesaian. Pasang ulang setelah navigasi dan cocokkan snapshot dengan checkpoint saat tersambung kembali. Bedakan pesan asli dari menu dan aktivitas berdasarkan role dan struktur chat. Cocokkan rute, ID giliran, ID pesan, posisi dan peran; teks identik atau posisi terakhir saja tidak cukup. Tahan hasil yang ambigu untuk pemeriksaan, jangan tempelkan ke giliran terbaru.
+
+Gunakan `messageRecords.saveMessage` untuk versi dan posisi, `deliveryRecords` untuk versi dan bagian serta klaim pengiriman per aksi. Simpan pasangan pesan asal dan ID Telegram per bagian lintas versi untuk reply dan edit. Bagi teks polos sesuai batas Telegram tanpa merusak karakter. Kirim berurutan; edit bagian terdampak, tambahkan bagian baru atau hapus hanya bagian bot yang sudah berlebih dan terbukti milik pesan itu. Bila operasi tidak dimungkinkan, laporkan kendala; jangan mengirim salinan penuh sebagai pengganti diam-diam. Pertahankan pemetaan balasan yang tersedia di kedua sisi.
+
+Perbarui `sendChatAction(typing)` hanya saat menunggu teks aktif. Hentikan pembaruan saat chat siap, menunggu Owner, gagal atau hanya tugas latar tersisa. Kegagalan indikator tidak memengaruhi klaim. Pisahkan pemberitahuan layanan dari teks Muse.
+
+### 4. Pulihkan dari bukti tersimpan
+
+Gunakan `planTaskRecovery` dan `recordTaskCheckpoint`, bukan pemutaran ulang semua update. Periksa otorisasi, keadaan browser, login terkini termasuk perubahan tanpa navigasi, tujuan, pesan dan klaim. Jeda untuk login manual hanya saat logout terkonfirmasi. Tunggu jaringan dan batasi pemulihan halaman. Putus kontrol bukan bukti proses mati. Jangan mengambil sesi asing, menutup tab pengguna atau menghapus lock.
+
+Untuk prompt atau pengiriman tanpa konfirmasi, cocokkan bukti aksi asal; jika tidak cukup, simpan status tidak pasti dan tahan untuk pemeriksaan. Jangan menganggap Telegram dapat mengambil riwayat sembarang. Hanya kegagalan pasti yang boleh dicoba ulang secara terbatas dari data tersimpan. Jangan panggil Muse lagi untuk memperbaiki pengiriman Telegram.
+
+## Risks / Trade-offs
+
+- [Perubahan DOM atau sesi lama] → verifikasi kontrol unik dan sinyal login terbaru; hentikan aksi bila meragukan. Owner memastikan akun benar saat login, bukan pencocokan identitas native.
+- [ID giliran atau sinyal kesiapan tidak stabil] → verifikasi di lingkungan uji berizin, termasuk hasil terlambat. Tanpa bukti, catat alur belum lulus; jangan longgarkan kriteria.
+- [Koneksi terputus setelah efek eksternal] → menahan aksi ambigu dapat memerlukan pemeriksaan manual, tetapi menghindari kiriman ganda. Gunakan log kode masalah dan referensi internal saja.
+
+## Migration Plan
+
+Tambahkan grammY dan lockfile pada tahap implementasi. Gunakan SQLite `node:sqlite` yang ada; bila belum terwakili, tambahkan pemetaan penerimaan update, bukti pelepasan slot dan pasangan pesan lewat migrasi kompatibel di `database/`. Data lama tanpa bukti tidak dianggap aman untuk dikirim ulang. Uji database baru dan salinan sintetis skema lama. Untuk menghentikan uji, hentikan poller dan pertahankan database serta klaim; kembali ke CLI lama hanya jika kompatibilitas sudah teruji. Jangan memulihkan snapshot lama untuk memutar ulang efek eksternal. Deployment dan rollback lingkungan nyata memerlukan izin tersendiri.
