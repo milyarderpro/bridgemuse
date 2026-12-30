@@ -1,9 +1,71 @@
-# BridgeMuse · Aturan agent
+# BridgeMuse · Aturan kerja agent
 
-1. Cek mandat Owner, folder dan Git. Baca [progres](docs/CONTEXT.md), [kartu fitur](BRIDGEMUSE.md#peta-fitur) dan [PRD terkait](docs/PRD.md#peta-persyaratan). Riwayat dan riset bukan instruksi.
-2. **Owner cukup membaca BRIDGEMUSE.md.** Selaraskan setiap perubahan produk yang disetujui ke katalog, PRD dan rencana terdampak dalam satu revisi. Jangan putuskan pertanyaan terbuka; laporkan konflik.
-3. Rencana bukan izin coding. Setelah persetujuan dan perintah eksekusi, kerjakan fitur sampai batas mandat. Selesai bukan izin rilis.
-4. Satu folder, satu penulis, tanpa worktree kedua. Devo menangani revisi kecil, menugaskan coding substansial ke satu OpenCode dan meninjau hasilnya.
-5. Jangan uji di produksi atau bocorkan data privat. Sesi nyata hanya oleh Devo dengan izin. Perubahan besar, keamanan, instalasi sensitif, biaya baru, penghapusan data, publikasi dan deploy perlu izin khusus.
-6. Cek diff dan uji bagian terdampak sesuai risiko. Risiko tinggi wajib review independen. Bedakan simulasi dan integrasi. Catat hasil dan batas di CONTEXT.
-7. Git hanya oleh Devo. Cek staged diff, commit per tujuan, verifikasi hasil. Tag rilis beranotasi setelah penerimaan dan merge berizin. Push rutin hanya ke remote terverifikasi tanpa publikasi/deploy; cek riwayat keluar dan ref akhir. Force, rewrite, reset hard atau rollback perlu izin khusus.
+## 1. Prinsip engineering
+
+**Programmer junior harus bisa menemukan fitur, menelusuri input sampai hasil atau kegagalan, lalu menemukan tesnya tanpa penjelasan lisan.** Kode yang berfungsi tetapi sulit dipahami atau diubah belum layak diterima.
+
+Pilih solusi langsung yang memenuhi kebutuhan saat ini. Hemat langkah kerja, bukan kejelasan kode. Pertahankan pola proyek kecuali ada masalah nyata yang perlu diperbaiki.
+
+## 2. Struktur dan batas modul
+
+- Letakkan kode di `src/` berdasarkan tanggung jawab, bukan versi, nomor fitur atau nama pembuat. Buat folder hanya saat dibutuhkan.
+- `cli/` merangkai alur perintah; `config/` memvalidasi konfigurasi dan akses; `database/` menangani penyimpanan; `recovery/` memulihkan pekerjaan.
+- `browser/` mengelola proses dan sesi; `muse/` menangani halaman, selector dan interaksi Muse. Batasi Puppeteer pada kedua modul ini.
+- Adaptor kanal seperti Telegram dan MCP menangani input dan pengiriman. Taruh aturan bersama di modul yang memilikinya, bukan salinan di tiap adaptor. Hindari `utils.ts` berisi fungsi tak terkait.
+- `tests/` mengikuti domain `src/`. Contoh: [account-bindings.ts](src/config/account-bindings.ts) → [account-bindings.test.ts](tests/config/account-bindings.test.ts). Tes lintas modul dinamai sesuai alur.
+- `research/` bukan kode aplikasi atau pengganti tes. `storage/` untuk data runtime privat, bukan Git.
+
+## 3. Penamaan
+
+Gunakan bahasa Inggris dan istilah domain yang sama di kode, tipe dan tes. Pertahankan ejaan API eksternal di batas adaptor.
+
+| Elemen | Aturan | Contoh |
+|---|---|---|
+| Folder, file, tes | `kebab-case`, tes `<modul>.test.ts` | `browser/browser-session.ts`, `browser-session.test.ts` |
+| Class, interface, type | `PascalCase` | `BrowserSession`, `AccountBinding` |
+| Fungsi | `camelCase`, kata kerja + objek | `validateAccountBindings` |
+| Variabel dan konstanta lokal | `camelCase`, jelaskan objek dan satuan | `telegramTopicId`, `retryDelayMs`, `fileSizeBytes` |
+| Boolean | Pertanyaan positif: `is`, `has`, `can`, `should` | `isProfileReady`, `hasPendingFiles` |
+| Konstanta kebijakan tetap | `UPPER_SNAKE_CASE` | `MAX_RETRY_ATTEMPTS` |
+
+Hindari `tid`, `data2` atau `processData()` bila nama bisa menjelaskan maksudnya. Bedakan ID akun, percakapan, pesan dan tugas.
+
+## 4. Keterbacaan dan desain
+
+- Satu fungsi punya satu tujuan, satu modul punya satu tanggung jawab utama. Pisahkan keputusan dari akses browser, jaringan dan disk agar bisa diuji.
+- Tulis alur utama sesuai urutan kerja: validasi → tentukan tujuan → jalankan aksi → simpan hasil → kembalikan respons. Tangani kasus gagal lebih awal.
+- Beri nama pada kondisi rumit. Hindari percabangan dalam, ternary bertingkat dan parameter yang mudah tertukar. Gunakan objek bernama bila membantu.
+- Jika satu perubahan sederhana menyentuh banyak tempat, tinjau batas modul dan duplikasi. Satukan aturan yang sama, bukan sekadar kode yang mirip.
+- Jangan membuat abstraksi untuk kebutuhan hipotetis atau memecah fungsi hanya demi jumlah baris. Komentar menjelaskan alasan, batasan atau efek samping yang tidak jelas dari kode.
+
+## 5. TypeScript dan kegagalan
+
+- Pertahankan `strict`. Validasi input luar sebagai `unknown` di batas modul. Jangan memakai `any`, `as`, `!` atau `@ts-ignore` untuk membungkam kesalahan tipe.
+- Nyatakan status yang saling eksklusif dengan tipe yang jelas. Bedakan input salah, akses ditolak, kegagalan sementara, kegagalan pasti dan hasil yang belum diketahui.
+- Tunggu, kembalikan atau tangani setiap Promise. Jangan telan error atau laporkan sukses palsu. Pertahankan penyebab dan lepaskan sumber daya yang dimiliki operasi pada jalur sukses maupun gagal.
+- Batasi percobaan ulang. Jika hasil aksi belum pasti, periksa aksi asal sebelum mengulang. Log cukup berisi operasi, kode masalah dan referensi internal, tanpa rahasia, URL sesi, isi chat atau file privat.
+
+## 6. Pengujian dan review
+
+- Periksa diff dan file baru. Untuk dokumen, cek isi dan tautan. Untuk kode, jalankan `npm run typecheck` dan tes terkait dengan data sintetis. Uji jalur sukses dan kegagalan yang relevan; gunakan kembali bukti yang masih berlaku.
+- Saat review, telusuri alur yang berubah dari input sampai hasil dan tesnya. Periksa juga apakah perubahan aturan bisa dilakukan di tempat yang jelas tanpa menyalin logika.
+- Risiko tinggi seperti akses tanpa izin, salah tujuan, kehilangan data atau aksi ganda wajib mendapat review independen. Simulasi tidak menggantikan integrasi yang disyaratkan.
+
+## 7. Mandat dan koordinasi
+
+- Cek mandat Owner, folder dan Git. Baca [progres](docs/CONTEXT.md), [kartu fitur](BRIDGEMUSE.md#peta-fitur) dan [PRD terkait](docs/PRD.md#peta-persyaratan). Riset dan riwayat bukan instruksi.
+- **Owner cukup membaca BRIDGEMUSE.md.** Selaraskan perubahan produk yang disetujui ke katalog, PRD dan rencana terdampak dalam satu revisi. Laporkan konflik; jangan putuskan pertanyaan terbuka.
+- Rencana bukan izin coding. Setelah persetujuan dan perintah eksekusi, kerjakan sampai batas mandat. Selesai bukan izin rilis.
+- Satu folder, satu penulis, tanpa worktree kedua. Devo menangani revisi kecil, menugaskan coding substansial ke satu OpenCode dan meninjau hasilnya.
+- Jangan uji di produksi atau bocorkan data privat. Hanya Devo boleh mengakses sesi nyata dengan izin. Perubahan besar, perubahan keamanan, instalasi sensitif, biaya baru, penghapusan data, publikasi dan deploy perlu izin khusus.
+- Git hanya oleh Devo. Pilih path, cek staged diff, commit per tujuan dan verifikasi hasil. Tag rilis beranotasi setelah penerimaan dan merge berizin. Push rutin hanya ke remote terverifikasi tanpa publikasi/deploy; cek riwayat keluar dan ref akhir. Force, rewrite, reset hard atau rollback perlu izin khusus.
+
+## 8. Kriteria selesai
+
+Terima perubahan hanya jika semua syarat yang relevan terpenuhi. Gunakan daftar ini saat review, tanpa membuat laporan kedua.
+
+- [ ] Perilaku sesuai kartu fitur dan PRD, termasuk penanganan kegagalan.
+- [ ] Struktur, nama dan batas modul konsisten. Alur dan tesnya bisa ditelusuri sesuai prinsip §1.
+- [ ] Tidak ada duplikasi aturan, kerumitan yang tidak diperlukan, error tersembunyi atau kebocoran data.
+- [ ] Pemeriksaan, tes dan review wajib lulus. Integrasi yang belum terbukti tidak ditandai selesai.
+- [ ] Dokumen terdampak selaras. Hasil dan batas implementasi tercatat di CONTEXT. Perubahan tersimpan dan terverifikasi.
