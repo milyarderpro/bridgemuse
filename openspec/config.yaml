@@ -1,5 +1,11 @@
 schema: spec-driven
 
+rules:
+  design:
+    - Sebutkan fungsi atau modul yang bisa dipakai kembali dan jelaskan kebutuhan yang belum terpenuhi sebelum merancang implementasi baru.
+  tasks:
+    - Saat merencanakan perubahan kode, sertakan pemeriksaan duplikasi aturan dan uji regresi untuk pemakai fungsi bersama yang terdampak.
+
 # Project context (optional)
 # Add only constraints that should guide OpenSpec artifacts and workflows.
 # Include constraints an agent cannot infer by reading the code.

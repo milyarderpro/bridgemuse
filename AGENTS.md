@@ -12,7 +12,8 @@ Ikuti [peta arsitektur Hybrid Feature-Based](docs/CONTEXT.md#arsitektur-hybrid-f
 
 - Mulai dari alur pengguna di `src/features/<domain>/`. Gunakan nama domain, bukan nomor fitur, versi atau nama pembuat. Tambah folder hanya bersama implementasi yang memerlukannya.
 - Fitur menentukan tindakan dan tujuan. Adaptor menerjemahkan input dan menjalankan operasi kanal. Jangan salin aturan antaradaptor atau biarkan satu kanal memanggil kanal lain.
-- Batasi Puppeteer di `browser/` dan `muse/`, selector Muse di `muse/`, SQL di `database/`. Jangan letakkan detail ini di fitur. Gunakan fungsi modul yang ada, bukan jalur kedua atau `utils.ts` serba guna.
+- Batasi Puppeteer di `browser/` dan `muse/`, selector Muse di `muse/`, SQL di `database/`. Jangan letakkan detail ini di fitur. Hindari `utils.ts` serba guna.
+- Sebelum membuat fungsi, cari perilaku yang sama di modul terkait dan tesnya, bukan hanya nama yang mirip. Gunakan kembali fungsi yang sesuai. Jika belum cukup, pertimbangkan memperluasnya di modul pemilik aturan sebelum membuat fungsi baru.
 - `tests/` mengikuti `src/`, termasuk `tests/features/<domain>/`. Contoh: [account-bindings.ts](src/config/account-bindings.ts) → [account-bindings.test.ts](tests/config/account-bindings.test.ts). Tes lintas modul dinamai sesuai alur.
 - `research/` bukan kode aplikasi atau pengganti tes. `storage/` untuk data runtime privat, bukan Git.
 
@@ -49,7 +50,7 @@ Hindari `tid`, `data2` atau `processData()` bila nama bisa menjelaskan maksudnya
 ## 6. Pengujian dan review
 
 - Periksa diff dan file baru. Untuk dokumen, cek isi dan tautan. Untuk kode, jalankan `npm run typecheck` dan tes terkait dengan data sintetis. Uji jalur sukses dan kegagalan yang relevan; gunakan kembali bukti yang masih berlaku.
-- Saat review, telusuri alur yang berubah dari input sampai hasil dan tesnya. Periksa juga apakah perubahan aturan bisa dilakukan di tempat yang jelas tanpa menyalin logika.
+- Saat review, telusuri alur yang berubah dari input sampai hasil dan tesnya. Bandingkan perubahan dengan modul terkait dan rapikan duplikasi aturan sebelum menyatakan fitur selesai. Jika fungsi bersama berubah, uji juga alur lain yang terdampak.
 - Risiko tinggi seperti akses tanpa izin, salah tujuan, kehilangan data atau aksi ganda wajib mendapat review independen. Simulasi tidak menggantikan integrasi yang disyaratkan.
 
 ## 7. Mandat dan koordinasi
