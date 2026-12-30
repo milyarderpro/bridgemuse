@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { openBridgeStore } from '../../src/database/bridge-store.ts';
+import { databaseFile, owner, prompt, trustedAccess } from './fixtures.ts';
+
+test('two receivers share one decision; busy input stays rejected after restart and release', context => {
+  const path = databaseFile(context);
+  const principal = owner('bot-a', { kind: 'main' });
+  const first = openBridgeStore(path, trustedAccess());
+  const second = openBridgeStore(path, trustedAccess());
+  first.saveRoute(principal, { conversationId: 'general', profileId: 'profile-a', title: 'General' });
+  const input = { conversationId: 'general', messageId: 10, updateId: 11, text: 'sample' };
+  const accepted = first.admitGeneral(principal, input);
+  assert.ok(accepted.decision === 'accepted');
+  assert.equal(second.admitGeneral(principal, input).decision, 'duplicate');
+  assert.equal(second.admitGeneral(principal, { ...input, updateId: 12 }).decision, 'duplicate');
+  const busy = { ...input, messageId: 11, updateId: 13 };
+  assert.equal(second.admitGeneral(principal, busy).decision, 'busy');
+  assert.equal(first.listQueue(principal, 'general').length, 1);
+  first.finishTask(principal, accepted.task.taskId, 'cancelled');
+  first.close();
+  second.close();
+  using reopened = openBridgeStore(path, trustedAccess());
+  assert.equal(reopened.admitGeneral(principal, busy).decision, 'duplicate');
+  assert.equal(reopened.admitGeneral(principal, input).decision, 'duplicate');
+  assert.deepEqual(reopened.listQueue(principal, 'general'), []);
+  assert.equal(reopened.admitGeneral(principal, { ...input, updateId: 14, messageId: 12 }).decision, 'accepted');
+});
+
+test('upgrade preserves existing route and outstanding prompt claim', context => {
+  const path = databaseFile(context);
+  const principal = owner('bot-a', { kind: 'main' });
+  const store = openBridgeStore(path, trustedAccess());
+  const route = store.saveRoute(principal, { conversationId: 'general', profileId: 'profile-a', title: 'General' });
+  const task = store.enqueueTask(principal, prompt('old', 'general'));
+  const request = { kind: 'prompt', taskId: task.taskId } satisfies { kind: 'prompt'; taskId: string };
+  const original = store.claimAction(principal, request, 'old-holder');
+  store.close();
+  const database = new DatabaseSync(path);
+  const version = database.prepare('PRAGMA user_version').get()?.user_version;
+  assert.equal(typeof version, 'number');
+  database.exec(`DROP TABLE telegram_updates; PRAGMA user_version = ${Number(version) - 1}`);
+  database.close();
+  using migrated = openBridgeStore(path, trustedAccess());
+  assert.deepEqual(migrated.findTelegramRoute(principal), route);
+  assert.deepEqual(migrated.claimAction(principal, request, 'new-holder'), { won: false, action: original.action });
+  assert.equal(migrated.admitGeneral(principal, {
+    conversationId: 'general', updateId: 1, messageId: 2, text: 'sample',
+  }).decision, 'busy');
+});

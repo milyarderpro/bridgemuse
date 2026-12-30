@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { conversationRoutes, Principal, TelegramLocation } from './conversation-routes.ts';
+import type { conversationRoutes, Principal, TelegramLocation, TelegramPrincipal } from './conversation-routes.ts';
 import { conflict, denied, integer, nullableText, requireId, requireInteger, text, transaction, type Row } from './sqlite.ts';
 
 interface AgentOrigin {
@@ -104,24 +104,53 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
   function enqueueTask(principal: Principal, input: TaskInput): Task {
     routes.getRoute(principal, input.conversationId);
     validateTask(principal, input);
+    return transaction(database, () => insertTask(principal, input));
+  }
+
+  function insertTask(principal: Principal, input: TaskInput): Task {
     const requesterId = principal.kind === 'agent' ? principal.agentId : JSON.stringify([principal.botId, principal.chatId]);
+    const inserted = database.prepare(`INSERT INTO tasks (task_id, conversation_id, requester_kind, requester_id,
+      request_id, instruction, input_count, mode, session_id, notification_target)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(input.taskId, input.conversationId,
+      principal.kind, requesterId, input.requestId, input.instruction, input.inputCount, input.mode,
+      input.agentOrigin?.sessionId ?? null, input.agentOrigin?.notificationTarget ?? null);
+    let taskId = input.taskId;
+    if (inserted.changes === 0) {
+      const existing = database.prepare(`SELECT task_id FROM tasks
+        WHERE requester_kind = ? AND requester_id = ? AND request_id = ?`).get(principal.kind, requesterId, input.requestId);
+      if (!existing) conflict();
+      taskId = text(existing, 'task_id');
+      if (taskId !== input.taskId && database.prepare('SELECT 1 FROM tasks WHERE task_id = ?').get(input.taskId)) conflict();
+    }
+    const task = getTask(principal, taskId);
+    verifyReplay(task, input);
+    return task;
+  }
+
+  /** A null task is a durable rejection, never a queue entry. Only the inserter can start work. */
+  function admitGeneral(principal: TelegramPrincipal, input: {
+    conversationId: string; updateId: number; messageId: number; text: string;
+  }): { decision: 'busy' | 'held' | 'duplicate' } | { decision: 'accepted'; task: Task } {
+    const { conversationId, updateId, messageId } = input;
+    requireInteger(updateId, 1);
+    requireInteger(messageId, 1);
+    if (principal.kind !== 'telegram' || routes.getRoute(principal, conversationId).navigation.kind !== 'main') denied();
     return transaction(database, () => {
-      const inserted = database.prepare(`INSERT INTO tasks (task_id, conversation_id, requester_kind, requester_id,
-        request_id, instruction, input_count, mode, session_id, notification_target)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(input.taskId, input.conversationId,
-        principal.kind, requesterId, input.requestId, input.instruction, input.inputCount, input.mode,
-        input.agentOrigin?.sessionId ?? null, input.agentOrigin?.notificationTarget ?? null);
-      let taskId = input.taskId;
-      if (inserted.changes === 0) {
-        const existing = database.prepare(`SELECT task_id FROM tasks
-          WHERE requester_kind = ? AND requester_id = ? AND request_id = ?`).get(principal.kind, requesterId, input.requestId);
-        if (!existing) conflict();
-        taskId = text(existing, 'task_id');
-        if (taskId !== input.taskId && database.prepare('SELECT 1 FROM tasks WHERE task_id = ?').get(input.taskId)) conflict();
-      }
-      const task = getTask(principal, taskId);
-      verifyReplay(task, input);
-      return task;
+      const previous = database.prepare(`SELECT 1 FROM telegram_updates WHERE (bot_id = ? AND update_id = ?)
+        OR (conversation_id = ? AND message_id = ?)`).get(principal.botId, updateId, conversationId, messageId);
+      if (previous) return { decision: 'duplicate' };
+      const active = database.prepare(`SELECT problem_code FROM tasks WHERE conversation_id = ?
+        AND status NOT IN ('completed', 'failed', 'cancelled') LIMIT 1`).get(conversationId);
+      const taskId = `telegram:${principal.botId}:${updateId}`;
+      const request: TaskInput = { taskId, conversationId, requestId: `message:${messageId}`,
+        instruction: input.text, inputCount: 0, mode: 'manual' };
+      validateTask(principal, request);
+      const task = active ? undefined : insertTask(principal, request);
+      if (task && task.taskId !== taskId) conflict();
+      database.prepare(`INSERT INTO telegram_updates (bot_id, update_id, conversation_id, message_id, task_id)
+        VALUES (?, ?, ?, ?, ?)`).run(principal.botId, updateId, conversationId, messageId, task?.taskId ?? null);
+      if (!task) return { decision: active?.problem_code ? 'held' : 'busy' };
+      return { decision: 'accepted', task };
     });
   }
 
@@ -164,5 +193,5 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
     });
   }
 
-  return { enqueueTask, getTask, listTasks, listQueue, finishTask, recordTaskCheckpoint };
+  return { admitGeneral, enqueueTask, getTask, listTasks, listQueue, finishTask, recordTaskCheckpoint };
 }

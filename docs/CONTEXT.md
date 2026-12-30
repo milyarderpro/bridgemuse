@@ -1,6 +1,6 @@
 # BridgeMuse · Rencana dan progres teknis
 
-**Belum ada implementasi fitur aktif.** [Prioritas dan status produk](../BRIDGEMUSE.md#peta-fitur) dikelola di katalog Owner. Di sini hanya ada rencana dan bukti kerja untuk fitur yang dipilih, bukan daftar prioritas kedua.
+**FT01 dalam pengembangan.** [Prioritas dan status produk](../BRIDGEMUSE.md#peta-fitur) dikelola di katalog Owner. Di sini hanya ada rencana dan bukti kerja untuk fitur yang dipilih, bukan daftar prioritas kedua.
 
 **Titik awal:** M1 dan Tahap A ada di `main` (`597b7b1`). Pembukaan profil `01`, kesiapan Muse dan penutupan normal sudah diuji. Alur Telegram ↔ Muse belum terbukti di aplikasi. [Riwayat teknis](HISTORY.md) · [Aturan kerja](../AGENTS.md)
 
@@ -32,15 +32,15 @@ Saat Owner meminta rencana, gunakan satu bagian untuk fitur pilihan: hasil, bata
 
 Gunakan satu aturan untuk semua kanal yang membutuhkannya. Misalnya, Telegram dan MCP memakai alur file yang sama, tetapi cara menyerahkan hasil tetap milik adaptor masing-masing. Fondasi tidak perlu dipindahkan ke `features/`.
 
-**Contoh penelusuran FT01 (target, belum diimplementasikan):**
+**Contoh penelusuran FT01 (jalur VS1):**
 
 1. `telegram/` menerima teks General. `features/messaging/` memeriksa akses dan tujuan, lalu menggunakan sesi yang sama untuk mengirim lewat `muse/`.
 2. Saat ada balasan, `features/messaging/` mencocokkannya dengan giliran asal dan menyimpan status lewat `database/`. `telegram/` mengirim hasil ke General asal. Kegagalan pengiriman tidak mengulang pekerjaan Muse.
 3. Perubahan format Telegram ditangani di `telegram/`, perubahan tombol Muse di `muse/`, perubahan keputusan menerima pesan di `features/messaging/`. Uji alur di `tests/features/messaging/` dan perilaku adaptor di tes masing-masing.
 
-## FT01 · Bahan rencana, belum untuk dieksekusi
+## FT01 · Chat teks dalam pengembangan
 
-[Chat Telegram](../BRIDGEMUSE.md#ft01) · [Peta persyaratan](PRD.md#peta-persyaratan) · **0/3 alur diterima**. Rancangan di bawah berasal dari rencana awal chat teks. Belum ada mandat untuk memulai development FT01.
+[Chat Telegram](../BRIDGEMUSE.md#ft01) · [Peta persyaratan](PRD.md#peta-persyaratan) · **0/3 alur diterima**. Owner memberi mandat implementasi [add-telegram-text-chat](../openspec/changes/add-telegram-text-chat/tasks.md), bukan akses sesi nyata atau deploy.
 
 **Hasil:** Teks Owner di General bot privat → main chat Muse → pesan Muse kembali ke General yang sama. Satu Owner, satu bot, profil `01`, satu jendela, satu tab, satu pengiriman pada satu waktu. Tidak mensyaratkan topik, media, tombol, MCP, banyak akun atau pekerjaan paralel.
 
@@ -48,11 +48,20 @@ Gunakan satu aturan untuk semua kanal yang membutuhkannya. Misalnya, Telegram da
 
 | Alur | Hasil yang perlu dibuktikan | Status |
 |---|---|---|
-| VS1 · Pesan pertama | Muse menerima satu kiriman dan balasan baru yang sesuai sampai ke General Owner. Membuka browser atau menekan Send saja belum lulus. | Belum dimulai |
+| VS1 · Pesan pertama | Muse menerima satu kiriman dan balasan baru yang sesuai sampai ke General Owner. Membuka browser atau menekan Send saja belum lulus. | Simulasi lulus, integrasi belum diuji |
 | VS2 · Percakapan berlanjut | Konteks, isi, hubungan balasan dan urutan tetap benar tanpa duplikasi atau tab baru. | Belum dimulai |
 | VS3 · Pemakaian harian | Setelah restart rute tetap benar. Gangguan tidak memicu kiriman ganda. Owner tahu cara memulai, menghentikan dan memulihkan layanan. | Belum dimulai |
 
 ### VS1 · Hubungkan alur pertama
+
+**Bukti lokal:** Node 24.24.0, typecheck dan 168 tes sintetis lulus. Review independen menemukan risiko tombol salah dan logout tanpa navigasi. Setelah perbaikan, typecheck dan 30 tes terkait lulus. Belum ada akses bot atau sesi nyata. Pemrosesan menahan pengiriman berikutnya sampai ada bukti chat siap (VS2). Jangan mencoba ulang aksi dengan status tidak pasti.
+
+**Operasi uji nonproduksi, hanya dengan izin:**
+
+1. Gunakan bot uji khusus tanpa webhook, konsumen lain atau pesan lama yang menunggu. Pastikan akun uji yang benar sudah login di profil `01`, Xfce `:90`, tanpa launcher lain. Jangan gunakan riwayat pribadi.
+2. Di `storage/private/` milik pengguna (mode `0700`), siapkan `browser-profile-bindings.json` untuk `01` dan `telegram.json` (kedua file `0600`). Konfigurasi Telegram berisi empat string: `token`, `botId`, `ownerTelegramUserId`, `museAccountId`. Jangan salin nilai ke Git, log, argumen atau chat. SQLite `bridge.sqlite` menyimpan teks privat dan status kiriman di direktori yang sama.
+3. Dari root, gunakan `export PATH="$PWD/.tools/node24/bin:$PATH"`, lalu `umask 077` dan `npm start`. Sebelum mengirim, periksa tanpa mengetik bahwa General menuju main, sesi aktif, editor kosong dan Send aktif di form yang sama. Jika tidak cocok, hentikan; jangan memaksa kontrol. Owner mengirim satu teks sintetis Inggris dari General. Periksa satu prompt dan balasan baru yang sesuai tepat sekali, bukan riwayat.
+4. Tekan Ctrl+C sekali dan tunggu proses berhenti. Jangan hapus database, draf atau lock. Jika hasil tidak pasti, periksa aksi asal sebelum melanjutkan. Perilaku form, label Chats, isi pesan dan ID giliran belum terkonfirmasi di sesi nyata.
 
 1. Terima hanya teks Owner di General bot yang dikonfigurasi. Tolak pengirim dan rute lain sebelum membuka Muse. Jangan teruskan perintah lokal sebagai prompt.
 2. Gunakan `BrowserSession`. Pastikan profil tepat, Muse login, editor dan main chat siap. Tahan jika ada draf atau tujuan meragukan. Catat klaim sebelum mengirim. Cocokkan pesan keluar serta balasan dengan giliran asal, bukan teks terakhir.

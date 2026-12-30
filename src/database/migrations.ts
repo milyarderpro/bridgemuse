@@ -140,6 +140,16 @@ const migrations = [
   CREATE UNIQUE INDEX question_notification ON deliveries (task_id, muse_message_id, version)
     WHERE notification_event = 'question';`,
   `ALTER TABLE tasks ADD COLUMN checkpoint_revision INTEGER NOT NULL DEFAULT 0 CHECK (checkpoint_revision >= 0);`,
+  `CREATE TABLE telegram_updates (
+    bot_id TEXT NOT NULL,
+    update_id INTEGER NOT NULL CHECK (update_id > 0),
+    conversation_id TEXT NOT NULL REFERENCES conversations,
+    message_id INTEGER NOT NULL CHECK (message_id > 0),
+    task_id TEXT UNIQUE,
+    FOREIGN KEY (task_id, conversation_id) REFERENCES tasks (task_id, conversation_id),
+    PRIMARY KEY (bot_id, update_id),
+    UNIQUE (conversation_id, message_id)
+  ) STRICT;`,
 ];
 
 export function migrate(database: DatabaseSync): void {
