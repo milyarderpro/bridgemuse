@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempDisposableSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
@@ -26,9 +27,9 @@ const access = compileAccountAccess({
 });
 
 function databasePath(context: TestContext): string {
-  const directory = mkdtempSync(join(import.meta.dirname, '../../storage/recovery-test-'));
-  context.after(() => rmSync(directory, { recursive: true }));
-  return join(directory, 'bridge.db');
+  const directory = mkdtempDisposableSync(join(tmpdir(), 'bridgemuse-recovery-'));
+  context.after(() => directory.remove());
+  return join(directory.path, 'bridge.db');
 }
 
 type Store = ReturnType<typeof openBridgeStore>;

@@ -62,8 +62,12 @@ function readAction(row: Row, task: Task): Action {
   };
 }
 
-export function actionClaims(database: DatabaseSync, records: ReturnType<typeof conversationRoutes>
-  & ReturnType<typeof taskRecords> & ReturnType<typeof deliveryRecords>) {
+export function actionClaims(
+  database: DatabaseSync,
+  records: Pick<ReturnType<typeof conversationRoutes>, 'getRoute'>
+    & Pick<ReturnType<typeof taskRecords>, 'getTask'>
+    & Pick<ReturnType<typeof deliveryRecords>, 'getDelivery'>,
+) {
   const selectLogical = database.prepare('SELECT * FROM action_claims WHERE kind = ? AND logical_key = ?');
   const selectById = database.prepare('SELECT * FROM action_claims WHERE action_id = ?');
 

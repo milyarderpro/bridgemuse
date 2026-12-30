@@ -22,19 +22,22 @@ Tidak ada prasyarat bot tambahan atau fase riset berikutnya. Bila implementasi d
 
 ## Lokasi referensi
 
-Skrip dan contoh yang dirujuk laporan tersedia di `research/spikes/` pada setiap checkout. Ini bukti historis untuk dibaca, bukan perintah eksekusi. Beberapa skrip lama memakai checkout SDK lokal `001-session/sdk/` yang bukan bagian Git. Untuk kode aplikasi gunakan dependensi proyek dari lockfile, bukan clone riset. Menjalankan skrip pada sesi nyata memerlukan [izin tersendiri](../AGENTS.md).
+Skrip dan contoh yang dirujuk laporan tersedia di `research/spikes/`. Ini bukti historis untuk dibaca, bukan perintah eksekusi. Beberapa skrip mengandalkan checkout SDK lokal `001-session/sdk/` yang bukan bagian Git. `003-windows/live-launch-smoke.mjs` juga mengacu pada modul identitas M1 lama yang sudah tidak ada di aplikasi saat ini. Untuk jalur aplikasi, lihat [titik masuk teknis](../docs/CONTEXT.md#titik-masuk-teknis). Menjalankan skrip pada sesi nyata memerlukan [izin tersendiri](../AGENTS.md).
 
-## Aturan eksperimen
+## Kondisi eksperimen 28 Desember 2026
 
-- Devo mengendalikan browser sendiri. M1 saja, pesan ke Muse hanya bahasa Inggris. Tanpa OpenCode; subagent Hermes hanya untuk review atau riset tanpa akses akun. Tidak perlu meminta uji login manual berulang. Jangan menyimpan rahasia, isi chat pribadi atau URL sesi di laporan.
-- Gunakan [launcher riset aktif](spikes/003-windows/launch-m1.cjs) saat Xfce `:90` bebas dari proses 1Browser yang memakai direktori sama. Direktori `~/.config/muse-bridge-vnc/1browser`, bukan `~/.config/1browser`. Jangan pakai skrip awal atau pembersihan ulang. Satu pembukaan profil, gunakan kembali halaman. Hentikan jika ada halaman tak dikenal. SDK 0.2.0 memakai konstruktor internal pada jalur ini. Baca [catatan 003](spikes/003-windows/README.md) sebelum mengganti versi.
-- Tiap eksperimen baru: satu folder bernomor di `spikes/` berisi pertanyaan, kondisi, metode, hasil aktual, bukti aman, batasan dan putusan. Perbarui tabel dan titik lanjut di sini. Koreksi eksperimen yang sama di laporan asal. Jangan ulangi pengujian yang sudah lulus tanpa perubahan relevan.
+- Devo mengendalikan browser sendiri pada profil yang saat itu bernama `M1`. Pesan uji berbahasa Inggris; OpenCode tidak digunakan. Subagent Hermes dibatasi pada review atau riset tanpa akses akun. Rahasia, isi chat pribadi dan URL sesi tidak dicatat dalam laporan.
+- [Launcher eksperimen 003](spikes/003-windows/launch-m1.cjs) menggunakan konstruktor internal SDK 0.2.0 dan membuka profil satu kali di Xfce `:90`, lalu memakai ulang halaman. Eksperimen memakai `~/.config/muse-bridge-vnc/1browser`, bukan `~/.config/1browser`, dan dihentikan bila ada halaman tak dikenal. Lihat [hasil 003](spikes/003-windows/README.md). Profil operasional aplikasi sekarang bernama `01`; `M1` adalah nama milestone.
 
-## Alat riset Devo
+## Pencatatan eksperimen
 
-`onebrowser-devtools` (`@the1browser/onebrowser-mcp@1.5.4`) terpasang untuk Devo, stdio terhubung dan 49 tools terdeteksi. Mode attach `http://127.0.0.1:9222`, statistik penggunaan dan CrUX dinonaktifkan, redaksi header sensitif aktif. Saat instalasi belum ada listener browser pada port tersebut. MCP bukan jalur uji M1; gunakan SDK. Bukan dependensi aplikasi.
+Tiap eksperimen baru: satu folder bernomor di `spikes/` berisi pertanyaan, kondisi, metode, hasil aktual, bukti aman, batasan dan putusan. Perbarui tabel dan titik lanjut di sini. Koreksi eksperimen yang sama di laporan asal. Jangan ulangi pengujian yang sudah lulus tanpa perubahan relevan.
 
-## Matriks eksperimen awal (bukan nomor fase)
+## Catatan alat saat riset
+
+Saat riset, `onebrowser-devtools` (`@the1browser/onebrowser-mcp@1.5.4`) terpasang untuk Devo, stdio terhubung dan 49 tools terdeteksi. Mode attach `http://127.0.0.1:9222`, statistik penggunaan dan CrUX dinonaktifkan, redaksi header sensitif aktif. Saat instalasi belum ada listener browser pada port tersebut. Riset M1 memakai SDK, bukan MCP; alat tersebut bukan dependensi aplikasi.
+
+## Matriks historis eksperimen awal (bukan nomor fase)
 
 Pisahkan observasi tanpa mengirim pesan dari uji aktif yang membuat chat dan memakai kuota. Gunakan hanya profil `M1`, chat uji baru bertanda unik dan file sintetis kecil. Jangan membaca isi chat pribadi, menyimpan cookie/token, menghapus data, mengubah profil, atau mengganggu sesi aktif. Tidak ada uji beban, reboot, atau generasi media berbiaya tanpa izin terpisah. Eksperimen terisolasi dari aplikasi dan layanan produksi.
 

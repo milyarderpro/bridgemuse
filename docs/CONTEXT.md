@@ -4,6 +4,8 @@
 
 **Titik awal:** M1 dan Tahap A ada di `main` (`597b7b1`). Pembukaan profil `01`, kesiapan Muse dan penutupan normal sudah diuji. Alur Telegram ↔ Muse belum terbukti di aplikasi. [Riwayat teknis](HISTORY.md) · [Aturan kerja](../AGENTS.md)
 
+**Perapian sebelum development fitur:** fondasi tetap di tempatnya. Tes SQLite/recovery dan lock CLI tidak lagi bergantung pada `storage/` atau launcher aktif; SQL, API store dan aturan klaim tidak berubah. Node 24.24.0: typecheck dan 154 tes lokal lulus, tanpa browser atau integrasi nyata. Saat alur chat diimplementasikan, cocokkan guard tugas terdahulu pada `claimAction` dengan R01.3: pekerjaan latar tidak boleh menghalangi chat yang masih menerima pesan. [Catatan perapian](HISTORY.md#perapian-repository-sebelum-development-fitur).
+
 Saat Owner meminta rencana, gunakan satu bagian untuk fitur pilihan: hasil, batas, ketergantungan yang belum tersedia, urutan alur dan bukti penerimaan. Bedakan rancangan, persetujuan dan mandat eksekusi.
 
 ## Arsitektur Hybrid Feature-Based
@@ -78,4 +80,4 @@ Periksa restart, sesi kedaluwarsa, draf, koneksi terputus dan hasil tersimpan ya
 - `npm run open-profile -- 01` adalah launcher, bukan bot. CLI dan recovery memakai [jalur sesi yang sama](../src/browser/browser-session.ts). Jangan menjalankan pengendali kedua. Gunakan Xfce `:90` dan binding privat. `01` nama profil; M1 nama fondasi.
 - [Akses](../src/config/account-access.ts) dari konfigurasi tepercaya. [SQLite](../src/database/bridge-store.ts): `openBridgeStore`, `claimAction` sebelum efek luar, `reconcileAction` setelah pelaksana lama berhenti, `retryDelivery` hanya untuk kegagalan pasti. Konflik revisi: baca ulang.
 - **Untuk integrasi yang diizinkan:** gunakan teks sintetis bahasa Inggris pada profil proyek. Jangan membuka riwayat pribadi, mengubah login atau mengganggu sesi lain. Sebelum uji nyata pastikan bot, tujuan uji dan akses yang diizinkan tersedia; bila belum, lanjutkan bagian lokal dan tandai integrasi belum terbukti.
-- Uji alur terkait di `tests/` dengan path eksplisit; jangan jalankan `node --test` tanpa path.
+- Uji alur terkait dengan `node --test tests/<modul>/<nama>.test.ts`; untuk regresi semua tes aplikasi gunakan `npm test` (terbatas pada `tests/`). Jangan jalankan `node --test` tanpa path.

@@ -29,7 +29,11 @@ export function openBridgeStore(path: string, access: AccountAccess) {
     const files = fileRecords(database, tasks);
     const deliveries = deliveryRecords(database, { ...tasks, ...files });
     const records = { ...routes, ...tasks, ...messages, ...files, ...deliveries };
-    const actions = actionClaims(database, records);
+    const actions = actionClaims(database, {
+      getRoute: routes.getRoute,
+      getTask: tasks.getTask,
+      getDelivery: deliveries.getDelivery,
+    });
 
     /** Reads the authorized recovery state in one snapshot that ends before returning. */
     function readTaskRecoverySnapshot(principal: Principal, taskId: string) {

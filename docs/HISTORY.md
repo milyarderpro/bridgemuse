@@ -4,6 +4,12 @@
 
 Catatan berikut adalah rekaman pada waktu penerimaan, bukan instruksi kerja atau izin akses. Sebutan M2–M6 dan kriteria lama tidak mengatur rilis baru. Versi lengkap sebelum konsolidasi dapat dibaca dengan `git show 597b7b1:docs/MVP_IMPLEMENTATION_PLAN.md` atau `git show 597b7b1:docs/BLUEPRINT.md`.
 
+## Perapian repository sebelum development fitur
+
+**30 Desember 2026 · baseline `a0de40e` (R29).** Audit struktur, kode, tes, dependensi, dokumentasi dan pemisahan data privat tidak menemukan siklus impor runtime yang memerlukan perpindahan modul. Fixture database/recovery dan uji lock CLI dipindahkan ke direktori sementara; `actionClaims` kini menerima hanya tiga pembaca yang digunakannya. README ditambahkan dan rujukan riset lama ditandai historis. Tidak ada perubahan fitur, dependensi, SQL atau alur browser.
+
+**Verifikasi:** Node 24.24.0, `npm run typecheck` dan `npm test` (154 lulus); fixture dibersihkan setelah tes. Tidak ada uji integrasi nyata. Aturan tugas terdahulu terhadap chat yang siap dan perubahan sinyal login tanpa navigasi tetap perlu dibuktikan saat integrasi terkait; parser Muse dan lifecycle browser tidak dirombak.
+
 ## Keputusan produk
 
 - **30 Desember 2026 · R29** — Owner memilih Hybrid Feature-Based agar alur pengguna mudah ditelusuri tanpa menggandakan integrasi. Fondasi tetap di tempatnya; domain dan adaptor baru ditambahkan saat ada implementasi yang memakainya. Keputusan ini tidak mengubah katalog, memulai FT01 atau menyetujui pemecahan fitur.
@@ -33,7 +39,7 @@ Catatan berikut adalah rekaman pada waktu penerimaan, bukan instruksi kerja atau
 
 - **28 Desember 2026 · R15** — Pemilik menetapkan Telegram sebagai cermin dua arah chat Muse, bukan bot pelaporan tugas. Tidak ada tombol atau pesan tambahan buatan Bridge.
 
-- **28 Desember 2026 · R14** — Dokumen ini hanya untuk konsep, kebutuhan dan keputusan produk. Catatan eksperimen R05–R13 dipindahkan ke [buku kerja riset](../research/README.md).
+- **28 Desember 2026 · R14** — Blueprint saat itu dibatasi pada konsep, kebutuhan dan keputusan produk. Catatan eksperimen R05–R13 dipindahkan ke [buku kerja riset](../research/README.md).
 
 - **28 Desember 2026 · R04** — Pemilik memilih SDK 1Browser + Puppeteer Core. Extension di luar MVP. Desktop virtual diusulkan karena SDK tidak mendukung headless native.
 
@@ -55,7 +61,7 @@ Catatan berikut adalah rekaman pada waktu penerimaan, bukan instruksi kerja atau
 
 ### Breakdown retrospektif — bukan pembukaan ulang
 
-Acuan: [PRD](PRD.md) §2 dan §5, rencana lama (`597b7b1`) §3 M1 dan §4 A01/A02/A03/A17. Nomor berikut merinci tiga paket, bukan task baru. Audit membaca implementasi, tes dan hasil sebelumnya, tanpa mengulang sesi nyata.
+Acuan historis: `git show 8fc7571:docs/PRD.md` (§2 dan §5), serta rencana lama (`597b7b1`) §3 M1 dan §4 A01/A02/A03/A17. Nomor berikut merinci tiga paket, bukan task baru. Audit membaca implementasi, tes dan hasil sebelumnya, tanpa mengulang sesi nyata. Pemeriksaan identitas native di M1.8 kemudian digantikan oleh verifikasi sesi R25.
 
 | Langkah | Kriteria dan bukti | Batas |
 |---|---|---|
@@ -70,11 +76,12 @@ Acuan: [PRD](PRD.md) §2 dan §5, rencana lama (`597b7b1`) §3 M1 dan §4 A01/A0
 | M1.9 · T03 | P03.1: log uji aplikasi pesan 4127: ready → ready; puncak 1 halaman, 2 jendela termasuk 1 pemilih sementara; akhir 1 halaman, 1 jendela, 0 pemilih. | Pemakaian ulang sesi aktif, bukan simulasi crash. |
 | M1.10 · T03 | P03/R03: tes lokal membedakan putus kontrol, tab hilang, proses mati dan kepemilikan asing. Penutupan normal nyata berhasil. | Belum ditemukan rekaman puncak relaunch setelah crash nyata; tutup tanpa chat tidak membuktikan keamanan draf aktif. |
 
-Jejak: `src/config/`, `src/database/`, `src/browser/`, `src/muse/muse-identity.ts`, `src/recovery/` dan tes terkait di `tests/`. Pengujian gangguan gabungan tetap mengikuti M6; jangan mematikan sesi nyata untuk audit.
+Jejak di `8fc7571`: `src/config/`, `src/database/`, `src/browser/`, `src/muse/muse-identity.ts`, `src/recovery/` dan tes terkait di `tests/`. Pengujian gangguan gabungan saat itu direncanakan untuk M6.
 
 ### Penutupan
 
-Pemetaan, pemulihan SQLite dan sesi nyata satu tab memenuhi syarat masuk M2. Perbaikan siklus browser sudah diverifikasi. Pertahankan [jalur riset 003](../research/spikes/003-windows/launch-m1.cjs). Bukti satu profil tidak membuktikan multiakun. Checkpoint lokal `milestone-m1` direkonstruksi setelah M2 mulai, bukan snapshot historis identik. Perubahan M2 pada konfirmasi prompt dan transaksi bertingkat dipisahkan. Salinan M1 terisolasi: Node 24.24.0, strict dan 127/127 tes lokal lulus; sesi nyata tidak diulang.
+Pemetaan, pemulihan SQLite dan sesi nyata satu tab memenuhi syarat masuk M2. Perbaikan siklus browser sudah diverifikasi; [jalur riset 003](../research/spikes/003-windows/launch-m1.cjs) menjadi referensi saat itu. Bukti satu profil tidak membuktikan multiakun. Checkpoint lokal `milestone-m1` direkonstruksi setelah M2 mulai, bukan snapshot historis identik. Perubahan M2 pada konfirmasi prompt dan transaksi bertingkat dipisahkan. Salinan M1 terisolasi: Node 24.24.0, strict dan 127/127 tes lokal lulus; sesi nyata tidak diulang.
+
 ## Tahap A — Partial Rewrite M1 saja
 
 **R25 · Tahap A selesai (29 Desember 2026, 21:59 WIB).** Dari checkout `refactor/phase-a`, jalankan `npm run open-profile -- 01`. CLI dan recovery memakai satu jalur `BrowserSession`; pembukaan, kesiapan Muse dan tutup normal terbukti pada profil `01` di Xfce `:90`. Penutupan ini bukan rilis, merge, atau penerimaan multiakun.

@@ -1,17 +1,15 @@
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempDisposableSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { TestContext } from 'node:test';
 import { compileAccountAccess } from '../../src/config/account-access.ts';
 import type { TaskInput } from '../../src/database/tasks.ts';
 import type { AgentPrincipal, TelegramPrincipal, TelegramLocation } from '../../src/database/conversation-routes.ts';
 
 export function databaseFile(context: TestContext): string {
-  const storage = new URL('../../storage/', import.meta.url);
-  mkdirSync(storage, { recursive: true });
-  const folder = mkdtempSync(fileURLToPath(new URL('m1-t02-', storage)));
-  context.after(() => rmSync(folder, { recursive: true }));
-  return join(folder, 'bridge.sqlite');
+  const directory = mkdtempDisposableSync(join(tmpdir(), 'bridgemuse-database-'));
+  context.after(() => directory.remove());
+  return join(directory.path, 'bridge.sqlite');
 }
 
 export function trustedAccess({ grantAgentX = true, accountA = 'account-a' } = {}) {

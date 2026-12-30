@@ -14,7 +14,7 @@
 | [FT02](../BRIDGEMUSE.md#ft02) | T01–T02, T03, P02, P03, R01.2 | Navigasi dan rute beberapa chat tidak mensyaratkan pekerjaan serentak. Lampiran pertama memakai FT03. |
 | [FT03](../BRIDGEMUSE.md#ft03) | T05, T03.1, R02.2–R02.3, R03.3 | Transfer file bersama. Uji penerimaan Telegram dan Agent Hermes secara terpisah. Keberhasilan satu kanal bukan bukti kanal lain. |
 | [FT04](../BRIDGEMUSE.md#ft04) | T04, R01.3, R02.2, R03.4 | Owner menjawab di Telegram. Lintas topik memakai FT02. Tidak mengatur cara Agent Hermes menjawab. |
-| [FT05](../BRIDGEMUSE.md#ft05) | H01–H02, T05 kecuali T05.4, R01.3, R02 | Jalur MCP mandiri. Pertanyaan mengikuti H01.3 tanpa memerlukan FT04. Lampiran memerlukan kemampuan file FT03, bukan bot Telegram. |
+| [FT05](../BRIDGEMUSE.md#ft05) | H01–H02, T05 kecuali T05.4 dan bagian khusus Telegram di T05.5, R01.3, R02 | Jalur MCP mandiri. Pertanyaan mengikuti H01.3 tanpa memerlukan FT04. Lampiran memerlukan kemampuan file FT03, bukan bot Telegram. |
 | [FT06](../BRIDGEMUSE.md#ft06) | H03.1–H03.2, P01, P02.3, R04.1 | Bot tetap per akun. Pemilihan akun untuk Agent Hermes memakai FT05. Kelanjutan tidak memilih ulang akun. |
 | [FT07](../BRIDGEMUSE.md#ft07) | H03.3, R01, R02, P02–P03 | Ukur giliran dan ketepatan tujuan saat beberapa chat aktif. Lintas akun memerlukan FT06, tidak demikian untuk satu akun. |
 | [FT08](../BRIDGEMUSE.md#ft08) | R02–R04, P01.3, P03 | Uji operasi dan pemulihan gabungan. Perlindungan dasar tidak menunggu FT08. |
@@ -82,7 +82,7 @@ Perintah navigasi adalah kendali lokal; jangan mengirimnya sebagai prompt atau m
 | T03.3 | Saat satu pesan berubah, perbarui padanannya, bukan mengirim tiap perubahan sebagai pesan baru. | Perubahan termasuk koreksi di tengah teks, perpindahan chat dan teks panjang tetap berakhir dengan isi utuh dan urut. Jika harus dipecah, perbarui bagian terkait tanpa menggandakan versi lama. |
 | T04.1 | Pertanyaan teks atau pilihan native harus sampai ke Owner. Label, urutan dan konteks pilihan tetap sama. | Setelah pindah topik, satu pilihan yang masih aktif menekan kontrol asli pada pesan, giliran dan profil semula. Bukan mengirim label sebagai teks. Jawaban Muse selanjutnya kembali ke topik itu. |
 | T04.2 | Hanya Owner yang boleh memilih; cegah tindakan ganda dan jangan menyetujui tindakan sensitif otomatis. | Abaikan klik ganda, tombol kedaluwarsa, sudah dijawab, berubah atau salah pengirim. Nonaktifkan padanan setelah pilihan terkonfirmasi. Jika konfirmasi terputus, periksa status asli sebelum tindakan lain. |
-| T04.3 | **F04.** Saat ada pertanyaan, teruskan teks baru apa adanya ke chat yang sama jika editor native mengizinkan. Jangan menebak apakah teks menjawab atau mengubah instruksi. | Jika hanya tombol tersedia, jangan klik otomatis, mengubah teks jadi pilihan atau mengirim teks tertunda diam-diam setelah kontrol berubah. Sampaikan kendala terpisah. Pesan yang sudah antre sebelum pertanyaan tidak otomatis menjadi jawaban. |
+| T04.3 | **F04.** Saat ada pertanyaan, teruskan teks baru apa adanya ke chat yang sama jika editor native mengizinkan. Jangan menebak apakah teks menjawab atau mengubah instruksi. | Jika hanya tombol tersedia, jangan klik otomatis, mengubah teks jadi pilihan atau mengirim teks tertunda diam-diam setelah kontrol berubah. Sampaikan kendala terpisah. Jangan perlakukan pesan lama sebagai jawaban otomatis. |
 
 ### 3.3 Media dua arah — berlaku juga untuk Agent Hermes
 

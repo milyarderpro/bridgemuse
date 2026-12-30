@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempDisposableSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { runOpenProfile } from '../../src/cli/open-profile.ts';
 import { parseBrowserProfileBinding } from '../../src/config/browser-profile-bindings.ts';
@@ -85,15 +87,23 @@ test('blocked, startup failure and lost control never retry or close the workspa
   }
 });
 
-test('the package command locks the CLI before starting project Node', async () => {
+test('the package command locks the CLI before starting project Node', async (context) => {
   const root = new URL('../../', import.meta.url);
   const pkg = JSON.parse(readFileSync(new URL('package.json', root), 'utf8'));
   const command = '/usr/bin/flock --nonblock --no-fork src/cli/open-profile.ts .tools/node24/bin/node src/cli/open-profile.ts';
   assert.equal(pkg.scripts['open-profile'], command);
   assert.equal(pkg.scripts.m1, undefined);
-  // Grab the same lock without running a CLI that could read a real binding or start a browser.
+
+  const directory = mkdtempDisposableSync(join(tmpdir(), 'bridgemuse-open-profile-'));
+  context.after(() => directory.remove());
+  const cwd = directory.path;
+  mkdirSync(join(cwd, 'src/cli'), { recursive: true });
+  writeFileSync(join(cwd, 'src/cli/open-profile.ts'), "console.log('fixture launcher ran');\n");
+  mkdirSync(join(cwd, '.tools/node24/bin'), { recursive: true });
+  symlinkSync(process.execPath, join(cwd, '.tools/node24/bin/node'));
+
   const lock = spawn('/usr/bin/flock', ['--exclusive', 'src/cli/open-profile.ts', '/usr/bin/cat'], {
-    cwd: root, stdio: ['pipe', 'pipe', 'pipe'],
+    cwd, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const lockExit = once(lock, 'exit');
   try {
@@ -101,7 +111,9 @@ test('the package command locks the CLI before starting project Node', async () 
     lock.stdin.write('locked\n');
     await Promise.race([acquired, lockExit.then(() => assert.fail('could not acquire fixture lock'))]);
     const [executable, ...args] = command.split(' ');
-    const duplicate = spawn(executable, [...args, 'invalid-test-label'], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+    const duplicate = spawn(executable, [...args, 'invalid-test-label'], {
+      cwd, stdio: ['ignore', 'pipe', 'pipe'], timeout: 5_000,
+    });
     let output = '';
     duplicate.stdout.on('data', (data) => { output += String(data); });
     duplicate.stderr.on('data', (data) => { output += String(data); });
