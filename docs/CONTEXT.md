@@ -6,6 +6,34 @@
 
 Saat Owner meminta rencana, gunakan satu bagian untuk fitur pilihan: hasil, batas, ketergantungan yang belum tersedia, urutan alur dan bukti penerimaan. Bedakan rancangan, persetujuan dan mandat eksekusi.
 
+## Arsitektur Hybrid Feature-Based
+
+**Satu aplikasi modular.** Vertical slice menentukan urutan pengerjaan dari input sampai hasil. Folder menentukan tempat aturan dan integrasi dirawat. Satu slice boleh menyentuh beberapa modul; satu modul bisa dipakai banyak fitur.
+
+| Lokasi di `src/` | Tanggung jawab | Kondisi |
+|---|---|---|
+| `app.ts` | Merangkai layanan, memasang penangan kanal dan mengatur kapan layanan dimulai dan dihentikan. Bukan tempat keputusan fitur. | Saat layanan pertama diperlukan |
+| `features/<domain>/` | Mengatur alur pengguna: validasi hak, pilih rute, jalankan tindakan melalui modul terkait, simpan status dan tentukan hasil untuk peminta. | Mulai dengan alur pertama |
+| `telegram/`, `mcp/` | Menerima input, memeriksa identitas kanal, memanggil alur dengan data aplikasi dan mengirim hasil ke tujuan yang ditetapkan. | Per kanal saat digunakan |
+| `muse/` | Interaksi halaman Muse: editor, tindakan, pengamatan dan pembacaan hasil. | Sudah ada untuk kesiapan sesi |
+| `browser/` | Proses 1Browser, profil, jendela, tab dan sesi bersama. | Sudah ada |
+| `config/`, `database/` | Validasi konfigurasi dan akses; penyimpanan rute, pekerjaan, aksi dan hasil. | Sudah ada |
+| `recovery/`, `cli/` | Pemulihan pekerjaan dan perintah operasional. CLI pembuka profil bukan pintu masuk bot. | Sudah ada |
+
+**Panduan nama di `features/`**, bukan daftar folder yang harus dibuat:
+
+- `messaging/` mengatur pengiriman dan pencerminan pesan; `conversations/` mengatur hubungan topik dan chat.
+- `media/` mengatur alur file; `interactions/` menangani pertanyaan dan pilihan.
+- `delegation/` mengatur tugas Agent Hermes; `accounts/` memilih akun; `scheduling/` menentukan giliran pekerjaan.
+
+Gunakan satu aturan untuk semua kanal yang membutuhkannya. Misalnya, Telegram dan MCP memakai alur file yang sama, tetapi cara menyerahkan hasil tetap milik adaptor masing-masing. Fondasi tidak perlu dipindahkan ke `features/`.
+
+**Contoh penelusuran FT01 (target, belum diimplementasikan):**
+
+1. `telegram/` menerima teks General. `features/messaging/` memeriksa akses dan tujuan, lalu menggunakan sesi yang sama untuk mengirim lewat `muse/`.
+2. Saat ada balasan, `features/messaging/` mencocokkannya dengan giliran asal dan menyimpan status lewat `database/`. `telegram/` mengirim hasil ke General asal. Kegagalan pengiriman tidak mengulang pekerjaan Muse.
+3. Perubahan format Telegram ditangani di `telegram/`, perubahan tombol Muse di `muse/`, perubahan keputusan menerima pesan di `features/messaging/`. Uji alur di `tests/features/messaging/` dan perilaku adaptor di tes masing-masing.
+
 ## FT01 · Bahan rencana, belum untuk dieksekusi
 
 [Chat teks lewat Telegram](../BRIDGEMUSE.md#ft01) · [Peta persyaratan](PRD.md#peta-persyaratan) · **0/3 alur diterima**. Rancangan di bawah berasal dari rencana awal chat teks. Belum ada mandat untuk memulai development FT01.
@@ -50,4 +78,4 @@ Periksa restart, sesi kedaluwarsa, draf, koneksi terputus dan hasil tersimpan ya
 - `npm run open-profile -- 01` adalah launcher, bukan bot. CLI dan recovery memakai [jalur sesi yang sama](../src/browser/browser-session.ts). Jangan menjalankan pengendali kedua. Gunakan Xfce `:90` dan binding privat. `01` nama profil; M1 nama fondasi.
 - [Akses](../src/config/account-access.ts) dari konfigurasi tepercaya. [SQLite](../src/database/bridge-store.ts): `openBridgeStore`, `claimAction` sebelum efek luar, `reconcileAction` setelah pelaksana lama berhenti, `retryDelivery` hanya untuk kegagalan pasti. Konflik revisi: baca ulang.
 - **Untuk integrasi yang diizinkan:** gunakan teks sintetis bahasa Inggris pada profil proyek. Jangan membuka riwayat pribadi, mengubah login atau mengganggu sesi lain. Sebelum uji nyata pastikan bot, tujuan uji dan akses yang diizinkan tersedia; bila belum, lanjutkan bagian lokal dan tandai integrasi belum terbukti.
-- Gunakan TypeScript strict dan pola modul yang ada. Batasi Puppeteer di `browser/` dan `muse/`, selector Muse di `muse/`. Uji alur terkait di `tests/` dengan path eksplisit; jangan jalankan `node --test` tanpa path.
+- Uji alur terkait di `tests/` dengan path eksplisit; jangan jalankan `node --test` tanpa path.

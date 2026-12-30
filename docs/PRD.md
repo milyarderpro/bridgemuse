@@ -1,6 +1,6 @@
 # BridgeMuse · Spesifikasi produk
 
-**R28 · 30 Desember 2026** · [Katalog Owner](../BRIDGEMUSE.md) · [Rencana dan progres](CONTEXT.md) · [Riwayat](HISTORY.md) · [Riset](../research/README.md)
+**R29 · 30 Desember 2026** · [Katalog Owner](../BRIDGEMUSE.md) · [Rencana dan progres](CONTEXT.md) · [Riwayat](HISTORY.md) · [Riset](../research/README.md)
 
 ## Peta persyaratan
 
@@ -38,7 +38,7 @@ Jika B selesai dulu, X dapat menilai hasil B tanpa menunggu A. Jika A/X2 bertany
 - **R01, R04, R18:** produk mandiri, SDK resmi 1Browser + Puppeteer Core. Satu jendela kerja dan satu tab Muse per profil aktif. Tanpa Electron, extension atau mode gabungan. Muse4AI bukan kode dasar maupun dependensi. Virtual-Desktop dan instalasi 1Browser tetap terpisah.
 - **R15–R17:** Telegram mencerminkan isi dan interaksi, bukan tampilan piksel atau laporan hasil. Topik menggantikan konsep satu chat aktif global. Satu layanan melayani semua bot pribadi, bukan bot Agent Hermes. Tidak ada `/account`.
 - **R25:** Owner bertanggung jawab atas akun di profil tetap. Jika Owner login dengan akun lain pada profil yang benar, Bridge tidak mendeteksinya dan data dapat masuk ke akun tersebut.
-- **Desain teknis:** satu layanan modular TypeScript di Node 24, SQLite dan disk privat pada VPS. 1Browser SDK dengan `puppeteer-core`, berjendela pada Xfce `:90`. Satu adaptor Muse untuk navigasi, aksi, pengamatan dan hasil. Tidak perlu tab baru untuk monitoring. Nama teknis `bridgemuse`, `bridgemuse.db`, `bridgemuse.service`, awalan `BRIDGEMUSE_`.
+- **Desain teknis:** satu layanan modular TypeScript dengan [arsitektur Hybrid Feature-Based](CONTEXT.md#arsitektur-hybrid-feature-based) di Node 24, SQLite dan disk privat pada VPS. 1Browser SDK dengan `puppeteer-core`, berjendela pada Xfce `:90`. Satu adaptor Muse untuk navigasi, aksi, pengamatan dan hasil. Tidak perlu tab baru untuk monitoring. Nama teknis `bridgemuse`, `bridgemuse.db`, `bridgemuse.service`, awalan `BRIDGEMUSE_`.
 - **Kandidat, bukan kewajiban instalasi:** grammY dengan long polling, penjadwalan dalam proses, SDK MCP TypeScript melalui Streamable HTTP lokal, webhook bertanda tangan, systemd dan journal.
 - **Di luar cakupan produk:** login otomatis, pengaturan akun/proxy/fingerprint, pemantauan kuota khusus, asisten AI atau subagent buatan Bridge, alat terpisah untuk setiap jenis konten, dashboard web, bot admin, sistem publik atau billing. Tidak ada janji bebas checkpoint atau isolasi memori internal Muse.
 

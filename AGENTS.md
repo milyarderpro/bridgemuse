@@ -8,11 +8,12 @@ Pilih solusi langsung yang memenuhi kebutuhan saat ini. Hemat langkah kerja, buk
 
 ## 2. Struktur dan batas modul
 
-- Letakkan kode di `src/` berdasarkan tanggung jawab, bukan versi, nomor fitur atau nama pembuat. Buat folder hanya saat dibutuhkan.
-- `cli/` merangkai alur perintah; `config/` memvalidasi konfigurasi dan akses; `database/` menangani penyimpanan; `recovery/` memulihkan pekerjaan.
-- `browser/` mengelola proses dan sesi; `muse/` menangani halaman, selector dan interaksi Muse. Batasi Puppeteer pada kedua modul ini.
-- Adaptor kanal seperti Telegram dan MCP menangani input dan pengiriman. Taruh aturan bersama di modul yang memilikinya, bukan salinan di tiap adaptor. Hindari `utils.ts` berisi fungsi tak terkait.
-- `tests/` mengikuti domain `src/`. Contoh: [account-bindings.ts](src/config/account-bindings.ts) → [account-bindings.test.ts](tests/config/account-bindings.test.ts). Tes lintas modul dinamai sesuai alur.
+Ikuti [peta arsitektur Hybrid Feature-Based](docs/CONTEXT.md#arsitektur-hybrid-feature-based). Satu aplikasi, alur per domain, integrasi dan fondasi dipakai bersama.
+
+- Mulai dari alur pengguna di `src/features/<domain>/`. Gunakan nama domain, bukan nomor fitur, versi atau nama pembuat. Tambah folder hanya bersama implementasi yang memerlukannya.
+- Fitur menentukan tindakan dan tujuan. Adaptor menerjemahkan input dan menjalankan operasi kanal. Jangan salin aturan antaradaptor atau biarkan satu kanal memanggil kanal lain.
+- Batasi Puppeteer di `browser/` dan `muse/`, selector Muse di `muse/`, SQL di `database/`. Jangan letakkan detail ini di fitur. Gunakan fungsi modul yang ada, bukan jalur kedua atau `utils.ts` serba guna.
+- `tests/` mengikuti `src/`, termasuk `tests/features/<domain>/`. Contoh: [account-bindings.ts](src/config/account-bindings.ts) → [account-bindings.test.ts](tests/config/account-bindings.test.ts). Tes lintas modul dinamai sesuai alur.
 - `research/` bukan kode aplikasi atau pengganti tes. `storage/` untuk data runtime privat, bukan Git.
 
 ## 3. Penamaan
