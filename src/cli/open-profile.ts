@@ -11,9 +11,12 @@ interface InteractiveWorkspace {
   disconnect(): Promise<void>;
 }
 
-function createWorkspace(profileId: string): InteractiveWorkspace {
+function createWorkspace(profileId: string, report: (line: string) => void): InteractiveWorkspace {
   const profileName = PROVISIONED_PROFILE_LABEL;
-  const control = createLinuxBrowserControl({ profileIds: [profileId], profileNames: new Map([[profileId, profileName]]) });
+  const control = createLinuxBrowserControl({
+    profileIds: [profileId], profileNames: new Map([[profileId, profileName]]),
+    reportStage: (stage) => report(`Profile 01: stage ${stage}.`),
+  });
   const session = new BrowserSession({
     // This local command has no account routing; the label is only an internal session binding.
     bindings: [{ profileId, museAccountId: profileName }],
@@ -45,7 +48,7 @@ export async function runOpenProfile(args: readonly string[], {
   }
   let control: InteractiveWorkspace | undefined;
   try {
-    control = workspace(profileId);
+    control = workspace(profileId, report);
     await control.start();
     const readiness = await control.ensureReady(profileId);
     if (readiness.status === 'blocked') {

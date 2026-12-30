@@ -479,7 +479,7 @@ async function controlledBrowser(
   };
 }
 
-export function createLinuxBrowserControl(options: Pick<LocalBrowserOptions<Page>, 'profileIds'> & {
+export function createLinuxBrowserControl(options: Pick<LocalBrowserOptions<Page>, 'profileIds' | 'reportStage'> & {
   desktop?: TrustedXfceEnvironment;
   prepareMuse?: LocalBrowserOptions<Page>['prepareMuse'];
   profileNames?: ReadonlyMap<string, string>;
@@ -490,6 +490,7 @@ export function createLinuxBrowserControl(options: Pick<LocalBrowserOptions<Page
   const allowProcessClose = options.allowProcessClose === true;
   return new LocalBrowserControl({
     profileIds: options.profileIds,
+    reportStage: options.reportStage,
     prepareMuse: options.prepareMuse ?? prepareMuseWorkspace,
     platform: {
       directoryStatus: linuxDirectoryStatus,

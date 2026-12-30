@@ -4,7 +4,7 @@ import { AbortController } from 'abort-controller';
 import { runApp } from '../src/app.ts';
 import { parseTelegramConfig } from '../src/config/telegram.ts';
 import { openBridgeStore } from '../src/database/bridge-store.ts';
-import type { ChatMessage, MainChat } from '../src/muse/main-chat.ts';
+import { WorkspaceBlocked, type ChatMessage, type MainChat, type UiStatus } from '../src/muse/main-chat.ts';
 import { readGeneralText } from '../src/telegram/general.ts';
 
 const synthetic = { token: '123:synthetic_secret', botId: '123', ownerTelegramUserId: '456', museAccountId: 'sample' };
@@ -60,7 +60,13 @@ test('entry keeps polling while one claimed turn mirrors progress and result to 
       openStore: () => store,
       workspace(binding) {
         assert.equal(binding.profileId, 'sample-profile');
-        return { async prepare() { return chat; }, async disconnect() { calls.push('disconnect'); } };
+        function prepare(): Promise<MainChat>;
+        function prepare(preflight: true): Promise<UiStatus>;
+        async function prepare(preflight = false): Promise<MainChat | UiStatus> {
+          if (preflight) throw new Error('Unexpected preflight');
+          return chat;
+        }
+        return { prepare, async disconnect() { calls.push('disconnect'); } };
       },
       transport: () => ({
         async getMe() { return { id: 123, is_bot: true }; },
@@ -102,6 +108,47 @@ test('ambiguous private configuration is rejected without including a secret in 
     `{"ownerTelegramUserId":"789",${json.slice(1)}`, JSON.stringify({ ...synthetic, botId: '789' })]) {
     assert.throws(() => parseTelegramConfig(bad, 'sample-profile'), error =>
       error instanceof Error && !error.message.includes(synthetic.token));
+  }
+});
+
+test('opt-in preflight prepares once after identity, suppresses notices and polls only on ready', async () => {
+  for (const status of ['ready', 'send-missing', 'open-uncertain', 'unexpected'] as const) {
+    const stop = new AbortController();
+    const calls: string[] = [];
+    const reports: string[] = [];
+    const result = await runApp(stop.signal, {
+      preflight: true,
+      readConfig: () => parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile'),
+      transport: () => ({
+        async getMe() { calls.push('getMe'); return { id: 123, is_bot: true }; },
+        async getUpdates() { calls.push('poll'); stop.abort(); return []; },
+        async sendMessage(): Promise<never> { calls.push('notice'); throw new Error('Unexpected notice'); },
+      }),
+      openStore: (_, access) => { calls.push('store'); return openBridgeStore(':memory:', access); },
+      workspace(binding, alertOwner, reportStage) {
+        calls.push(`workspace:${binding.profileId}`);
+        function prepare(): Promise<MainChat>;
+        function prepare(preflight: true): Promise<UiStatus>;
+        async function prepare(preflight = false): Promise<MainChat | UiStatus> {
+          assert.equal(preflight, true);
+          calls.push('prepare');
+          reportStage?.('sdk-open');
+          await alertOwner();
+          if (status === 'open-uncertain') throw new WorkspaceBlocked(status, synthetic.token);
+          if (status === 'unexpected') throw new Error(synthetic.token);
+          return status;
+        }
+        return { prepare, async disconnect() { calls.push('disconnect'); } };
+      },
+      report: line => reports.push(line),
+    });
+    assert.equal(result, status === 'ready' ? 0 : 1);
+    assert.deepEqual(calls, ['getMe', 'workspace:sample-profile', 'prepare',
+      ...(status === 'ready' ? ['store', 'poll'] : []), 'disconnect']);
+    assert.equal(reports[1], 'BridgeMuse preflight: stage sdk-open.');
+    assert.equal(reports[2], status === 'open-uncertain' ? 'BridgeMuse preflight: blocked (open-uncertain).' :
+      status === 'unexpected' ? 'BridgeMuse preflight: workspace unavailable.' : `BridgeMuse preflight: UI ${status}.`);
+    assert.ok(reports.every(line => !line.includes(synthetic.token)));
   }
 });
 

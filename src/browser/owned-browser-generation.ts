@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { LocalBrowserInventory } from './local-browser-inventory.ts';
 import type { WindowInventory, WindowTarget } from './local-browser-inventory.ts';
-import type { DraftSafety, LocalBrowserOptions, ManagedBrowser } from './local-browser-platform.ts';
+import type { DraftSafety, LocalBrowserOptions, ManagedBrowser, WorkspaceStage } from './local-browser-platform.ts';
 import { isInitialProfileUrl, isMusePage, isSameProfilePageUrl } from './local-browser-platform.ts';
 import type { ExpectedProfile, Occupancy, ProfileControlSdk, ProfilePage, ProfileSurface } from './session-control.ts';
 
@@ -36,17 +36,20 @@ export class OwnedBrowserGeneration<Page> {
   private readonly inventory: LocalBrowserInventory;
   private readonly profiles: ReadonlySet<string>;
   private readonly prepareMuse: LocalBrowserOptions<Page>['prepareMuse'];
+  private readonly reportStage?: (stage: WorkspaceStage) => void;
   private readonly pages = new Map<string, WorkPage<Page>>();
   private readonly uncertainOpens = new Set<string>();
   private snapshot?: WindowInventory;
   private busy = false;
   private stopping = false;
 
-  constructor(browser: ManagedBrowser<Page>, profiles: ReadonlySet<string>, prepare: LocalBrowserOptions<Page>['prepareMuse']) {
+  constructor(browser: ManagedBrowser<Page>, profiles: ReadonlySet<string>, prepare: LocalBrowserOptions<Page>['prepareMuse'],
+    reportStage?: (stage: WorkspaceStage) => void) {
     this.browser = browser;
     this.inventory = new LocalBrowserInventory(browser);
     this.profiles = profiles;
     this.prepareMuse = prepare;
+    this.reportStage = reportStage;
     this.sdk = {
       authenticate: () => {
         this.assertConnected();
@@ -164,11 +167,14 @@ export class OwnedBrowserGeneration<Page> {
         throw new Error('Browser inventory changed before profile open');
       }
       this.uncertainOpens.add(profileId);
+      this.reportStage?.('sdk-open');
       const page = await this.browser.sdk.openProfilePage(profileId);
+      this.reportStage?.('sdk-target-check');
       if (page.profileId !== profileId || !page.targetId || !this.browser.isLivePage(page) ||
           [...this.pages.values()].some((record) => record.page.targetId === page.targetId)) {
         throw new Error('SDK did not prove the requested profile target');
       }
+      this.reportStage?.('window-attribution');
       const after = await this.waitForWindowInventory(() => this.inventory.read(), (snapshot) =>
         !!this.getPageTarget(snapshot, page.targetId));
       const windowId = after?.windowIds.get(page.targetId);
@@ -202,6 +208,7 @@ export class OwnedBrowserGeneration<Page> {
 
   private async preparePage(record: WorkPage<Page>): Promise<void> {
     const { page } = record;
+    this.reportStage?.('initial-page-check');
     const initial = await this.waitForWindowInventory(() => this.refresh(), (snapshot) => {
       const target = this.getPageTarget(snapshot, page.targetId);
       return !!target && isSameProfilePageUrl(target.url, this.browser.pageUrl(page.page));
@@ -213,7 +220,11 @@ export class OwnedBrowserGeneration<Page> {
         (!isInitialProfileUrl(origin) && !isMusePage(origin))) {
       throw new Error('Unknown initial profile workspace');
     }
-    if (isInitialProfileUrl(origin)) await this.browser.navigate(page.page, origin);
+    if (isInitialProfileUrl(origin)) {
+      this.reportStage?.('muse-navigation');
+      await this.browser.navigate(page.page, origin);
+    }
+    this.reportStage?.('muse-target-check');
     const verified = await this.waitForWindowInventory(() => this.refresh(), (snapshot) =>
       this.hasMusePage(snapshot, page));
     if (!verified) throw new Error('Muse workspace is unverified');
@@ -244,6 +255,7 @@ export class OwnedBrowserGeneration<Page> {
         }
       }
       record.pendingPreparation = 'prepare';
+      this.reportStage?.('workspace-final-check');
       if (verified.picker) throw new Error('Startup picker remains');
       if (this.browser.focusPage && record.draftSafety?.isSafe()) {
         if (!this.hasOnlyWorkWindow(verified, record) || !this.isCurrentMusePage(verified, page)) return undefined;
@@ -280,6 +292,7 @@ export class OwnedBrowserGeneration<Page> {
     let verified = initial;
     const stillCurrent = () => this.isCurrentMusePage(verified, page);
     if (!stillCurrent()) throw new Error('Muse workspace is unverified');
+    this.reportStage?.('muse-draft-check');
     record.draftSafety = await this.prepareMuse(page, stillCurrent);
     if (!stillCurrent()) throw new Error('Muse workspace is no longer verified');
     if (!record.draftSafety || (verified.picker && !record.draftSafety.isSafe())) {
@@ -309,6 +322,7 @@ export class OwnedBrowserGeneration<Page> {
   }
 
   private async closeStartupPicker(inventory: WindowInventory, work: WorkPage<Page>): Promise<WindowInventory> {
+    this.reportStage?.('picker-close-proof');
     const picker = this.browser.launchPicker;
     if (!picker || picker.xWindow === work.xWindow) throw new Error('Startup picker window is unproven');
     const authorize = () => picker.targetId === inventory.picker?.id && this.inventory.isStartupPicker(picker.targetId) &&
@@ -320,12 +334,16 @@ export class OwnedBrowserGeneration<Page> {
     await this.browser.closePicker(picker.targetId, {
       targets: inventory.observedTargets, workWindowId: work.windowId, authorize,
       // Once sending starts, a lost reply permits observation, never a second close.
-      markCloseAttempted: () => { work.pickerCloseUnconfirmed = true; },
+      markCloseAttempted: () => {
+        work.pickerCloseUnconfirmed = true;
+        this.reportStage?.('picker-close-attempted');
+      },
       async refreshDraft() {
         if (!authorize()) throw new Error('Startup picker changed before draft check');
         await work.draftSafety?.refresh?.();
       },
     });
+    this.reportStage?.('picker-close-confirmation');
     const current = await this.waitForWindowInventory(() => this.refresh(), (snapshot) =>
       this.hasOnlyWorkWindow(snapshot, work));
     if (!current) throw new Error('Startup picker close is unconfirmed');

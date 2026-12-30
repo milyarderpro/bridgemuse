@@ -6,6 +6,7 @@ import { BrowserSession } from '../../src/browser/browser-session.ts';
 import { matchesLinuxTargets, observeLinuxStartup } from '../../src/browser/linux-browser-control.ts';
 import type { StartupPicker } from '../../src/browser/local-browser-inventory.ts';
 import type { CloseCapableBrowser } from '../../src/browser/owned-browser-generation.ts';
+import type { WorkspaceStage } from '../../src/browser/local-browser-platform.ts';
 import type { BlockReason, MuseReadiness, OwnerAlert } from '../../src/browser/session-control.ts';
 
 const location = {
@@ -14,6 +15,7 @@ const location = {
 
 function fixture(allowClose = true, audit?: (browser: ManagedBrowser<string>) => Promise<StartupPicker | undefined>) {
   const calls: string[] = [];
+  const stages: WorkspaceStage[] = [];
   const state: {
     directory: ReturnType<LocalBrowserPlatform<string>['directoryStatus']>;
     ownership: ReturnType<ManagedBrowser<string>['ownership']>;
@@ -89,6 +91,7 @@ function fixture(allowClose = true, audit?: (browser: ManagedBrowser<string>) =>
   };
   const control = new LocalBrowserControl<string>({
     profileIds: ['profile-a'],
+    reportStage: stage => stages.push(stage),
     platform: {
       directoryStatus: () => state.directory,
       async launch() {
@@ -108,7 +111,7 @@ function fixture(allowClose = true, audit?: (browser: ManagedBrowser<string>) =>
       return { isSafe: () => state.canUseMuse };
     },
   });
-  return { control, state, calls, changeTargets: () => targetChanged(), runtime, windowIds };
+  return { control, state, calls, stages, changeTargets: () => targetChanged(), runtime, windowIds };
 }
 
 async function verifyPreparedWorkspace(control: LocalBrowserControl<string>) {
@@ -291,7 +294,7 @@ test('picker recovery: the launch-captured browser_ui picker can lack a CDP Wind
 });
 
 test('staged picker close: navigates the exact new-tab page and proves Muse before closing', async () => {
-  const { control, calls, runtime, state, windowIds, changeTargets } = fixture();
+  const { control, calls, stages, runtime, state, windowIds, changeTargets } = fixture();
   windowIds.delete('picker');
   let openedTargetId: string | undefined;
   const open = runtime.sdk.openProfilePage;
@@ -333,10 +336,13 @@ test('staged picker close: navigates the exact new-tab page and proves Muse befo
   assert.deepEqual(calls, ['launch', 'open:profile-a', 'navigate:page-a:chrome://new-tab-page/', 'prepare', 'picker:picker']);
   assert.deepEqual(state.windows, ['0x2']);
   assert.deepEqual([...acceptedInventories], [1, 6, 5, 4]);
+  assert.deepEqual(stages, ['sdk-open', 'sdk-target-check', 'window-attribution', 'initial-page-check',
+    'muse-navigation', 'muse-target-check', 'muse-draft-check', 'picker-close-proof', 'picker-close-attempted',
+    'picker-close-confirmation', 'workspace-final-check']);
 });
 
 test('staged picker close: leaves the picker when F01 or editor readiness is unverified', async () => {
-  const { control, calls, state } = fixture();
+  const { control, calls, stages, state } = fixture();
   state.museReady = false;
   await control.start();
   const initial = await control.observe(location, 'profile-a');
@@ -344,6 +350,7 @@ test('staged picker close: leaves the picker when F01 or editor readiness is unv
   await assert.rejects(() => initial.sdk.openProfilePage('profile-a'));
   assert.deepEqual(state.windows, ['0x1', '0x2']);
   assert.deepEqual(calls, ['launch', 'open:profile-a', 'navigate:page-a:about:blank', 'prepare']);
+  assert.equal(stages.at(-1), 'muse-draft-check');
 });
 
 for (const { readiness, reason } of [

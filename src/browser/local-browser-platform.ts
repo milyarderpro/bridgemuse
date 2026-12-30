@@ -60,6 +60,7 @@ export interface DraftSafety {
 export interface LocalBrowserOptions<Page> {
   profileIds: readonly string[];
   platform: LocalBrowserPlatform<Page>;
+  reportStage?(stage: WorkspaceStage): void;
   /**
    * Verify the exact profile's Muse login (F01) and editor readiness before
    * returning a draft-safety proof. Return undefined if login or readiness
@@ -68,3 +69,7 @@ export interface LocalBrowserOptions<Page> {
    */
   prepareMuse(page: ProfilePage<Page>, stillCurrent: () => boolean): Promise<DraftSafety | undefined>;
 }
+
+export type WorkspaceStage = 'sdk-open' | 'sdk-target-check' | 'window-attribution' | 'initial-page-check' |
+  'muse-navigation' | 'muse-target-check' | 'muse-draft-check' | 'picker-close-proof' |
+  'picker-close-attempted' | 'picker-close-confirmation' | 'workspace-final-check';

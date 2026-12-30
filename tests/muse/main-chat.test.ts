@@ -43,15 +43,20 @@ function composer() {
     querySelectorAll(selector: string) {
       if (selector === 'textarea') return editors;
       if (selector.startsWith('button')) return selector.includes('a,') ? [...buttons, ...links] : buttons;
+      if (selector === '[data-message-id]' && !allowHistory) assert.fail('preflight inspected history');
       return [];
     },
   };
   const scope = { location, document };
   Object.assign(scope, { top: scope });
-  const execute = (kind: string) => runInNewContext(`(${inspectMainChat.toString()})(operation)`, {
-    window: scope, HTMLButtonElement: Control, HTMLTextAreaElement: Editor, Event,
-    operation: { kind, text: 'sample', baseline: { messages: [], busy: false } },
-  });
+  let allowHistory = true;
+  const execute = (kind: string) => {
+    allowHistory = kind !== 'preflight';
+    return runInNewContext(`(${inspectMainChat.toString()})(operation)`, {
+      window: scope, HTMLButtonElement: Control, HTMLTextAreaElement: Editor, Event,
+      operation: kind === 'preflight' ? { kind } : { kind, text: 'sample', baseline: { messages: [], busy: false } },
+    });
+  };
   return { execute, editor, editors, location, buttons, links, send, chats, effects, Control };
 }
 
@@ -73,8 +78,9 @@ test('page probe rejects side chats, foreign drafts and disabled or duplicated e
   editors.pop();
 });
 
-test('only a unique visible enabled Send owned by the editor permits input and click', () => {
-  for (const issue of ['missing', 'hidden', 'disabled', 'duplicate', 'unrelated', 'unowned']) {
+test('preflight reports the same Send guards as insertion and click, without reading history or changing the page', () => {
+  for (const [issue, expected] of [['missing', 'send-missing'], ['hidden', 'send-missing'], ['disabled', 'send-disabled'],
+    ['duplicate', 'send-ambiguous'], ['unrelated', 'send-unbound'], ['unowned', 'send-unbound']]) {
     const { execute, editor, effects, send, buttons, Control } = composer();
     if (issue === 'missing') buttons.pop();
     if (issue === 'hidden') send.visible = false;
@@ -82,6 +88,7 @@ test('only a unique visible enabled Send owned by the editor permits input and c
     if (issue === 'duplicate') buttons.push(new Control('Send'));
     if (issue === 'unrelated') send.form = {};
     if (issue === 'unowned') editor.form = send.form = null;
+    assert.equal(execute('preflight'), expected, issue);
     assert.equal(execute('insert'), undefined, issue);
     assert.equal(editor.value, '');
     assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
@@ -90,6 +97,8 @@ test('only a unique visible enabled Send owned by the editor permits input and c
     assert.equal(effects.clicks, 0);
   }
   const { execute, effects } = composer();
+  assert.equal(execute('preflight'), 'ready');
+  assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
   assert.ok(execute('insert'));
   assert.ok(execute('send'));
   assert.deepEqual(effects, { writes: 1, inputs: 1, clicks: 1 });
@@ -112,6 +121,44 @@ test('same-document logout with retained composer vetoes insertion and click des
       assert.equal(effects.clicks, 0);
     }
   }
+});
+
+test('managed preparation rechecks the same target and runs only the read-only preflight operation', async () => {
+  const { execute, buttons, send, effects } = composer();
+  buttons.pop();
+  const calls: string[] = [];
+  const page: ChatPage = {
+    async evaluate(inspect: unknown, operation?: unknown) {
+      assert.equal(inspect, inspectMainChat);
+      assert.ok(operation && typeof operation === 'object' && 'kind' in operation);
+      if (operation.kind !== 'read') assert.deepEqual(operation, { kind: 'preflight' });
+      const kind = String(operation.kind);
+      calls.push(kind);
+      return execute(kind);
+    },
+  };
+  const ready = { status: 'ready', page: { page, profileId: 'profile', targetId: 'main' } } as const;
+  const session = {
+    hasBinding: () => true, captureManualLoginGuard: () => () => true,
+    async ensureReady() { calls.push('ensure'); return ready; },
+    async recheckReadyPage(workspace: typeof ready.page) {
+      assert.equal(workspace, ready.page);
+      calls.push('recheck');
+      return ready;
+    },
+  };
+  const profile = { profileId: 'profile', museAccountId: 'sample' };
+  assert.deepEqual(await prepareMainChat(session, profile, true), { status: 'send-missing' });
+  assert.deepEqual(calls, ['ensure', 'recheck', 'preflight']);
+  assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
+  calls.length = 0;
+  buttons.push(send);
+  const checked = await prepareMainChat(session, profile, true);
+  assert.ok(checked.status === 'ready');
+  assert.deepEqual(calls, ['ensure', 'recheck', 'preflight']);
+  await checked.prepare();
+  assert.deepEqual(calls, ['ensure', 'recheck', 'preflight', 'recheck', 'read']);
+  assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
 });
 
 test('submission rejects a changed target before input and stale Flight login after input', async () => {

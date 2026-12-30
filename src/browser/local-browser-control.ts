@@ -93,7 +93,7 @@ export class LocalBrowserControl<Page> implements BrowserProcessControl<Page> {
       await browser.disconnect?.();
       throw new Error('Launched browser ownership or control is unproven');
     }
-    this.generation = new OwnedBrowserGeneration(browser, this.profiles, this.options.prepareMuse);
+    this.generation = new OwnedBrowserGeneration(browser, this.profiles, this.options.prepareMuse, this.options.reportStage);
     this.launchUnresolved = false;
   }
 }
