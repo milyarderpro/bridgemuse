@@ -13,7 +13,8 @@
   },
   "dependencies": {
     "@1browser/sdk": "https://codeload.github.com/the1browser/1browser/tar.gz/51f5c54f0ed522be0eaa9af3a39e5a70b27f6973",
-    "grammy": "^1.48.1"
+    "grammy": "^1.48.1",
+    "puppeteer-core": "25.3.0"
   },
   "devDependencies": {
     "@types/node": "24.19.5",
