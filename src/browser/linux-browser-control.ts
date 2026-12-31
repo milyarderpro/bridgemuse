@@ -1,15 +1,17 @@
 import { execFileSync } from 'node:child_process';
 import { lstatSync, readFileSync, statSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { Browser, CDPSession, LaunchOptions, Page, Target } from 'puppeteer-core';
+import { CDPSession, type Browser, type LaunchOptions, type Page, type Target } from 'puppeteer-core';
+import { PROVISIONED_PROFILE_LABEL } from '../config/browser-profile-bindings.ts';
 import { prepareMuseWorkspace } from '../muse/muse-session.ts';
+import { clickVerifiedProxyRetry } from './chromium-proxy-retry.ts';
 import { LocalBrowserControl } from './local-browser-control.ts';
 import type { StartupPicker, WindowTarget } from './local-browser-inventory.ts';
 import {
   linuxDirectoryStatus, linuxWindowsForPid, resolveXauthority,
 } from './linux-browser-evidence.ts';
 import { launchLinuxBrowserProcess, LINUX_STARTUP_TIMEOUT_MS } from './linux-browser-process.ts';
-import { isMusePage, isSameProfilePageUrl, LOCAL_BROWSER_LOCATION } from './local-browser-platform.ts';
+import { CHROMIUM_ERROR_URL, isMusePage, isSameProfilePageUrl, LOCAL_BROWSER_LOCATION, MUSE_HOME } from './local-browser-platform.ts';
 import type { LocalBrowserOptions, WorkspaceStage } from './local-browser-platform.ts';
 import { createOneBrowserSdkAdapter } from './one-browser-sdk.ts';
 import type { CloseCapableBrowser, ProcessCloseProof } from './owned-browser-generation.ts';
@@ -25,7 +27,6 @@ export interface TrustedXfceEnvironment {
   DBUS_SESSION_BUS_ADDRESS?: string;
 }
 
-const MUSE_HOME = 'https://muse.ai/?aymh_complete=1';
 const STARTUP_SETTLE_MS = 1_900;
 const STARTUP_POLL_MS = 200;
 const STARTUP_EMPTY_SAMPLES = 11; // Two seconds between the first and last empty samples.
@@ -358,9 +359,9 @@ async function controlledBrowser(
   const windows = () => ownership() === 'owned' ? linuxWindowsForPid(pid, desktop.DISPLAY, desktop.XAUTHORITY) : undefined;
   let openedTargetId: string | undefined;
 
-  async function windowId(targetId: string): Promise<number | undefined> {
+  async function windowId(targetId: string, timeout?: number): Promise<number | undefined> {
     try {
-      const result = await cdp.send('Browser.getWindowForTarget', { targetId });
+      const result = await cdp.send('Browser.getWindowForTarget', { targetId }, timeout === undefined ? undefined : { timeout });
       return Number.isSafeInteger(result.windowId) ? result.windowId : undefined;
     } catch {
       return undefined;
@@ -413,6 +414,29 @@ async function controlledBrowser(
       browser.on('targetdestroyed', listener);
       browser.on('targetchanged', listener);
       browser.on('disconnected', listener);
+    },
+    async retryMuseProxyError({ profileId, page, targetId: id }, proof) {
+      const authorize = () => hasControl() && id === openedTargetId && !page.isClosed() &&
+        page.browser() === browser && targetId(page.target()) === id && page.url() === CHROMIUM_ERROR_URL &&
+        proof.authorize();
+      if (profileNames?.get(profileId) !== PROVISIONED_PROFILE_LABEL || !authorize() ||
+          !proof.targets.some(target => target.id === id && target.kind === 'page' && target.url === proof.url)) return false;
+      // Reuse the pinned Puppeteer's existing main-frame session; do not attach a second one.
+      const frame = page.mainFrame();
+      if (!('client' in frame) || !(frame.client instanceof CDPSession) || frame.client.detached) return false;
+      const session = frame.client;
+      return clickVerifiedProxyRetry(session, proof.url, {
+        authorize: () => !session.detached && page.mainFrame() === frame && frame.client === session && authorize(),
+        markAttempted: proof.markAttempted,
+        async recheckInventory() {
+          if (!authorize()) return false;
+          const [liveWindowId, targetInfos] = await Promise.all([windowId(id, 1_500), readRawTargets(1_500)]);
+          const raw = targetInfos.filter(({ type }) => type !== 'browser');
+          return liveWindowId === proof.workWindowId &&
+            raw.every(({ type }) => type === 'page' || type === 'tab' || type === 'browser_ui' || type === 'other') &&
+            matchesLinuxTargets(proof.targets, raw, id);
+        },
+      });
     },
     async closePicker(targetId, proof) {
       if (targetId !== launchPicker?.targetId) throw new Error('Startup picker identity is unproven');

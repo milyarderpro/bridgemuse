@@ -90,6 +90,44 @@ export function deliveryRecords(database: DatabaseSync, records: ReturnType<type
       .map((row) => readDelivery(row, task));
   }
 
+  /** Reconstruct the confirmed Telegram text, including unchanged parts from earlier versions. */
+  function verifyConfirmedText(deliveries: Delivery[], replies: ReadonlyMap<string, { version: number; content: string }>,
+    receipts: ReadonlyMap<string | undefined, string | null>) {
+    if (!replies.size || !deliveries.length) conflict();
+    const activeParts = new Map<string, Map<number, { id: string; text: string }>>();
+    const sentIds = new Set<string>();
+    for (const delivery of [...deliveries].sort((a, b) => a.version - b.version)) {
+      const { source, telegramTextPart: operation, part } = delivery;
+      if ((source.kind !== 'message' && source.kind !== 'conversation-message') || !operation || delivery.status !== 'confirmed') conflict();
+      const reply = replies.get(source.museMessageId);
+      if (!reply || delivery.version > reply.version) conflict();
+      const receipt = receipts.get(delivery.deliveryId);
+      const parts = activeParts.get(source.museMessageId) ?? new Map();
+      activeParts.set(source.museMessageId, parts);
+      const before = parts.get(part);
+      if (operation.kind === 'send') {
+        if (before || !receipt || !/^[1-9]\d*$/u.test(receipt) || !Number.isSafeInteger(Number(receipt)) || sentIds.has(receipt)) conflict();
+        sentIds.add(receipt);
+        parts.set(part, { id: receipt, text: operation.text });
+      } else {
+        if (before?.id !== operation.messageId) conflict();
+        if (operation.kind === 'edit' && receipt === before.id) parts.set(part, { id: before.id, text: operation.text });
+        else if (operation.kind === 'delete' && receipt === 'deleted') parts.delete(part);
+        else conflict();
+      }
+    }
+    let previousTelegramId = 0;
+    for (const [id, reply] of replies) {
+      const parts = [...(activeParts.get(id) ?? [])].sort(([a], [b]) => a - b);
+      if (!parts.length || parts.some(([part], index) => part !== index) ||
+          parts.map(([, part]) => part.text).join('') !== reply.content) conflict();
+      for (const [, part] of parts) {
+        if (Number(part.id) <= previousTelegramId) conflict();
+        previousTelegramId = Number(part.id);
+      }
+    }
+  }
+
   function prepareDelivery(principal: Principal, input: DeliveryInput): Delivery {
     const { deliveryId, taskId, source, version, part, telegramTextPart } = input;
     requireId(deliveryId);
@@ -139,5 +177,5 @@ export function deliveryRecords(database: DatabaseSync, records: ReturnType<type
     });
   }
 
-  return { prepareDelivery, getDelivery, listDeliveries };
+  return { prepareDelivery, getDelivery, listDeliveries, verifyConfirmedText };
 }

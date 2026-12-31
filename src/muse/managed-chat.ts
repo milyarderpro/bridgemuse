@@ -10,7 +10,7 @@ import { observeMuse } from './muse-session.ts';
 import { bindMainChat, prepareMainChat, WorkspaceBlocked, type ChatPage, type MainChat, type SendProblem, type UiStatus } from './main-chat.ts';
 
 type RecoveryStore = Parameters<typeof planTaskRecovery>[0]['store'];
-export type ChatObserver = Pick<MainChat, 'read' | 'waitForChange' | 'targetId'>;
+export type ChatObserver = Pick<MainChat, 'read' | 'readReady' | 'waitForChange' | 'targetId'>;
 
 export interface ManagedChat {
   prepare(): Promise<MainChat>;

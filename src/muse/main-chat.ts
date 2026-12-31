@@ -3,13 +3,10 @@ import type { BrowserSession } from '../browser/browser-session.ts';
 import type { WorkspaceStage } from '../browser/local-browser-platform.ts';
 import type { BlockReason, ProfilePage } from '../browser/session-control.ts';
 import type { AgentProfile } from '../config/account-access.ts';
+import type { MessageIdentity } from '../database/general-checkpoint.ts';
 import type { MuseEvaluationPage } from './muse-session.ts';
 
-export interface MessageIdentity {
-  id: string;
-  turn: string;
-  role: 'user' | 'assistant';
-}
+export type { MessageIdentity } from '../database/general-checkpoint.ts';
 
 export interface ChatMessage extends MessageIdentity {
   text: string;
@@ -28,13 +25,14 @@ export interface ChatBaseline {
 
 export interface ChatSnapshot extends ChatBaseline {
   messages: (MessageIdentity | ChatMessage)[];
+  pendingOutgoing?: true;
 }
 
 export class BusyChat extends Error {}
 
 type ReadOperation = { kind: 'read'; history?: MessageIdentity[]; outgoing?: MessageIdentity;
   following?: MessageIdentity[]; exclusions?: MessageExclusions; captureDocument?: boolean;
-  anchor?: { documentEpoch: number; text: string } };
+  anchor?: { documentEpoch: number; text: string }; checkReady?: true };
 type WriteOperation = { kind: 'insert' | 'send'; baseline: ChatBaseline; text: string };
 type UiProbe = { kind: 'preflight' };
 const UI_STATUSES = ['ready', 'not-main', 'page-obstructed', 'editor-unsafe', 'login-conflict', 'busy',
@@ -110,13 +108,14 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   if (chats.length !== 1 || chats[0].closest('[inert], [aria-disabled="true"], :disabled, [data-message-id]')) {
     return blocked('chats-unverified');
   }
-  const sends = operation.kind === 'read' ? controls.filter(control => control.getAttribute('aria-label') === 'Send') :
+  const checksComposer = operation.kind !== 'read' || operation.checkReady;
+  const sends = !checksComposer ? controls.filter(control => control.getAttribute('aria-label') === 'Send') :
     allControls.filter(control => labels(control).some(label => label && /^send$/iu.test(label.trim())));
   if (sends.length > 1) return blocked('send-ambiguous');
   const busy = !!document.querySelector('[aria-label="Stop"], [aria-label="Stop task"]');
   const [send] = sends;
   let root: Element | null = null;
-  if (operation.kind !== 'read') {
+  if (checksComposer) {
     if (busy) return blocked('busy');
     const composerSelector = 'div[data-hatch-composer-chrome][data-hatch-composer-variant]';
     const markedRoots = Array.from(document.querySelectorAll(composerSelector)).filter(visible);
@@ -146,6 +145,7 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
           (markedRoot && send.closest(composerSelector) !== root) || send.form !== form ||
           (form && (!form.contains(editor) || !form.contains(send)))) return blocked('send-unbound');
     }
+    if (!Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set) return blocked('input-unavailable');
   }
 
   // Prove the complete ordered identity prefix before touching any message body.
@@ -170,9 +170,7 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
       lane.contains(editor) || lane.contains(chats[0]) || rows.some(row => row.parentElement !== lane))) {
     return blocked('chat-changed');
   }
-  if (operation.kind === 'preflight') {
-    return Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set ? 'ready' : 'input-unavailable';
-  }
+  if (operation.kind === 'preflight') return 'ready';
   const snapshot = { messages, busy, ...(operation.kind === 'read' && operation.captureDocument &&
     Number.isFinite(documentEpoch) && documentEpoch > 0 ? { documentEpoch } : {}) };
   const history = operation.kind === 'read' ? operation.history : operation.baseline.messages;
@@ -196,7 +194,12 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
       const current = tail[index];
       return current?.id !== previous.id || current.turn !== previous.turn || current.role !== previous.role;
     })) return;
-    const prompt = readMessageText(rows[history.length]);
+    const requestRow = rows[history.length];
+    const prompt = readMessageText(requestRow);
+    // An empty, structurally readable row can precede hydration. Malformed content still fails closed.
+    if (prompt === '' && operation.anchor && !operation.checkReady && requestRow.matches('[data-message-item]')) {
+      return { ...snapshot, pendingOutgoing: true };
+    }
     if (prompt === undefined || (operation.anchor && operation.anchor.text !== prompt)) return;
     messages[history.length] = { ...request, text: prompt };
     // A known old ID also disqualifies every assistant sibling under its current label.
@@ -207,7 +210,8 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
       const unlinked = identity.turn !== request.turn;
       // A different turn has no task provenance. Read its body only after a confirmed prompt and a second identity check.
       if (unlinked && (!operation.anchor || !operation.outgoing || !operation.following?.[index - history.length - 1])) continue;
-      const text = readMessageText(rows[index], unlinked);
+      const row = rows[index];
+      const text = readMessageText(row, unlinked || row.matches('[data-message-item]'));
       // Preserve the observed identity even if a new unlinked row fails the text boundary.
       if (unlinked && (text === undefined || text.includes('\0'))) continue;
       if (text === undefined) return;
@@ -239,12 +243,11 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
     const [paragraph] = paragraphs;
     if (paragraphs.length > 1 || (paragraph && paragraph.childElementCount !== 0)) return;
     const content = candidates[0] ?? paragraph ?? row;
-    const unsafe = 'button, a, input, textarea, select, form, [role], [contenteditable], [tabindex], [onclick], [data-message-id], ' +
+    const unsafeRoot = 'button, a, input, textarea, select, form, [role], [contenteditable], [tabindex], [onclick], ' +
       'nav, aside, menu, details, summary, img, svg, canvas, audio, video, iframe, object, embed, script, style, template, ' +
       '[hidden], [aria-hidden="true"], [data-activity-id], [data-hatch-activity], [data-hatch-surrogate]';
-    if (!visible(content) || content.querySelector(unsafe) || row.matches(
-      '[hidden], [aria-hidden="true"], [data-hatch-surrogate], [data-hatch-activity], [data-activity-id], [role="button"], [role="menuitem"]',
-    )) return;
+    const unsafe = `${unsafeRoot}, [data-message-id]`;
+    if (!visible(content) || content.querySelector(unsafe) || row.matches(unsafeRoot)) return;
     if (content !== row) {
       // Walk only the path to the text. A single textless action may sit beside it, never inside it.
       let hasOptions = false;
@@ -253,6 +256,16 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
           if (child === content || child.nodeType === 8) continue;
           if (child.nodeType === 3 && !child.textContent?.trim()) continue;
           if (!(child instanceof HTMLElement)) return false;
+          // Muse prefixes the user's plain paragraph with a clipped screen-reader label.
+          // Never discard a visible sibling, extra instruction, or label in an assistant row.
+          if (paragraph && child === paragraph.previousElementSibling && parent.childElementCount === 2 &&
+              child.matches('span.sr-only[data-copy-exclude]') && child.attributes.length === 2 &&
+              child.childNodes.length === 1 &&
+              child.firstChild?.nodeType === 3 && child.textContent?.trim() === 'You:') {
+            const style = scope.getComputedStyle(child);
+            if (style.position === 'absolute' && style.clipPath === 'inset(50%)' && style.overflow === 'hidden' &&
+                style.width === '1px' && style.height === '1px') continue;
+          }
           if (child.matches('button[aria-label="More options"]')) {
             if (hasOptions || child.textContent?.trim() || child.contains(content) ||
                 child.querySelector('button, a, input, [role="button"], [role="menu"]')) return false;
@@ -283,6 +296,8 @@ export interface MainChat {
   submit(text: string, signal: Pick<AbortSignal, 'aborted'>): Promise<void>;
   read(history: MessageIdentity[], outgoing?: MessageIdentity, following?: MessageIdentity[],
     exclusions?: MessageExclusions): Promise<ChatSnapshot>;
+  readReady?(history: MessageIdentity[], outgoing: MessageIdentity, following: MessageIdentity[],
+    exclusions?: MessageExclusions): Promise<ChatSnapshot | undefined>;
   waitForChange(): Promise<void>;
 }
 
@@ -371,7 +386,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
   async function readSnapshot(operation: ReadOperation): Promise<ChatSnapshot> {
     await recheckTarget();
     const snapshot = await page.evaluate(inspectMainChat, operation);
-    if (operation.anchor && operation.outgoing) await recheckTarget();
+    if (operation.anchor) await recheckTarget();
     if (!snapshot || !current()) throw new Error('Main chat unavailable');
     return snapshot;
   }
@@ -450,11 +465,25 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         });
       }
     }
-    return { baseline, targetId, submit, waitForChange, read(history, outgoing, following, exclusions) {
-      const anchor = submittedText !== undefined && baseline.documentEpoch !== undefined ?
+    function submissionAnchor() {
+      return submittedText !== undefined && baseline.documentEpoch !== undefined ?
         { text: submittedText, documentEpoch: baseline.documentEpoch } : undefined;
-      return readSnapshot({ kind: 'read', history, outgoing, following, exclusions, anchor });
-    } };
+    }
+    return { baseline, targetId, submit, waitForChange,
+      read(history, outgoing, following, exclusions) {
+        return readSnapshot({ kind: 'read', history, outgoing, following, exclusions, anchor: submissionAnchor() });
+      },
+      async readReady(history, outgoing, following, exclusions) {
+        const anchor = submissionAnchor();
+        if (!anchor) return;
+        await recheckTarget();
+        const snapshot = await page.evaluate(inspectMainChat, { kind: 'read', history, outgoing, following,
+          exclusions, anchor, checkReady: true });
+        await recheckTarget();
+        if (!current()) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
+        return snapshot;
+      },
+    };
   }
   return { preflight, prepare, read, waitForChange, targetId };
 }

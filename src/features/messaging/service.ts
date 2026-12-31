@@ -38,6 +38,7 @@ export function createMessaging(options: {
   const { store, access, muse, signal, notify, report } = options;
   const workers = new Set<Promise<void>>();
   let manualLogin: { original?: PromptContext; checking: boolean } | undefined;
+  let idle: { stop: AbortController; done: Promise<void>; unchanged: () => Promise<boolean> } | undefined;
 
   function startWorker(work: Promise<void>) {
     const worker = work.catch(() => report('messaging: operation held')).finally(() => workers.delete(worker));
@@ -115,17 +116,38 @@ export function createMessaging(options: {
   }
 
   function hold({ principal, task }: PromptContext) {
+    if (store.isGeneralSlotReleased(principal, task.taskId)) return;
     const saved = store.getTask(principal, task.taskId);
     if (saved.problemCode === 'observation-held' || saved.problemCode === REPLY_PROVENANCE_HELD) return;
     store.recordTaskCheckpoint(principal, task.taskId, { expectedRevision: saved.checkpointRevision,
       checkpoint: saved.checkpoint, problemCode: 'observation-held' });
   }
 
-  async function processText(context: PromptContext) {
+  function observeIdle(context: PromptContext, observe: (signal: AbortSignal) => Promise<void>,
+    unchanged: () => Promise<boolean>) {
+    const stop = new AbortController();
+    const idleSignal = AbortSignal.any([signal, stop.signal]);
+    const done = observe(idleSignal).catch(async () => {
+      if (idleSignal.aborted) return;
+      hold(context);
+      await notify(HELD);
+    }).catch(() => report('messaging: idle observation held')).finally(() => {
+      if (idle?.stop === stop) idle = undefined;
+    });
+    idle = { stop, done, unchanged };
+  }
+
+  async function processText(context: PromptContext, previous?: typeof idle) {
     const { principal, task } = context;
     try {
+      if (previous) {
+        await previous.done;
+        // The last edit can land between idle checks without changing the message ID.
+        if (signal.aborted || !await previous.unchanged()) throw new KnownHistoryUnverified();
+      }
       const accepted = await submitPrompt(context, muse);
-      if (accepted) await mirrorReplies(context, { ...accepted, live: true }, options.send);
+      if (accepted) await mirrorReplies(context, { ...accepted, live: true }, options.send,
+        (observe, unchanged) => observeIdle(context, observe, unchanged));
     } catch (error) {
       const snapshot = store.readTaskRecoverySnapshot(principal, task.taskId);
       const attempted = snapshot.actions.some(action => action.kind === 'prompt');
@@ -183,12 +205,20 @@ export function createMessaging(options: {
       startWorker(recheckOnOwnerMessage(pending.original));
       return;
     }
-    if (result?.decision === 'held') return notify(HELD);
+    if (result?.decision === 'held') {
+      return notify('Pesan baru ini tidak dikirim ke Muse dan tidak masuk antrean. Pesan sebelumnya masih perlu diperiksa. Jangan kirim ulang dulu.');
+    }
     if (result?.decision === 'busy') return notify(BUSY);
     if (result?.decision !== 'accepted') return;
     // The durable slot is occupied before the first browser await. Polling can reject the next update now.
-    startWorker(processText({ store, principal: input.principal, task: result.task, signal }));
+    const previous = idle;
+    previous?.stop.abort();
+    const context = { store, principal: input.principal, task: result.task, signal };
+    startWorker(processText(context, previous));
   }
 
-  return { receive, recoverAtStartup, drain: async () => { await Promise.all(workers); } };
+  return { receive, recoverAtStartup, drain: async () => {
+    await Promise.all(workers);
+    if (signal.aborted) await idle?.done;
+  } };
 }

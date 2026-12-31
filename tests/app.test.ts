@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { AbortController } from 'abort-controller';
+import { GrammyError, HttpError } from 'grammy';
 import { runApp } from '../src/app.ts';
 import { BrowserSession } from '../src/browser/browser-session.ts';
 import { parseTelegramConfig } from '../src/config/telegram.ts';
@@ -380,7 +381,7 @@ for (const mode of ['restart', 'reconnect', 'binding-mismatch', 'question', 'def
     const saved = store.readTaskRecoverySnapshot(principal, taskId);
     assert.equal(saved.route.conversationId, conversationId);
     assert.equal(saved.task.checkpoint, checkpoint);
-    assert.equal(saved.task.problemCode, restoresDelivery ? null : 'observation-held');
+    assert.equal(saved.task.problemCode, readsWorkspace ? null : 'observation-held');
     const actions = saved.actions.map(({ kind, status, attempt, evidence, destination }) => {
       assert.deepEqual(destination, { kind: 'telegram', botId: principal.botId, chatId: principal.chatId, location: { kind: 'main' } });
       return [kind, status, attempt, evidence];
@@ -570,28 +571,87 @@ test('one grammY poller verifies identity and stops on shutdown', async () => {
   assert.deepEqual(calls, ['getMe', 'getUpdates']);
 });
 
-test('invalid configuration, mismatched bot and transport failures never expose secrets or poll', async () => {
-  for (const scenario of ['config', 'identity', 'transport']) {
+test('startup reports fixed diagnostics without exposing errors, payloads or identity', async () => {
+  for (const [scenario, label] of [
+    ['config', 'config (unavailable)'], ['transport', 'transport (unavailable)'],
+    ['identity', 'identity (mismatch)'], ['unknown', 'getMe (unexpected)'],
+    ['api', 'getMe (api-rejected)'], ['http', 'getMe (transport-unclassified)'],
+    ['workspace', 'workspace (unavailable)'],
+  ]) {
     const reports: string[] = [];
     const calls: string[] = [];
     const result = await runApp(new AbortController().signal, {
       readConfig: () => parseTelegramConfig(JSON.stringify({ ...synthetic,
         ownerTelegramUserId: scenario === 'config' ? '123' : '456' }), 'sample-profile'),
       transport(token) {
+        if (scenario === 'transport') throw new Error(token);
         return {
           async sendMessage(): Promise<never> { throw new Error('Unexpected delivery'); },
           async getMe() {
             calls.push('getMe');
-            if (scenario === 'transport') throw new Error(token);
-            return { id: 789, is_bot: true };
+            if (scenario === 'unknown') throw Object.assign(new Error(token), { code: 'ECONNRESET' });
+            if (scenario === 'api') throw new GrammyError(token, { ok: false, error_code: 500, description: token },
+              'getMe', { token });
+            if (scenario === 'http') throw new HttpError(token, Object.assign(new Error(token), { code: 'ENOTFOUND' }));
+            return { id: scenario === 'identity' ? 789 : 123, is_bot: true };
           },
           async getUpdates() { throw new Error('Unexpected poll'); },
         };
       },
+      workspace() { calls.push('workspace'); throw new Error(synthetic.token); },
       report: (line: string) => reports.push(line),
     });
     assert.equal(result, 1);
-    assert.deepEqual(calls, scenario === 'config' ? [] : ['getMe']);
-    assert.deepEqual(reports, ['BridgeMuse: configuration or service unavailable.']);
+    assert.deepEqual(calls, ['config', 'transport'].includes(scenario) ? [] :
+      scenario === 'workspace' ? ['getMe', 'workspace'] : ['getMe']);
+    assert.deepEqual(reports, [`BridgeMuse: ${label}.`]);
   }
 });
+
+for (const scenario of ['recover', 'exhausted', 'aborted-before-start', 'aborted-during-delay']) {
+  test(`startup getMe retry: ${scenario}`, async () => {
+    const stop = new AbortController();
+    const calls: string[] = [];
+    const reports: string[] = [];
+    let attempts = 0;
+    if (scenario === 'aborted-before-start') stop.abort();
+    const result = await runApp(stop.signal, {
+      preflight: 'check',
+      report: line => reports.push(line),
+      readConfig() {
+        calls.push('config');
+        return parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile');
+      },
+      transport: () => ({
+        async getMe(signal) {
+          calls.push('getMe');
+          assert.equal(signal, stop.signal);
+          attempts++;
+          if (scenario === 'aborted-during-delay') setImmediate(() => stop.abort());
+          if (attempts === 1 || scenario === 'exhausted') {
+            const network = Object.assign(new Error(synthetic.token), { code: attempts === 1 ? 'ECONNRESET' : 'EAI_AGAIN' });
+            throw new HttpError(synthetic.token, attempts === 1 ? network : new TypeError('fetch failed', { cause: network }));
+          }
+          return { id: 123, is_bot: true };
+        },
+        async getUpdates() { return assert.fail('Unexpected poll'); },
+        async sendMessage() { return assert.fail('Unexpected send'); },
+      }),
+      workspace() {
+        calls.push('workspace');
+        function prepare(): Promise<MainChat>;
+        function prepare(preflight: true): Promise<UiStatus>;
+        async function prepare(preflight = false): Promise<MainChat | UiStatus> {
+          assert.ok(preflight);
+          return 'ready';
+        }
+        return { prepare, async disconnect() {}, async closePreflight() {} };
+      },
+    });
+    assert.equal(result, scenario === 'recover' ? 0 : 1);
+    assert.deepEqual(calls, scenario === 'aborted-before-start' ? [] : scenario === 'aborted-during-delay' ? ['config', 'getMe'] :
+      ['config', 'getMe', 'getMe', ...(scenario === 'recover' ? ['workspace'] : [])]);
+    assert.equal(reports[0], scenario === 'recover' ? 'BridgeMuse preflight: bot verified; preparing workspace.' :
+      scenario === 'exhausted' ? 'BridgeMuse preflight: getMe (transport-transient).' : 'BridgeMuse preflight: cancelled.');
+  });
+}

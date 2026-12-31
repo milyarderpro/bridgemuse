@@ -212,6 +212,58 @@ test('losing the SDK open acknowledgement preserves the work target without retr
   assert.deepEqual(state.windows, ['0x1', '0x2']);
 });
 
+for (const mode of ['ready', 'dirty', 'logged-out', 'stale-window', 'lost-click-reply']) {
+  test(`owned startup proxy recovery uses the same workspace and one attempt: ${mode}`, async () => {
+    const { control, calls, runtime, state, stages } = fixture();
+    const open = runtime.sdk.openProfilePage;
+    runtime.sdk.openProfilePage = async profile => {
+      const page = await open(profile);
+      const target = state.targets.find(({ id }) => id === page.targetId);
+      assert.ok(target);
+      target.url = 'https://muse.ai/';
+      state.pageUrl = 'chrome-error://chromewebdata/';
+      return page;
+    };
+    runtime.retryMuseProxyError = async (page, proof) => {
+      assert.equal(page.targetId, 'work');
+      assert.equal(proof.url, 'https://muse.ai/');
+      assert.equal(proof.workWindowId, 2);
+      if (mode === 'stale-window') state.windows[1] = '0x9';
+      if (!proof.authorize()) return false;
+      proof.markAttempted();
+      calls.push('click');
+      if (mode === 'lost-click-reply') throw new Error('Synthetic lost reply');
+      state.pageUrl = proof.url;
+      return true;
+    };
+    runtime.focusPage = async () => { calls.push('focus'); };
+    state.canUseMuse = mode !== 'dirty';
+    state.museReady = mode !== 'logged-out';
+    const session = new BrowserSession({
+      processControl: control, bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+      async observeMuse() {
+        calls.push('verify-muse');
+        return mode === 'logged-out' ? { login: 'logged-out' } : { login: 'logged-in', editorReady: true };
+      },
+      async alertOwner() {},
+    });
+    await control.start();
+    const result = await session.ensureReady('profile-a');
+    assert.equal(result.status, mode === 'ready' ? 'ready' : 'blocked');
+    if (result.status === 'ready') {
+      assert.equal(result.page.targetId, 'work');
+      assert.ok(stages.includes('muse-target-fresh'));
+      assert.ok(calls.includes('verify-muse'));
+    } else {
+      assert.equal((await session.ensureReady('profile-a')).status, 'blocked');
+    }
+    assert.equal(calls.filter(call => call.startsWith('open:')).length, 1);
+    assert.equal(calls.filter(call => call === 'click').length, mode === 'stale-window' ? 0 : 1);
+    assert.equal(calls.some(call => call === 'focus' || call.startsWith('navigate:')), false);
+    assert.equal(calls.includes('picker:picker'), mode === 'ready');
+  });
+}
+
 test('startup audit waits for a delayed browser_ui picker before exposing the generation', async () => {
   const reads: string[][] = [];
   const { control, state, calls, runtime } = fixture(true, (browser) => observeLinuxStartup({

@@ -153,6 +153,15 @@ const migrations = [
   `ALTER TABLE deliveries ADD COLUMN telegram_text_part TEXT CHECK (telegram_text_part IS NULL OR json_valid(telegram_text_part));`,
   `ALTER TABLE messages ADD COLUMN conversation_only INTEGER NOT NULL DEFAULT 0
     CHECK (conversation_only IN (0, 1) AND (conversation_only = 0 OR role = 'muse'));`,
+  `CREATE TABLE general_slot_releases (
+    task_id TEXT PRIMARY KEY REFERENCES tasks (task_id),
+    checkpoint_revision INTEGER NOT NULL,
+    message_versions INTEGER NOT NULL,
+    deliveries INTEGER NOT NULL
+  ) STRICT;`,
+  `CREATE TABLE general_operator_probes (
+    task_id TEXT PRIMARY KEY REFERENCES tasks (task_id)
+  ) STRICT;`,
 ];
 
 export function migrate(database: DatabaseSync): void {

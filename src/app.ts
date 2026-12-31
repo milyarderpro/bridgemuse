@@ -9,6 +9,7 @@ import { createManagedChat } from './muse/managed-chat.ts';
 import { readGeneralText } from './telegram/general.ts';
 import { generalSender } from './telegram/delivery.ts';
 import { pollTelegram, type TelegramApi } from './telegram/polling.ts';
+import { classifyGetMeFailure, readBotIdentity } from './telegram/bot-identity.ts';
 
 type PreflightMode = boolean | 'check';
 
@@ -28,10 +29,15 @@ export async function runApp(signal: AbortSignal, {
   preflight?: PreflightMode;
 } = {}): Promise<number> {
   const checkOnly = preflight === 'check';
+  let stage: 'config' | 'transport' | 'getMe' | 'identity' | 'workspace' | 'service' = 'config';
   try {
+    if (signal.aborted) throw new Error('Startup cancelled');
     const config = readConfig();
+    stage = 'transport';
     const api = transport(config.token);
-    const bot = await api.getMe(signal);
+    stage = 'getMe';
+    const bot = await readBotIdentity(api, signal);
+    stage = 'identity';
     if (bot.is_bot !== true || !Number.isSafeInteger(bot.id) || String(bot.id) !== config.binding.botId) {
       throw new Error('Bot mismatch');
     }
@@ -43,6 +49,7 @@ export async function runApp(signal: AbortSignal, {
       await api.sendMessage(config.ownerTelegramUserId, text);
     }
     let preflighting = Boolean(preflight);
+    stage = 'workspace';
     const muse = workspace(config.binding, async () => {
       if (!preflighting) await notify('BridgeMuse: silakan login manual di profil 01.');
     }, preflight ? stage => {
@@ -92,6 +99,7 @@ export async function runApp(signal: AbortSignal, {
         if (!ready) return 1;
         preflighting = false;
       }
+      stage = 'service';
       const path = fileURLToPath(new URL('../storage/private/bridge.sqlite', import.meta.url));
       using store = openStore(path, config.access);
       const send = generalSender(api, String(bot.id), config.ownerTelegramUserId);
@@ -116,13 +124,14 @@ export async function runApp(signal: AbortSignal, {
       await muse.disconnect();
     }
     return 0;
-  } catch {
+  } catch (error) {
     if (signal.aborted) {
       if (checkOnly) report('BridgeMuse preflight: cancelled.');
       return checkOnly ? 1 : 0;
     }
-    report(checkOnly ? 'BridgeMuse preflight: configuration, bot identity or workspace unavailable.' :
-      'BridgeMuse: configuration or service unavailable.');
+    const category = stage === 'getMe' ? classifyGetMeFailure(error) :
+      stage === 'identity' ? 'mismatch' : 'unavailable';
+    report(`${preflight ? 'BridgeMuse preflight' : 'BridgeMuse'}: ${stage} (${category}).`);
     return 1;
   }
 }

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { conversationRoutes, Principal, TelegramLocation, TelegramPrincipal } from './conversation-routes.ts';
 import { conflict, denied, integer, nullableText, requireId, requireInteger, text, transaction, type Row } from './sqlite.ts';
@@ -22,6 +23,20 @@ type Destination = { kind: 'agent'; agentId: string } & AgentOrigin
   | { kind: 'telegram'; botId: string; chatId: string; location: TelegramLocation };
 
 export type TaskStatus = 'queued' | 'running' | 'waiting-input' | 'completed' | 'failed' | 'cancelled';
+
+// A changed checkpoint, message set or delivery set invalidates the release proof.
+export const GENERAL_SLOT_RELEASED = `status = 'running' AND problem_code IS NULL AND EXISTS (
+  SELECT 1 FROM general_slot_releases AS release WHERE release.task_id = tasks.task_id
+    AND release.checkpoint_revision = tasks.checkpoint_revision
+    AND release.message_versions = (SELECT count(*) FROM message_versions WHERE task_id = tasks.task_id)
+    AND release.deliveries = (SELECT count(*) FROM deliveries WHERE task_id = tasks.task_id)
+) AND NOT EXISTS (SELECT 1 FROM action_claims WHERE task_id = tasks.task_id AND status <> 'confirmed')
+  AND NOT EXISTS (SELECT 1 FROM files WHERE task_id = tasks.task_id)
+  AND NOT EXISTS (SELECT 1 FROM questions WHERE task_id = tasks.task_id AND consumed = 0)`;
+
+// Correlated with the task row; an ID prefix alone cannot grant General execution rights.
+const GENERAL_TEXT_ORIGIN = `(EXISTS (SELECT 1 FROM telegram_updates WHERE task_id = tasks.task_id
+  AND conversation_id = tasks.conversation_id) OR EXISTS (SELECT 1 FROM general_operator_probes WHERE task_id = tasks.task_id))`;
 
 export interface Task extends Omit<TaskInput, 'agentOrigin'> {
   destination: Destination;
@@ -104,14 +119,52 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
   function listActiveGeneralTasks(principal: TelegramPrincipal, conversationId: string): Task[] {
     if (principal.kind !== 'telegram' || routes.getRoute(principal, conversationId).navigation.kind !== 'main') denied();
     return database.prepare(`${selectTask} WHERE conversation_id = ? AND status IN ('queued', 'running', 'waiting-input')
-      AND task_id IN (SELECT task_id FROM telegram_updates WHERE conversation_id = ? AND bot_id = ?) ORDER BY queue_position`)
-      .all(conversationId, conversationId, principal.botId).map(readTask);
+      AND NOT (${GENERAL_SLOT_RELEASED})
+      AND ${GENERAL_TEXT_ORIGIN} ORDER BY queue_position`).all(conversationId).map(readTask);
+  }
+
+  function isGeneralTextTask(principal: Principal, taskId: string): boolean {
+    const task = getTask(principal, taskId);
+    return task.destination.kind === 'telegram' && task.destination.location.kind === 'main' &&
+      task.inputCount === 0 && task.mode === 'manual' &&
+      !!database.prepare(`SELECT 1 FROM tasks WHERE task_id = ? AND ${GENERAL_TEXT_ORIGIN}`).get(taskId);
+  }
+
+  function isGeneralSlotReleased(principal: Principal, taskId: string): boolean {
+    const task = getTask(principal, taskId);
+    return task.destination.kind === 'telegram' && task.destination.location.kind === 'main' &&
+      !!database.prepare(`SELECT 1 FROM tasks WHERE task_id = ? AND (${GENERAL_SLOT_RELEASED})`).get(taskId);
   }
 
   function enqueueTask(principal: Principal, input: TaskInput): Task {
     routes.getRoute(principal, input.conversationId);
     validateTask(principal, input);
+    if (input.taskId.startsWith('operator-probe:') || input.requestId.startsWith('operator-probe:')) conflict();
     return transaction(database, () => insertTask(principal, input));
+  }
+
+  function occupiedGeneralSlot(conversationId: string) {
+    return database.prepare(`SELECT problem_code FROM tasks WHERE conversation_id = ?
+      AND status NOT IN ('completed', 'failed', 'cancelled') AND NOT (${GENERAL_SLOT_RELEASED}) LIMIT 1`).get(conversationId);
+  }
+
+  /** Trusted local nonproduction caller only. Never creates an update or a destination. */
+  function admitGeneralOperatorProbe(principal: TelegramPrincipal, input: { conversationId: string; text: string }):
+    { decision: 'busy' | 'held' } | { decision: 'accepted'; task: Task } {
+    return transaction(database, () => {
+      const { conversationId } = input;
+      if (principal.kind !== 'telegram' || routes.getRoute(principal, conversationId).navigation.kind !== 'main' ||
+          !database.prepare(`SELECT 1 FROM telegram_updates WHERE conversation_id = ? AND bot_id = ? AND task_id IS NOT NULL`)
+            .get(conversationId, principal.botId)) denied();
+      const id = `operator-probe:${randomUUID()}`;
+      const request: TaskInput = { taskId: id, requestId: id, instruction: input.text, conversationId, inputCount: 0, mode: 'manual' };
+      validateTask(principal, request);
+      const active = occupiedGeneralSlot(conversationId);
+      if (active) return { decision: active.problem_code ? 'held' : 'busy' };
+      const task = insertTask(principal, request);
+      database.prepare('INSERT INTO general_operator_probes (task_id) VALUES (?)').run(task.taskId);
+      return { decision: 'accepted', task };
+    });
   }
 
   function insertTask(principal: Principal, input: TaskInput): Task {
@@ -146,8 +199,7 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
       const previous = database.prepare(`SELECT 1 FROM telegram_updates WHERE (bot_id = ? AND update_id = ?)
         OR (conversation_id = ? AND message_id = ?)`).get(principal.botId, updateId, conversationId, messageId);
       if (previous) return { decision: 'duplicate' };
-      const active = database.prepare(`SELECT problem_code FROM tasks WHERE conversation_id = ?
-        AND status NOT IN ('completed', 'failed', 'cancelled') LIMIT 1`).get(conversationId);
+      const active = occupiedGeneralSlot(conversationId);
       const taskId = `telegram:${principal.botId}:${updateId}`;
       const request: TaskInput = { taskId, conversationId, requestId: `message:${messageId}`,
         instruction: input.text, inputCount: 0, mode: 'manual' };
@@ -205,6 +257,7 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
     return getTask(principal, taskId);
   }
 
-  return { admitGeneral, enqueueTask, getTask, listTasks, listQueue, listActiveGeneralTasks, finishTask, recordTaskCheckpoint,
+  return { admitGeneral, admitGeneralOperatorProbe, enqueueTask, getTask, listTasks, listQueue, listActiveGeneralTasks,
+    isGeneralTextTask, isGeneralSlotReleased, finishTask, recordTaskCheckpoint,
     writeTaskCheckpoint, writeTaskOutcome };
 }

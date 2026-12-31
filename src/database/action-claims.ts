@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { conversationRoutes, Navigation, Principal } from './conversation-routes.ts';
 import type { deliveryRecords } from './deliveries.ts';
 import { selectCurrentQuestion } from './messages.ts';
-import type { taskRecords, Task } from './tasks.ts';
+import { GENERAL_SLOT_RELEASED, type taskRecords, type Task } from './tasks.ts';
 import { conflict, denied, integer, nullableText, requireId, requireInteger, text, transaction, type Row } from './sqlite.ts';
 
 type ActionKind = 'create' | 'prompt' | 'choice' | 'delivery';
@@ -65,7 +65,7 @@ function readAction(row: Row, task: Task): Action {
 export function actionClaims(
   database: DatabaseSync,
   records: Pick<ReturnType<typeof conversationRoutes>, 'getRoute'>
-    & Pick<ReturnType<typeof taskRecords>, 'getTask'>
+    & Pick<ReturnType<typeof taskRecords>, 'getTask' | 'isGeneralTextTask'>
     & Pick<ReturnType<typeof deliveryRecords>, 'getDelivery'>,
 ) {
   const selectLogical = database.prepare('SELECT * FROM action_claims WHERE kind = ? AND logical_key = ?');
@@ -90,18 +90,21 @@ export function actionClaims(
       .map((row) => readAction(row, task));
   }
 
-  function expectFirstReadyTask(task: Task): void {
+  function expectFirstReadyTask(task: Task, isGeneralPrompt: boolean): void {
     if (task.status !== 'queued' || task.problemCode !== null) conflict();
     const earlier = database.prepare(`SELECT 1 FROM tasks WHERE conversation_id = ? AND queue_position < ?
-      AND status NOT IN ('completed', 'failed', 'cancelled')`).get(task.conversationId, task.queuePosition);
+      AND status NOT IN ('completed', 'failed', 'cancelled') AND NOT (? AND (${GENERAL_SLOT_RELEASED}))`)
+      .get(task.conversationId, task.queuePosition, Number(isGeneralPrompt));
     if (earlier) conflict();
     const ready = database.prepare("SELECT count(*) AS total FROM files WHERE task_id = ? AND direction = 'input' AND state = 'stored'")
       .get(task.taskId);
     if (ready?.total !== task.inputCount) conflict();
   }
 
-  function verifyPromptRoute(kind: 'create' | 'prompt', task: Task, navigation: Navigation): void {
-    expectFirstReadyTask(task);
+  function verifyPromptRoute(principal: Principal, kind: 'create' | 'prompt', task: Task, navigation: Navigation): void {
+    const isGeneralPrompt = kind === 'prompt' && navigation.kind === 'main' &&
+      records.isGeneralTextTask(principal, task.taskId);
+    expectFirstReadyTask(task, isGeneralPrompt);
     const isPending = navigation.kind === 'side' && navigation.binding === 'pending';
     if (kind === 'create') {
       if (!isPending) conflict();
@@ -174,7 +177,7 @@ export function actionClaims(
         return { won: false, action: getAction(principal, text(existing, 'action_id')) };
       }
       if (kind === 'prompt' || kind === 'create') {
-        verifyPromptRoute(kind, task, records.getRoute(principal, task.conversationId).navigation);
+        verifyPromptRoute(principal, kind, task, records.getRoute(principal, task.conversationId).navigation);
       }
       if (kind === 'delivery') verifyDelivery(principal, request.deliveryId);
       const actionId = randomUUID();
@@ -249,14 +252,16 @@ export function actionClaims(
 
   /** After the old executor is stopped, record external evidence against the observed attempt. */
   function reconcileAction(principal: Principal, actionId: string, attempt: number, outcome: Outcome, evidence: string): void {
-    requireInteger(attempt, 1);
-    transaction(database, () => {
-      const { row, task } = authorizedAction(principal, actionId);
-      if (row.attempt !== attempt) conflict();
-      if (!(row.kind === 'delivery' && outcome === 'failed')) requireId(evidence);
-      saveOutcome(row, readAction(row, task), outcome, evidence);
-    });
+    transaction(database, () => writeReconciliation(principal, actionId, attempt, outcome, evidence));
   }
 
-  return { claimAction, retryDelivery, getAction, listTaskActions, recordOutcome, reconcileAction, writeOutcome };
+  function writeReconciliation(principal: Principal, actionId: string, attempt: number, outcome: Outcome, evidence: string): void {
+    requireInteger(attempt, 1);
+    const { row, task } = authorizedAction(principal, actionId);
+    if (row.attempt !== attempt) conflict();
+    if (!(row.kind === 'delivery' && outcome === 'failed')) requireId(evidence);
+    saveOutcome(row, readAction(row, task), outcome, evidence);
+  }
+
+  return { claimAction, retryDelivery, getAction, listTaskActions, recordOutcome, reconcileAction, writeOutcome, writeReconciliation };
 }

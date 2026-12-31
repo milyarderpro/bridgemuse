@@ -25,6 +25,8 @@ class MessageElement {
   additionalSelectors: string[] = [];
   visible = true;
   nested = false;
+  attributes: string[] = [];
+  computedStyle: Partial<CSSStyleDeclaration> = {};
   readonly selector: string;
   readonly textContent: string;
   constructor(selector: string, text = '') {
@@ -39,6 +41,11 @@ class MessageElement {
   getClientRects() { return [1]; }
   get parentElement(): MessageElement | null { return this.nested ? this : this.container ?? null; }
   get childElementCount() { return this.childNodes.filter(child => child.nodeType === 1).length; }
+  get firstChild() { return this.childNodes[0]; }
+  get previousElementSibling() {
+    const siblings = this.container?.childNodes.filter(child => child.nodeType === 1) ?? [];
+    return siblings[siblings.indexOf(this) - 1];
+  }
   closest(selector: string) { return selector === '[data-message-id]' && this.nested ? this : null; }
   matches(selector: string) { return selector.split(', ').some(part => part === this.selector || this.additionalSelectors.includes(part)); }
   contains(element: MessageElement): boolean { return this === element || this.childNodes.some(child => child.contains(element)); }
@@ -131,7 +138,8 @@ function composer(marked = false, rows: object[] = [], columns: MessageElement[]
     },
   };
   const state = { busy: false, hasAttachment: false, timeOrigin: 1000 };
-  const scope = { location, document, performance: { get timeOrigin() { return state.timeOrigin; } } };
+  const scope = { location, document, getComputedStyle: (element: MessageElement) => element.computedStyle,
+    performance: { get timeOrigin() { return state.timeOrigin; } } };
   Object.assign(scope, { top: scope });
   let draft: unknown;
   const inspect = (operation: { kind: string; [key: string]: unknown }, receipt?: unknown) => {
@@ -223,12 +231,12 @@ test('same-document logout with retained composer vetoes reading, insertion and 
   }
 });
 
-for (const mode of ['ready', 'draft-at-close', 'ui-failed', 'dead-at-start', 'bot-mismatch',
+for (const mode of ['ready', 'proxy-ready', 'proxy-busy', 'draft-at-close', 'ui-failed', 'dead-at-start', 'bot-mismatch',
   'busy', 'attachment', 'busy-at-close', 'attachment-at-close', 'transient-inventory',
   'foreign', 'changed-target', 'changed-url', 'lost-control', 'logout', 'unsafe-draft'] as const) {
   test(`app check-only uses guarded disposable workspace cleanup: ${mode}`, async () => {
     const { inspect, editor, effects, state } = composer(false, restoredRows());
-    state.busy = mode === 'busy';
+    state.busy = mode === 'busy' || mode === 'proxy-busy';
     state.hasAttachment = mode === 'attachment';
     const calls: string[] = [];
     const reports: string[] = [];
@@ -251,6 +259,7 @@ for (const mode of ['ready', 'draft-at-close', 'ui-failed', 'dead-at-start', 'bo
     let sdkChecks = 0;
     let recheckObservations = 0;
     let recheckLoginProbes = 0;
+    let proxyError = mode === 'proxy-ready' || mode === 'proxy-busy';
     const runtime: CloseCapableBrowser<ChatPage> = {
       sdk: {
         async authenticate() {
@@ -268,7 +277,16 @@ for (const mode of ['ready', 'draft-at-close', 'ui-failed', 'dead-at-start', 'bo
       ownership: () => exited || (launched && mode === 'dead-at-start') ? 'dead' : 'owned',
       isConnected: () => !exited && !(recheckObservations > 0 && mode === 'lost-control'),
       isLivePage: (work) => work.page === page && targets.some(({ id }) => id === work.targetId),
-      pageUrl: () => targets[0]?.url ?? '',
+      pageUrl: () => proxyError ? 'chrome-error://chromewebdata/' : targets[0]?.url ?? '',
+      async retryMuseProxyError(work, proof) {
+        assert.equal(work.targetId, 'work');
+        assert.equal(proof.url, targets[0]?.url);
+        if (!proxyError || !proof.authorize()) return false;
+        proof.markAttempted();
+        calls.push('proxy retry');
+        proxyError = false;
+        return true;
+      },
       targets: () => [...targets], windows: () => targets.length ? ['0x1'] : [],
       async windowId() { return 1; },
       async verifyTargets() { return mode !== 'transient-inventory' || recheckObservations !== 1; },
@@ -340,11 +358,11 @@ for (const mode of ['ready', 'draft-at-close', 'ui-failed', 'dead-at-start', 'bo
         async sendChatAction() { calls.push('typing'); return assert.fail('unexpected Telegram typing'); },
       }),
     });
-    assert.equal(result, mode === 'ready' || mode === 'transient-inventory' ? 0 : 1);
+    assert.equal(result, ['ready', 'proxy-ready', 'transient-inventory'].includes(mode) ? 0 : 1);
     assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
     if (mode === 'bot-mismatch') {
       assert.deepEqual(calls, ['identity']);
-      assert.deepEqual(reports, ['BridgeMuse preflight: configuration, bot identity or workspace unavailable.']);
+      assert.deepEqual(reports, ['BridgeMuse preflight: identity (mismatch).']);
     } else if (mode === 'dead-at-start') {
       assert.deepEqual(calls, ['identity', 'launch', 'disconnect']);
       assert.ok(reports.includes('BridgeMuse preflight: stage preflight-browser-control-unavailable.'));
@@ -356,8 +374,9 @@ for (const mode of ['ready', 'draft-at-close', 'ui-failed', 'dead-at-start', 'bo
       assert.equal(editor.value, mode === 'draft-at-close' ? 'synthetic draft' : '');
       assert.equal(targets.length, 1);
       assert.equal(reports.at(-1), 'BridgeMuse preflight cleanup: normal close held or unconfirmed.');
-    } else if (mode === 'ready' || mode === 'transient-inventory') {
-      assert.deepEqual(calls, ['identity', 'launch', 'open', 'ui', 'guard', 'ui', 'close', 'normal exit', 'disconnect']);
+    } else if (mode === 'ready' || mode === 'proxy-ready' || mode === 'transient-inventory') {
+      assert.deepEqual(calls, ['identity', 'launch', 'open', ...(mode === 'proxy-ready' ? ['proxy retry'] : []),
+        'ui', 'guard', 'ui', 'close', 'normal exit', 'disconnect']);
       assert.equal(sdkChecks, 2);
       assert.equal(recheckObservations, mode === 'transient-inventory' ? 2 : 1);
       assert.equal(recheckLoginProbes, 1);
@@ -375,9 +394,10 @@ for (const mode of ['ready', 'draft-at-close', 'ui-failed', 'dead-at-start', 'bo
       assert.ok(reports.includes('BridgeMuse preflight: stage preflight-browser-ready.'));
       assert.ok(reports.includes(`BridgeMuse preflight: stage preflight-dom-target-${reason}.`));
     } else {
-      assert.deepEqual(calls, ['identity', 'launch', 'open', 'ui', 'disconnect']);
+      assert.deepEqual(calls, ['identity', 'launch', 'open', ...(mode === 'proxy-busy' ? ['proxy retry'] : []),
+        'ui', 'disconnect']);
       assert.equal(targets.length, 1);
-      const status = mode === 'busy' ? 'busy' : mode === 'attachment' ? 'page-obstructed' : 'send-missing';
+      const status = mode === 'busy' || mode === 'proxy-busy' ? 'busy' : mode === 'attachment' ? 'page-obstructed' : 'send-missing';
       assert.equal(reports.at(-2), `BridgeMuse preflight: UI ${status}.`);
       assert.equal(reports.at(-1), 'BridgeMuse preflight cleanup: normal close held or unconfirmed.');
     }
@@ -568,6 +588,7 @@ for (const mode of ['confirmed', 'fresh', 'draft', 'expired', 'late-login'] as c
     let polls = 0;
     let starts = 0;
     let recoveredReads = 0;
+    let readyReads = 0;
     let receipt: ReturnType<typeof inspectMainChat>;
     const handle: Awaited<ReturnType<ChatPage['evaluateHandle']>> = {
       async evaluate(readReceipt) { return readReceipt(receipt); },
@@ -598,6 +619,7 @@ for (const mode of ['confirmed', 'fresh', 'draft', 'expired', 'late-login'] as c
           if (freshUpdateId > 1) appendReply();
         }
         if (operation.kind === 'read' && (mode === 'fresh' || loginProbes) && rows.length === 4) recoveredReads++;
+        if ('checkReady' in operation && result && ++readyReads === 2) setImmediate(() => done.resolve());
         return result;
       },
       async evaluateHandle(probe, operation) {
@@ -782,6 +804,18 @@ test('new rows need an unambiguous task turn and plain text, never a mixed row o
   rows.push(user, reply);
   const read = () => inspect({ kind: 'read', history });
   assert.equal(read().messages[3].text, 'clean');
+  reply.additionalSelectors.push('[onclick]');
+  assert.equal(read(), undefined);
+  reply.additionalSelectors.pop();
+  reply.additionalSelectors.push('[data-message-item]');
+  assert.equal(read(), undefined);
+  reply.childNodes = [new MessageElement('[data-hatch-plain-text]', 'marked body')];
+  assert.equal(read().messages[3].text, 'marked body');
+  reply.additionalSelectors.push('summary');
+  assert.equal(read(), undefined);
+  reply.additionalSelectors.pop();
+  reply.additionalSelectors.pop();
+  reply.childNodes = [];
   user.dataset.messageTurnId = 'old';
   assert.equal(read(), undefined);
   user.dataset.messageTurnId = 'fresh';
@@ -849,6 +883,19 @@ test('a split-turn answer needs a confirmed anchor, unchanged document and obser
   rows.push(user);
   column.childNodes.push(user);
   assert.equal(read().messages.at(-1).text, instruction);
+  const label = new MessageElement('span.sr-only[data-copy-exclude]', 'You:');
+  label.attributes = ['class', 'data-copy-exclude'];
+  label.childNodes = [Object.assign(new MessageElement('text', 'You:'), { nodeType: 3 })];
+  label.computedStyle = { position: 'absolute', clipPath: 'inset(50%)', overflow: 'hidden', width: '1px', height: '1px' };
+  promptBody.childNodes.unshift(label);
+  assert.equal(read().messages.at(-1).text, instruction);
+  label.computedStyle.clipPath = 'none';
+  assert.equal(read(), undefined);
+  label.computedStyle.clipPath = 'inset(50%)';
+  label.attributes.push('title');
+  assert.equal(read(), undefined);
+  label.attributes.pop();
+  promptBody.childNodes.shift();
   rows.push(assistant);
   column.childNodes.push(assistant);
   const outgoing = { id: 'request', turn: 'request', role: 'user' };
@@ -863,6 +910,12 @@ test('a split-turn answer needs a confirmed anchor, unchanged document and obser
   const verified = () => inspect({ kind: 'read', history, outgoing, following: [reply],
     anchor: { documentEpoch: 1000, text: instruction } });
   assert.equal(verified().messages.at(-1).text, 'Conversation text');
+  const placeholder = new MessageElement('p');
+  promptBody.childNodes = [placeholder];
+  assert.equal(verified().pendingOutgoing, true);
+  assert.equal('text' in verified().messages.at(-1), false);
+  assert.equal(read(outgoing).messages.at(-2).text, '');
+  promptBody.childNodes = [paragraph];
   state.timeOrigin++;
   assert.equal(verified(), undefined);
   state.timeOrigin--;
@@ -971,6 +1024,7 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
     }
     let receipt: ReturnType<typeof inspectMainChat>;
     let waits = 0;
+    let readyReads = 0;
     let done = Promise.withResolvers<void>();
     const page: ChatPage = {
       async evaluate(probe: unknown, operation?: unknown) {
@@ -991,6 +1045,7 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
         if (mode === 'foreign lane' && operation.kind === 'read' && 'outgoing' in operation && operation.outgoing &&
             !rows.includes(foreign)) rows.push(foreign);
         const result = inspect({ ...operation, kind: operation.kind }, receipt);
+        if ('checkReady' in operation && result && ++readyReads === 2) setImmediate(() => done.resolve());
         if (operation.kind === 'send' && result === 'ready') {
           const request = message('out', 'user', 'current');
           request.additionalSelectors.push('[data-message-item]');
@@ -1081,6 +1136,7 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
       assert.ok(task);
       assert.equal(task.status, 'running');
       assert.equal(task.problemCode, mirrored && mode !== 'lost receipt' ? null : 'observation-held');
+      assert.equal(store.isGeneralSlotReleased(principal, task.taskId), mirrored && mode !== 'lost receipt');
       const records = store.listMessages(principal, task.taskId);
       assert.deepEqual(records.map(({ role, content }) => [role, content]),
         [['requester', instruction], ...(mirrored ? [['conversation', expectedText]] : [])]);
@@ -1098,19 +1154,23 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
       if (mode === 'already present' || mode === 'bounded history') {
         waits = 0;
         done = Promise.withResolvers<void>();
+        done.resolve(); // Startup does not observe a slot that was durably released.
         assert.equal(await run(true), 0);
         assert.deepEqual(messages, [expectedText]);
         using reopened = openBridgeStore(database, config.access);
         const route = reopened.findTelegramRoute(principal);
         assert.ok(route);
-        assert.equal(reopened.listTasks(principal, route.conversationId).at(-1)?.problemCode, null);
+        const released = reopened.listTasks(principal, route.conversationId).at(-1);
+        assert.ok(released);
+        assert.ok(reopened.isGeneralSlotReleased(principal, released.taskId));
         assert.equal(oldBodyReads, 0);
       }
-      done = Promise.withResolvers<void>();
-      if (bounded) rows.shift(); // The pre-Send rollover exception cannot repair a truncated active checkpoint.
-      else answer.dataset.messageTurnId = 'current'; // A persisted unlinked identity may never become a task result.
-      assert.equal(await run(true), 0);
-      assert.deepEqual(messages, mode === 'lost receipt' ? [expectedText, held, held] : [expectedText, held]);
+      if (mode === 'lost receipt') {
+        done = Promise.withResolvers<void>();
+        answer.dataset.messageTurnId = 'current'; // A persisted unlinked identity may never become a task result.
+        assert.equal(await run(true), 0);
+        assert.deepEqual(messages, [expectedText, held, held]);
+      }
       assert.equal(effects.clicks, 1);
     }
   });

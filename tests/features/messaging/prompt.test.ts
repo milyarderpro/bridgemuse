@@ -5,6 +5,37 @@ import { submitPrompt } from '../../../src/features/messaging/prompt.ts';
 import { WorkspaceBlocked } from '../../../src/muse/main-chat.ts';
 import { owner, trustedAccess } from '../../database/fixtures.ts';
 
+for (const mode of ['hydrates', 'different identity', 'control lost'] as const) {
+  test(`outgoing hydration re-observes one dispatched prompt (${mode})`, async () => {
+    using store = openBridgeStore(':memory:', trustedAccess());
+    const principal = owner('bot-a', { kind: 'main' });
+    store.saveRoute(principal, { conversationId: 'general', profileId: 'profile-a', title: 'General' });
+    const admitted = store.admitGeneral(principal, { conversationId: 'general', updateId: 1, messageId: 1, text: 'sample' });
+    assert.ok(admitted.decision === 'accepted');
+    const { task } = admitted;
+    const outgoing = { id: 'outgoing', turn: 'new-turn', role: 'user' } as const;
+    let submits = 0;
+    let reads = 0;
+    const chat = {
+      targetId: 'same-target', baseline: { busy: false, documentEpoch: 1, messages: [] },
+      async submit() { submits++; }, async waitForChange() {},
+      async read(_history: unknown, pending?: typeof outgoing | { id: string; turn: string; role: string }) {
+        if (++reads === 1) return { busy: true, pendingOutgoing: true as const, messages: [outgoing] };
+        assert.deepEqual(pending, outgoing);
+        if (mode === 'control lost') throw new WorkspaceBlocked('control-unavailable', 'Synthetic control loss');
+        return { busy: true, messages: [{ ...outgoing, id: mode === 'hydrates' ? outgoing.id : 'different', text: task.instruction }] };
+      },
+    };
+    const submitted = submitPrompt({ principal, store, task, signal: { aborted: false } },
+      { async prepare() { return chat; }, async disconnect() {} });
+    if (mode === 'hydrates') assert.ok(await submitted);
+    else await assert.rejects(submitted, /Prompt unconfirmed|Prompt outcome unknown/);
+    assert.equal(submits, 1);
+    assert.equal(reads, 2);
+    assert.equal(store.listTaskActions(principal, task.taskId)[0].status, mode === 'hydrates' ? 'confirmed' : 'uncertain');
+  });
+}
+
 test('identical history, ambiguous new turns and duplicate outgoing IDs never confirm the prompt', async () => {
   const old = { id: 'old', turn: 'first', role: 'user', text: 'sample' } as const;
   const current = { ...old, id: 'new', turn: 'second' };

@@ -10,6 +10,12 @@ export const LOCAL_BROWSER_LOCATION = Object.freeze({
 export type LocalBrowserLocation = Parameters<BrowserProcessControl<unknown>['observe']>[0];
 
 const NEW_TAB_URLS = new Set(['chrome://newtab/', 'chrome://new-tab-page/']);
+export const MUSE_HOME = 'https://muse.ai/?aymh_complete=1';
+export const CHROMIUM_ERROR_URL = 'chrome-error://chromewebdata/';
+
+export function isExactMuseMainUrl(url: string): boolean {
+  return url === 'https://muse.ai/' || url === MUSE_HOME;
+}
 
 type InitialUrlKind = 'empty' | 'blank' | 'newtab' | 'auth' | 'muse' | 'foreign';
 
@@ -36,6 +42,7 @@ export interface ManagedBrowser<Page> extends InventorySource {
   isConnected(): boolean;
   isLivePage(page: ProfilePage<Page>): boolean;
   pageUrl(page: Page): string;
+  retryMuseProxyError?(page: ProfilePage<Page>, proof: ProxyErrorRetryProof): Promise<boolean>;
   closePicker(targetId: string, proof: {
     targets: readonly WindowTarget[];
     workWindowId: number;
@@ -48,6 +55,14 @@ export interface ManagedBrowser<Page> extends InventorySource {
   waitForNormalClose?(): Promise<void>;
   disconnect?(): Promise<void>;
   closeNormally(): Promise<void>;
+}
+
+export interface ProxyErrorRetryProof {
+  url: string;
+  targets: readonly WindowTarget[];
+  workWindowId: number;
+  authorize(): boolean;
+  markAttempted(): void;
 }
 
 export interface LocalBrowserPlatform<Page> {
@@ -85,6 +100,7 @@ export type WorkspaceStage = 'startup-launch' | 'startup-child-identity' | 'star
   'initial-page-control-lost' | 'initial-page-no-inventory' | 'initial-page-window-changed' |
   'initial-page-target-lost' | 'initial-page-inventory-changed' | 'initial-page-url-mismatch' |
   'initial-page-url-unallowed' | 'initial-page-settling' | 'initial-page-verified' |
+  'muse-proxy-retry-check' | 'muse-proxy-retry-held' | 'muse-proxy-retry-attempted' |
   `initial-page-target-url-${InitialUrlKind}` | `initial-page-page-url-${InitialUrlKind}` |
   'muse-navigation' | 'muse-target-check' | 'muse-draft-check' | 'picker-close-proof' |
   `muse-target-${MuseTargetProblem}` | 'muse-target-deadline' | 'muse-target-reused' | 'muse-target-fresh' |

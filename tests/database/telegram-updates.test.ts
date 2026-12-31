@@ -47,9 +47,9 @@ test('upgrade preserves existing route and outstanding prompt claim', context =>
   const database = new DatabaseSync(path);
   const version = database.prepare('PRAGMA user_version').get()?.user_version;
   assert.equal(typeof version, 'number');
-  database.exec(`ALTER TABLE deliveries DROP COLUMN telegram_text_part;
+  database.exec(`DROP TABLE general_operator_probes; DROP TABLE general_slot_releases; ALTER TABLE deliveries DROP COLUMN telegram_text_part;
     ALTER TABLE messages DROP COLUMN conversation_only;
-    DROP TABLE telegram_updates; PRAGMA user_version = ${Number(version) - 3}`);
+    DROP TABLE telegram_updates; PRAGMA user_version = ${Number(version) - 5}`);
   database.close();
   using migrated = openBridgeStore(path, trustedAccess());
   assert.deepEqual(migrated.findTelegramRoute(principal), route);
@@ -60,4 +60,40 @@ test('upgrade preserves existing route and outstanding prompt claim', context =>
   assert.equal(migrated.admitGeneral(principal, {
     conversationId: 'general', updateId: 1, messageId: 2, text: 'sample',
   }).decision, 'busy');
+});
+
+test('reconcile the original observed prompt atomically without replay or accepting another attempt', () => {
+  using store = openBridgeStore(':memory:', trustedAccess());
+  const principal = owner('bot-a', { kind: 'main' });
+  const conversationId = 'general';
+  store.saveRoute(principal, { conversationId, profileId: 'profile-a', title: 'General' });
+  const input = { conversationId, updateId: 1, messageId: 1, text: 'exact text' };
+  const admitted = store.admitGeneral(principal, input);
+  assert.ok(admitted.decision === 'accepted');
+  const { taskId } = admitted.task;
+  const history = Array.from({ length: 40 }, (_, index) => ({ id: `old-${index}`, turn: `past-${index}`, role: 'assistant' }));
+  const claim = store.claimAction(principal, { kind: 'prompt', taskId }, 'stopped-executor');
+  assert.ok(claim.won);
+  store.recordOutcome(principal, claim.action.actionId, claim.claimToken, 'uncertain');
+  const held = store.recordTaskCheckpoint(principal, taskId, { expectedRevision: 0, checkpoint: JSON.stringify({ history }),
+    problemCode: 'observation-held' });
+  const receipt = { actionId: claim.action.actionId, attempt: 1, outgoingId: 'outgoing' };
+  const reply = { id: 'answer', turn: 'split-reply', role: 'assistant' };
+  const verified = { history, outgoingId: 'outgoing', turn: 'new-turn', observation: { targetId: 'main-target', following: [reply] } };
+  const checkpoint = { expectedRevision: held.checkpointRevision, checkpoint: JSON.stringify(verified), problemCode: null };
+  assert.throws(() => store.reconcileObservedPrompt(owner(), receipt, checkpoint), /denied/);
+  assert.throws(() => store.reconcileObservedPrompt(principal, { ...receipt, attempt: 2 }, checkpoint), /conflicts/);
+  assert.throws(() => store.reconcileObservedPrompt(principal, receipt, { ...checkpoint, expectedRevision: 0 }), /conflicts/);
+  assert.throws(() => store.reconcileObservedPrompt(principal, receipt, { ...checkpoint, checkpoint: JSON.stringify({ ...verified,
+    observation: { ...verified.observation, following: [reply, { ...reply, id: 'other' }] } }) }), /conflicts/);
+  assert.deepEqual(store.listMessages(principal, taskId), []);
+  assert.deepEqual(store.getTask(principal, taskId), held);
+  assert.equal(store.admitGeneral(principal, { ...input, updateId: 2, messageId: 2 }).decision, 'held');
+  store.reconcileObservedPrompt(principal, receipt, checkpoint);
+  assert.equal(store.getTask(principal, taskId).status, 'running');
+  assert.equal(store.getAction(principal, receipt.actionId).evidence, 'outgoing');
+  assert.deepEqual(store.listMessages(principal, taskId).map(row => [row.role, row.museMessageId, row.content]),
+    [['requester', 'outgoing', input.text]]);
+  assert.throws(() => store.reconcileObservedPrompt(principal, receipt, checkpoint), /conflicts/);
+  assert.throws(() => store.releaseGeneralSlot(principal, taskId, { expectedRevision: 2, targetId: 'main-target', replies: [] }), /conflicts/);
 });

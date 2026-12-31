@@ -3,7 +3,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { LocalBrowserInventory } from './local-browser-inventory.ts';
 import type { WindowInventory, WindowTarget } from './local-browser-inventory.ts';
 import type { DraftSafety, LocalBrowserOptions, ManagedBrowser, MuseTargetProblem, WorkspaceStage } from './local-browser-platform.ts';
-import { classifyInitialProfileUrl, isMusePage, isSameProfilePageUrl } from './local-browser-platform.ts';
+import {
+  CHROMIUM_ERROR_URL, classifyInitialProfileUrl, isExactMuseMainUrl, isMusePage, isSameProfilePageUrl,
+} from './local-browser-platform.ts';
 import type { ExpectedProfile, Occupancy, ProfileControlSdk, ProfilePage, ProfileSurface } from './session-control.ts';
 
 const WORKSPACE_SETTLE_TIMEOUT_MS = 6_000;
@@ -35,6 +37,7 @@ interface WorkPage<Page> {
   pendingTargetUrl?: string;
   preparationUrl?: string;
   pickerCloseUnconfirmed?: boolean;
+  proxyRetryAttempted?: boolean;
 }
 
 type InitialPageEvidence = { stages: WorkspaceStage[]; origin?: never } |
@@ -53,6 +56,7 @@ export class OwnedBrowserGeneration<Page> {
   private snapshot?: WindowInventory;
   private busy = false;
   private stopping = false;
+  private proxyRetryAttempted = false;
 
   constructor(browser: ManagedBrowser<Page>, profiles: ReadonlySet<string>, prepare: LocalBrowserOptions<Page>['prepareMuse'],
     reportStage?: (stage: WorkspaceStage) => void) {
@@ -240,6 +244,10 @@ export class OwnedBrowserGeneration<Page> {
     const alreadyMuse = await this.prepareInitialPage(record);
     const deadline = performance.now() + WORKSPACE_SETTLE_TIMEOUT_MS;
     this.reportStage?.('muse-target-check');
+    if (record.proxyRetryAttempted) {
+      await this.prepareWithFreshMuseTarget(record, deadline, record.preparationUrl);
+      return;
+    }
     if (alreadyMuse) {
       record.preparationUrl = alreadyMuse.url;
       let problem = this.inspectMuseTarget(record, alreadyMuse.snapshot);
@@ -310,7 +318,10 @@ export class OwnedBrowserGeneration<Page> {
       if (problem && problem !== lastProblem) this.reportStage?.(`muse-target-${problem}`);
       lastProblem = problem;
       const observationGap = problem === 'no-inventory' || problem === 'inventory-changed';
-      if (!observationGap && (problem !== 'url-unverified' || expectedUrl !== undefined)) {
+      const waitingForRetry = record.proxyRetryAttempted && snapshot &&
+        this.getPageTarget(snapshot, record.page.targetId)?.url === expectedUrl &&
+        this.browser.pageUrl(record.page.page) === CHROMIUM_ERROR_URL;
+      if (!observationGap && (problem !== 'url-unverified' || (expectedUrl !== undefined && !waitingForRetry))) {
         throw new Error('Muse workspace is unverified');
       }
       await delay(Math.max(0, Math.min(WORKSPACE_POLL_MS, deadline - performance.now())));
@@ -355,6 +366,12 @@ export class OwnedBrowserGeneration<Page> {
     let lastStages = '';
     while (this.isConnected() && performance.now() < deadline) {
       const snapshot = await this.inventory.read();
+      const target = this.getPageTarget(snapshot, record.page.targetId);
+      if (snapshot && target && isExactMuseMainUrl(target.url) &&
+          this.browser.pageUrl(record.page.page) === CHROMIUM_ERROR_URL) {
+        await this.retryInitialProxyError(record, snapshot, target.url, deadline);
+        return undefined;
+      }
       const evidence = this.inspectInitialPage(record, snapshot);
       const stages = evidence.stages.join(',');
       if (stages !== lastStages) {
@@ -384,6 +401,31 @@ export class OwnedBrowserGeneration<Page> {
     }
     if (!this.isConnected() && lastStages !== 'initial-page-control-lost') this.reportStage?.('initial-page-control-lost');
     throw new Error('Initial profile workspace did not settle');
+  }
+
+  private async retryInitialProxyError(record: WorkPage<Page>, snapshot: WindowInventory, url: string,
+    deadline: number): Promise<void> {
+    const { page } = record;
+    const authorize = () => !this.proxyRetryAttempted && performance.now() < deadline &&
+      this.pages.get(page.profileId) === record && this.browser.isLivePage(page) &&
+      this.isCurrentInventory(snapshot) && this.browser.pageUrl(page.page) === CHROMIUM_ERROR_URL &&
+      snapshot.targets.length === (snapshot.picker ? 2 : 1) &&
+      snapshot.windowIds.get(page.targetId) === record.windowId && snapshot.windows.includes(record.xWindow) &&
+      this.hasKnownTargets(snapshot);
+    record.preparationUrl = url;
+    this.reportStage?.('muse-proxy-retry-check');
+    try {
+      if (authorize() && await this.browser.retryMuseProxyError?.(page, {
+        url, targets: snapshot.observedTargets, workWindowId: record.windowId, authorize,
+        markAttempted: () => {
+          this.proxyRetryAttempted = true;
+          record.proxyRetryAttempted = true;
+        },
+      }) && record.proxyRetryAttempted) return;
+    } finally {
+      this.reportStage?.(record.proxyRetryAttempted ? 'muse-proxy-retry-attempted' : 'muse-proxy-retry-held');
+    }
+    throw new Error('Muse proxy retry is unverified');
   }
 
   private async resumePreparation(
@@ -416,7 +458,7 @@ export class OwnedBrowserGeneration<Page> {
       record.pendingPreparation = 'prepare';
       this.reportStage?.('workspace-final-check');
       if (verified.picker) throw new Error('Startup picker remains');
-      if (this.browser.focusPage && record.draftSafety?.isSafe()) {
+      if (!record.proxyRetryAttempted && this.browser.focusPage && record.draftSafety?.isSafe()) {
         if (!this.hasOnlyWorkWindow(verified, record) || !this.isCurrentMusePage(verified, page)) return undefined;
         await this.browser.focusPage(page.page);
         verified = await this.refresh();

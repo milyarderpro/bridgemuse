@@ -1,5 +1,6 @@
 import type { ManagedChat } from '../../muse/managed-chat.ts';
-import { collectKnownExclusions, readConfirmedCheckpoint, REPLY_PROVENANCE_HELD, type PromptContext } from './prompt.ts';
+import { readConfirmedCheckpoint } from '../../database/general-checkpoint.ts';
+import { collectKnownExclusions, REPLY_PROVENANCE_HELD, type PromptContext } from './prompt.ts';
 import { mirrorReplies } from './replies.ts';
 import { deliverStoredReply, isStoredReplyDelivered, retryDeadline, type DeliverText } from './text-delivery.ts';
 
@@ -80,14 +81,21 @@ export async function recoverStoredDelivery(context: PromptContext, send: Delive
 export async function recoverGeneralTask(context: PromptContext, muse: ManagedChat, send: DeliverText) {
   const { store, principal, signal } = context;
   const { task, route, actions } = store.readTaskRecoverySnapshot(principal, context.task.taskId);
-  if (signal.aborted) return;
+  if (signal.aborted || store.isGeneralSlotReleased(principal, task.taskId)) return;
   if (route.navigation.kind !== 'main') throw new Error('Recovery route unverified');
   if (task.status === 'queued' && !actions.length) {
     // Admission was persisted, but nothing was attempted. Never replay the old update.
     store.finishTask(principal, task.taskId, 'cancelled');
     return;
   }
-  if (await recoverStoredDelivery(context, send)) return;
+  if (await recoverStoredDelivery(context, send)) {
+    // The retry proves only Telegram delivery. A later operator can verify the original ready workspace.
+    const saved = store.getTask(principal, task.taskId);
+    if (saved.problemCode === null) store.recordTaskCheckpoint(principal, task.taskId, {
+      expectedRevision: saved.checkpointRevision, checkpoint: saved.checkpoint, problemCode: 'observation-held',
+    });
+    return;
+  }
   if (task.problemCode === REPLY_PROVENANCE_HELD) throw new Error('Reply provenance held');
   const prompt = actions.find(action => action.kind === 'prompt');
   if (task.status !== 'running' || prompt?.status !== 'confirmed' || !task.checkpoint || !muse.recover ||
