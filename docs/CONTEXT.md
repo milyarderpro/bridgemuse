@@ -50,7 +50,7 @@ Gunakan satu aturan untuk semua kanal yang membutuhkannya. Misalnya, Telegram da
 |---|---|---|
 | VS1 · Pesan pertama | Muse menerima satu kiriman dan balasan baru yang sesuai sampai ke General Owner. Membuka browser atau menekan Send saja belum lulus. | Satu kiriman dan satu pengantaran lewat rekonsiliasi; jalur otomatis 1.7 belum lulus |
 | VS2 · Percakapan berlanjut | Konteks, isi, hubungan balasan dan urutan tetap benar tanpa duplikasi atau tab baru. | Koreksi per bagian lulus simulasi; bukti reply, kesiapan dan typing masih terbuka |
-| VS3 · Pemakaian harian | Setelah restart rute tetap benar. Gangguan tidak memicu kiriman ganda. Owner tahu cara memulai, menghentikan dan memulihkan layanan. | Pengiriman ulang terbatas lulus simulasi; pemulihan sesi masih terbuka |
+| VS3 · Pemakaian harian | Setelah restart rute tetap benar. Gangguan tidak memicu kiriman ganda. Owner tahu cara memulai, menghentikan dan memulihkan layanan. | Pemulihan checkpoint dan pengiriman terbatas lulus simulasi; pemulihan sesi nyata masih terbuka |
 
 ### VS1 · Hubungkan alur pertama
 
@@ -94,6 +94,8 @@ Uji pertanyaan lanjutan yang bergantung pada jawaban pertama. Bandingkan bahasa,
 Acuan: T03, R01.3, R02.1, R03.3–R03.4.
 
 ### VS3 · Uji pemulihan
+
+**Bukti lokal (3.1):** Handler aplikasi membuka kembali SQLite sintetis dan memakai `planTaskRecovery` melalui adaptor workspace terisolasi, termasuk satu percobaan sambung ulang setelah kontrol terputus. Checkpoint dan tujuan General asal tetap sama. Riwayat dan bagian yang sudah memiliki receipt tidak dikirim ulang; hasil tertunda dikirim sekali. Percobaan ulang dari penolakan pasti memakai bagian tersimpan tanpa membaca Muse. Ikatan profil yang tidak cocok ditahan; pertanyaan aktif tetap tersimpan tanpa dijawab, dan klaim prompt atau pengiriman yang tidak pasti ditahan sebelum pembacaan Muse. Update lama tidak mengulang prompt. Node `v24.24.0`: typecheck dan 73 tes terisolasi lulus.
 
 **Bukti lokal (3.2):** penolakan eksplisit 429 dengan `retry_after` mengizinkan satu percobaan ulang setelah tenggat, termasuk setelah restart, memakai operasi tersimpan dan otorisasi rute asal tanpa membuka Muse. Fixture SQLite menguji jeda 60 detik, pembatalan timer, penolakan akses dan versi yang sudah diganti. Klaim tanpa kepastian tetap ditahan. Polling mengulang gangguan transport terbatas dengan offset yang sama.
 

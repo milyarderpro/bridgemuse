@@ -66,7 +66,7 @@ for (const mode of ['definite', 'superseded', 'ambiguous', 'question', 'foreign'
       if (mode === 'question') {
         store.saveMessage(principal, { taskId, museMessageId: answer.id, position: 1, version: 1, role: 'muse', content: 'Continue?' });
         store.activateQuestion(principal, { taskId, museMessageId: answer.id, version: 1, options: [] });
-      } else {
+      } else if (mode !== 'foreign') {
         await assert.rejects(mirrorMessage(context, answer, 1, async (_target, text) => {
           sent.push(text);
           if (text !== 'tail') return '5';
@@ -125,11 +125,11 @@ for (const mode of ['definite', 'superseded', 'ambiguous', 'question', 'foreign'
       await assert.rejects(resume(), /Task held/);
       assert.equal(store.getActiveQuestion(principal, taskId)?.museMessageId, answer.id);
     } else {
-      await assert.rejects(resume(), mode === 'foreign' ? /Turn changed/ : /unresolved/);
+      await assert.rejects(resume(), mode === 'foreign' ? /Turn changed/ : /Task held/);
     }
     assert.equal(submits, 1);
-    assert.equal(observations, mode === 'ambiguous' || mode === 'foreign' ? 1 : 0);
-    assert.deepEqual(sent, mode === 'question' ? [] :
+    assert.equal(observations, mode === 'foreign' ? 1 : 0);
+    assert.deepEqual(sent, mode === 'question' || mode === 'foreign' ? [] :
       ['a'.repeat(4096), 'tail', ...(canRetry && mode !== 'superseded' ? ['tail'] : [])]);
   });
 }

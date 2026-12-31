@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
+import { mkdtempDisposableSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { AbortController } from 'abort-controller';
 import { runApp } from '../src/app.ts';
 import { parseTelegramConfig } from '../src/config/telegram.ts';
 import { openBridgeStore } from '../src/database/bridge-store.ts';
 import { WorkspaceBlocked, type ChatMessage, type MainChat, type UiStatus } from '../src/muse/main-chat.ts';
+import type { ManagedChat } from '../src/muse/managed-chat.ts';
+import { planTaskRecovery } from '../src/recovery/task-recovery.ts';
 import { readGeneralText } from '../src/telegram/general.ts';
 
 const synthetic = { token: '123:synthetic_secret', botId: '123', ownerTelegramUserId: '456', museAccountId: 'sample' };
@@ -197,6 +202,162 @@ for (const delayed of [false, true]) {
       assert.equal(reads, delayed ? 2 : 1);
       assert.deepEqual(notices, ['BridgeMuse: status belum pasti. Perlu pemeriksaan.']);
     });
+}
+
+for (const mode of ['restart', 'reconnect', 'binding-mismatch', 'question', 'deferred-delivery',
+  'uncertain-prompt', 'uncertain-delivery'] as const) {
+  test(`app startup recovers the original General task: ${mode}`, { timeout: 5000 }, async () => {
+    using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-app-recovery-'));
+    const databasePath = join(directory.path, 'bridge.sqlite');
+    const config = parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile');
+    const update = incoming(10);
+    const input = readGeneralText(synthetic.botId, update);
+    assert.ok(input);
+    const { principal } = input;
+    const { profileId, museAccountId } = config.binding;
+    const history = [{ id: 'historical', turn: 'old-turn', role: 'assistant' }] satisfies MainChat['baseline']['messages'];
+    const outgoing = { id: 'out', turn: 'active-turn', role: 'user' } as const;
+    const progress: ChatMessage = { id: 'progress', turn: outgoing.turn, role: 'assistant', text: 'Already delivered progress' };
+    const answer: ChatMessage = { id: 'answer', turn: outgoing.turn, role: 'assistant', text: 'Result awaiting delivery' };
+    const conversationId = 'original-main';
+    const checkpoint = JSON.stringify(mode === 'uncertain-prompt' ? { history } :
+      { history, outgoingId: outgoing.id, turn: outgoing.turn });
+    let taskId: string;
+    {
+      using store = openBridgeStore(databasePath, config.access);
+      store.saveRoute(principal, { conversationId, profileId, title: 'General' });
+      const admitted = store.admitGeneral(principal, { ...input, conversationId });
+      assert.ok(admitted.decision === 'accepted');
+      taskId = admitted.task.taskId;
+      store.recordTaskCheckpoint(principal, taskId, { expectedRevision: 0, checkpoint, problemCode: null });
+      const prompt = store.claimAction(principal, { kind: 'prompt', taskId }, 'original-prompt-worker');
+      assert.ok(prompt.won);
+      if (mode === 'uncertain-prompt') {
+        store.recordOutcome(principal, prompt.action.actionId, prompt.claimToken, 'uncertain');
+      } else {
+        store.saveMessage(principal, { taskId, museMessageId: outgoing.id, position: 0, version: 1,
+          role: 'requester', content: input.text });
+        store.recordOutcome(principal, prompt.action.actionId, prompt.claimToken, 'confirmed', outgoing.id);
+        for (const [index, message] of [progress, answer].entries()) {
+          store.saveMessage(principal, { taskId, museMessageId: message.id, position: index + 1, version: 1,
+            role: 'muse', content: message.text });
+          if (message === answer && mode === 'question') {
+            store.activateQuestion(principal, { taskId, museMessageId: answer.id, version: 1, options: ['choice'] });
+            continue;
+          }
+          const delivery = store.prepareDelivery(principal, { taskId, deliveryId: `delivery-${message.id}`,
+            source: { kind: 'message', museMessageId: message.id }, part: 0, version: 1,
+            telegramTextPart: { kind: 'send', text: message.text } });
+          if (message === answer && mode !== 'deferred-delivery' && mode !== 'uncertain-delivery') continue;
+          const claim = store.claimAction(principal, { kind: 'delivery', deliveryId: delivery.deliveryId }, 'original-delivery-worker');
+          assert.ok(claim.won);
+          if (message === progress) store.recordOutcome(principal, claim.action.actionId, claim.claimToken, 'confirmed', '70');
+          else if (mode === 'deferred-delivery') {
+            store.recordOutcome(principal, claim.action.actionId, claim.claimToken, 'failed', 'telegram-rate-limited.1');
+          } else store.recordOutcome(principal, claim.action.actionId, claim.claimToken, 'uncertain');
+        }
+      }
+    }
+
+    const readsWorkspace = mode === 'restart' || mode === 'reconnect';
+    const preflight = readsWorkspace || mode === 'binding-mismatch';
+    const restoresDelivery = readsWorkspace || mode === 'deferred-delivery';
+    const stop = new AbortController();
+    const sent = Promise.withResolvers<void>();
+    const messages: { chatId: string; text: string }[] = [];
+    const offsets: number[] = [];
+    const calls: string[] = [];
+    const page = { profileId, targetId: 'original-target', page: {} };
+    let recoveryAttempts = 0;
+    const recover: NonNullable<ManagedChat['recover']> = async (store, recoveryPrincipal, recoveryTaskId) => {
+      recoveryAttempts++;
+      calls.push('plan');
+      assert.deepEqual(recoveryPrincipal, principal);
+      assert.equal(recoveryTaskId, taskId);
+      const plan = await planTaskRecovery({ store, browser: {
+        hasBinding: (profile, account) => mode !== 'binding-mismatch' && profile === profileId && account === museAccountId,
+        captureManualLoginGuard: () => () => true,
+        async ensureReady() {
+          if (mode === 'reconnect' && recoveryAttempts === 1) return { status: 'blocked', reason: 'control-disconnected' };
+          return { status: 'ready', page };
+        },
+        async recheckReadyPage() { return { status: 'ready', page }; },
+      } }, { principal: recoveryPrincipal, taskId: recoveryTaskId });
+      if (plan.status === 'blocked') {
+        if (plan.reason === 'control-disconnected') throw new WorkspaceBlocked(plan.reason, 'Synthetic disconnect');
+        assert.equal(plan.reason, 'route-binding-mismatch');
+        throw new Error('Recovery route unverified');
+      }
+      assert.equal(plan.route.conversationId, conversationId);
+      assert.equal(plan.route.navigation.kind, 'main');
+      assert.equal(plan.task.checkpoint, checkpoint);
+      return {
+        async read(prefix, confirmed) {
+          calls.push('read');
+          assert.deepEqual(prefix, history);
+          assert.deepEqual(confirmed, outgoing);
+          return { busy: true, messages: [...history, { ...outgoing, text: input.text },
+            { id: 'late-historical', turn: history[0].turn, role: 'assistant' }, progress, answer] };
+        },
+        async waitForChange() { await sent.promise; },
+      };
+    };
+    const result = await runApp(stop.signal, {
+      preflight, readConfig: () => config, openStore: (_, access) => openBridgeStore(databasePath, access), report() {},
+      workspace() {
+        function prepare(): Promise<MainChat>;
+        function prepare(preflight: true): Promise<UiStatus>;
+        async function prepare(check = false): Promise<MainChat | UiStatus> {
+          calls.push(check ? 'preflight' : 'prepare-prompt');
+          assert.ok(check, 'Startup replayed a prompt');
+          return 'ready';
+        }
+        return { prepare, recover, async disconnect() { calls.push('disconnect'); } };
+      },
+      transport: () => ({
+        async getMe() { return { id: Number(synthetic.botId), is_bot: true }; },
+        async getUpdates(options) {
+          offsets.push(options?.offset ?? 0);
+          if (offsets.length === 1) return [update, update];
+          await sent.promise;
+          stop.abort();
+          return [];
+        },
+        async sendMessage(chatId, text) {
+          messages.push({ chatId, text });
+          sent.resolve();
+          return { message_id: 77, chat: { id: Number(chatId), type: 'private' } };
+        },
+      }),
+    });
+
+    assert.equal(result, 0);
+    assert.deepEqual(offsets, [0, update.update_id + 1]);
+    const expectedCalls = preflight ? ['preflight', 'plan'] : [];
+    if (mode === 'reconnect') expectedCalls.push('plan');
+    if (readsWorkspace) expectedCalls.push('read');
+    assert.deepEqual(calls, [...expectedCalls, 'disconnect']);
+    assert.deepEqual(messages, [{ chatId: principal.chatId,
+      text: restoresDelivery ? answer.text : 'BridgeMuse: status belum pasti. Perlu pemeriksaan.' }]);
+    using store = openBridgeStore(databasePath, config.access);
+    const saved = store.readTaskRecoverySnapshot(principal, taskId);
+    assert.equal(saved.route.conversationId, conversationId);
+    assert.equal(saved.task.checkpoint, checkpoint);
+    assert.equal(saved.task.problemCode, restoresDelivery ? null : 'observation-held');
+    const actions = saved.actions.map(({ kind, status, attempt, evidence, destination }) => {
+      assert.deepEqual(destination, { kind: 'telegram', botId: principal.botId, chatId: principal.chatId, location: { kind: 'main' } });
+      return [kind, status, attempt, evidence];
+    });
+    assert.deepEqual(actions, mode === 'uncertain-prompt' ? [['prompt', 'uncertain', 1, null]] : [
+      ['prompt', 'confirmed', 1, outgoing.id], ['delivery', 'confirmed', 1, '70'],
+      ...(restoresDelivery ? [['delivery', 'confirmed', mode === 'deferred-delivery' ? 2 : 1, '77']] :
+        mode === 'uncertain-delivery' ? [['delivery', 'uncertain', 1, null]] : []),
+    ]);
+    if (mode === 'question') {
+      assert.equal(saved.task.status, 'waiting-input');
+      assert.deepEqual(store.getActiveQuestion(principal, taskId)?.options, ['choice']);
+    }
+  });
 }
 
 test('ambiguous private configuration is rejected without including a secret in the exception', () => {

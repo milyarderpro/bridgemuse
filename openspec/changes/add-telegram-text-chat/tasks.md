@@ -20,7 +20,7 @@
 
 ## 3. VS3 — Pemakaian harian dan pemulihan
 
-- [ ] 3.1 Hubungkan `planTaskRecovery` dan checkpoint ke startup serta sambung ulang. Uji restart dengan riwayat, pertanyaan aktif, pengiriman tertunda dan aksi ambigu; pastikan tidak ada prompt ganda, pengiriman riwayat atau peralihan tujuan.
+- [x] 3.1 Hubungkan `planTaskRecovery` dan checkpoint ke startup serta sambung ulang. Uji restart dengan riwayat, pertanyaan aktif, pengiriman tertunda dan aksi ambigu; pastikan tidak ada prompt ganda, pengiriman riwayat atau peralihan tujuan.
 - [x] 3.2 Pulihkan pengiriman per bagian dari hasil tersimpan. Simulasikan kegagalan pasti, hilangnya konfirmasi setelah pengiriman dan batas percobaan; hanya kegagalan pasti yang dicoba ulang tanpa menjalankan Muse lagi.
 - [ ] 3.3 Tangani logout tanpa navigasi, jeda untuk login manual, draf, jaringan putus dan hilangnya kontrol. Uji sesi tidak pasti, tab hilang, lock aktif dan pemulihan terbatas tanpa proses kedua; periksa log sintetis bebas data privat.
 - [ ] 3.4 Tinjau kembali pemakaian fungsi bersama dan duplikasi aturan pemulihan. Jalankan `npm run typecheck` dan `npm test` dengan Node 24 pada data terisolasi; minta review independen atas risiko kehilangan data, aksi ganda dan akses saat pemulihan. Selesaikan temuan sebelum integrasi.

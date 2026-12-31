@@ -77,7 +77,8 @@ export async function recoverGeneralTask(context: PromptContext, muse: ManagedCh
   if (task.problemCode === REPLY_PROVENANCE_HELD) throw new Error('Reply provenance held');
   const prompt = actions.find(action => action.kind === 'prompt');
   if (task.status !== 'running' || prompt?.status !== 'confirmed' || !task.checkpoint || !muse.recover ||
-      actions.some(action => action.kind !== 'prompt' && action.kind !== 'delivery')) throw new Error('Task held');
+      actions.some(action => (action.kind !== 'prompt' && action.kind !== 'delivery') ||
+        action.status === 'claimed' || action.status === 'uncertain')) throw new Error('Task held');
   const checkpoint: unknown = JSON.parse(task.checkpoint);
   if (!checkpoint || typeof checkpoint !== 'object' || !('history' in checkpoint) ||
       !Array.isArray(checkpoint.history) || !checkpoint.history.every(isMessageIdentity) ||
