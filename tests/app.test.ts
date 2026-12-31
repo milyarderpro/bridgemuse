@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict';
 import { mkdtempDisposableSync } from 'node:fs';
+import https, { Agent } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { AbortController } from 'abort-controller';
 import { GrammyError, HttpError } from 'grammy';
 import { runApp } from '../src/app.ts';
 import { BrowserSession } from '../src/browser/browser-session.ts';
+import { lockLinuxController } from '../src/browser/linux-controller-lock.ts';
+import { LocalBrowserControl, type ManagedBrowser } from '../src/browser/local-browser-control.ts';
 import { parseTelegramConfig } from '../src/config/telegram.ts';
 import { openBridgeStore } from '../src/database/bridge-store.ts';
-import { WorkspaceBlocked, type ChatMessage, type MainChat, type UiStatus } from '../src/muse/main-chat.ts';
-import type { ManagedChat } from '../src/muse/managed-chat.ts';
+import { inspectMainChat, WorkspaceBlocked, type ChatMessage, type ChatPage, type MainChat, type UiStatus } from '../src/muse/main-chat.ts';
+import { bindManagedChat, type ManagedChat } from '../src/muse/managed-chat.ts';
 import { planTaskRecovery } from '../src/recovery/task-recovery.ts';
 import { readGeneralText } from '../src/telegram/general.ts';
 
@@ -250,8 +254,278 @@ for (const delayed of [false, true]) {
     });
 }
 
+for (const mode of ['safe', 'changed-reply', 'extra-reply', 'changed-at-handoff', 'unlinked-edit', 'manual-login',
+  'fresh-notice', 'cold-rebind', 'cold-diagnostic-tail', 'preflight-rebind', 'restart-new-target'] as const) {
+  test(`app restarts with a confirmed prompt and uncertain Telegram receipt: ${mode}`, { timeout: 5000 }, async () => {
+    using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-held-receipt-'));
+    const databasePath = join(directory.path, 'bridge.sqlite');
+    const config = parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile');
+    const first = incoming(30, 'Original instruction');
+    const next = incoming(31, 'New instruction');
+    const discarded = incoming(32, 'Discarded while logged out');
+    const input = readGeneralText(synthetic.botId, first);
+    assert.ok(input);
+    const { principal } = input;
+    const targetId = 'original-target';
+    const oldPrompt: ChatMessage = { id: 'first-prompt', turn: 'first-turn', role: 'user', text: first.message.text };
+    const progress: ChatMessage = { id: 'first-progress', turn: 'separate-label', role: 'assistant', text: 'Old progress' };
+    const oldReply: ChatMessage = { id: 'first-reply', turn: oldPrompt.turn, role: 'assistant', text: 'Old reply' };
+    const newPrompt: ChatMessage = { id: 'new-prompt', turn: 'new-turn', role: 'user', text: next.message.text };
+    const newReply: ChatMessage = { id: 'new-reply', turn: newPrompt.turn, role: 'assistant', text: 'New reply' };
+    const taskId = `telegram:${synthetic.botId}:${first.update_id}`;
+    const requests: string[] = [];
+    const sends: string[] = [];
+    const openStore = (_path: string, access: typeof config.access) => openBridgeStore(databasePath, access);
+    const identity = async () => ({ id: Number(synthetic.botId), is_bot: true });
+    const receipt = { message_id: 80, chat: { id: 456, type: 'private' } };
+    const readOriginal = async () => ({ documentEpoch: 1, busy: false, messages: [oldPrompt, progress, oldReply] });
+
+    {
+      const stop = new AbortController();
+      const noticed = Promise.withResolvers<void>();
+      const handoffRead = Promise.withResolvers<void>();
+      let readyReads = 0;
+      let polled = false;
+      const result = await runApp(stop.signal, { readConfig: () => config, openStore, report() {},
+        workspace() {
+          let submitted = false;
+          function prepare(): Promise<MainChat>;
+          function prepare(preflight: true): Promise<UiStatus>;
+          async function prepare(check = false): Promise<MainChat | UiStatus> {
+            assert.equal(check, false);
+            const baseline = submitted ? await readOriginal() : { documentEpoch: 1, busy: false, messages: [] };
+            return { targetId, baseline, read: readOriginal,
+              async submit(text) { submitted = true; requests.push(text); }, async waitForChange() { assert.fail('Unexpected wait'); } };
+          }
+          return { prepare, async disconnect() {}, recover: mode === 'fresh-notice' ? async () => {
+            const observer = { targetId, read: readOriginal, async waitForChange() { assert.fail('Unexpected wait'); } };
+            return { ...observer, async resume(text) {
+              assert.equal(text, oldPrompt.text);
+              return { ...observer, baseline: await readOriginal(), async readReady() {
+                if (++readyReads === 2) setImmediate(() => handoffRead.resolve());
+                return readOriginal();
+              } };
+            } };
+          } : undefined };
+        },
+        transport: () => ({ getMe: identity, async getUpdates() {
+          if (!polled) { polled = true; return [first]; }
+          await noticed.promise;
+          if (mode === 'fresh-notice') await handoffRead.promise;
+          stop.abort();
+          return [];
+        }, async sendMessage(_chatId, text) {
+          sends.push(text);
+          if (text === progress.text) return { ...receipt, message_id: 70 };
+          if (text === oldReply.text) throw new HttpError('Lost receipt', Object.assign(new Error('reset'), { code: 'ECONNRESET' }));
+          noticed.resolve();
+          return receipt;
+        } }),
+      });
+      assert.equal(result, 0);
+    }
+
+    let originalActions: unknown;
+    {
+      using store = openStore('', config.access);
+      const saved = store.readTaskRecoverySnapshot(principal, taskId);
+      assert.equal(saved.task.problemCode, mode === 'fresh-notice' ? 'telegram-delivery-held' : 'observation-held');
+      assert.deepEqual(saved.actions.map(action => [action.kind, action.status, action.attempt, action.evidence]), [
+        ['prompt', 'confirmed', 1, oldPrompt.id], ['delivery', 'confirmed', 1, '70'],
+        ['delivery', 'uncertain', 1, 'telegram-transport-unconfirmed'],
+      ]);
+      assert.deepEqual(sends, [progress.text, oldReply.text,
+        'BridgeMuse: pengiriman balasan ke Telegram belum terkonfirmasi. Perlu pemeriksaan.']);
+      if (mode === 'fresh-notice') {
+        assert.equal(store.isHeldDeliverySlotReleased(principal, taskId), true);
+        assert.deepEqual(requests, [oldPrompt.text]);
+        return;
+      }
+      originalActions = saved.actions;
+    }
+
+    const stop = new AbortController();
+    const processed = Promise.withResolvers<void>();
+    const newReplySent = Promise.withResolvers<void>();
+    const resumedLogin = Promise.withResolvers<void>();
+    const restartedSends: string[] = [];
+    const cold = mode === 'cold-rebind' || mode === 'cold-diagnostic-tail';
+    const newTarget = cold || mode === 'preflight-rebind' || mode === 'restart-new-target';
+    const restartedTarget = newTarget ? 'new-target' : targetId;
+    let workspaceOpen = false;
+    const diagnostic = { id: 'diagnostic', role: 'user', turn: 'diagnostic', text: 'Untracked input' } as const;
+    const visible = mode === 'cold-diagnostic-tail' ? [oldPrompt, progress, oldReply, diagnostic] :
+      mode === 'changed-reply' ? [oldPrompt, progress, { ...oldReply, text: 'Unexpected correction' }] :
+      mode === 'extra-reply' ? [oldPrompt, progress, oldReply, { ...oldReply, id: 'undelivered-tail' }] : [oldPrompt, progress, oldReply];
+    const readReady = async () => ({ documentEpoch: 2, busy: false, messages: visible });
+    let readyReads = 0;
+    let polls = 0;
+    async function readAtHandoff() {
+      const snapshot = await readReady();
+      if (!polls || (mode !== 'changed-at-handoff' && mode !== 'unlinked-edit')) return snapshot;
+      const edited = mode === 'unlinked-edit' ? progress : oldReply;
+      return { ...snapshot, messages: snapshot.messages.map(row => row.id === edited.id ? { ...row, text: 'Late correction' } : row) };
+    }
+    let isPaused = mode === 'manual-login';
+    let loginChecks = 0;
+    const result = await runApp(stop.signal, { readConfig: () => config, openStore, report() {}, preflight: mode === 'preflight-rebind',
+      workspace(_binding, alertOwner) {
+        let alerted = false;
+        function prepare(): Promise<MainChat>;
+        function prepare(preflight: true): Promise<UiStatus>;
+        async function prepare(check = false): Promise<MainChat | UiStatus> {
+          if (check) {
+            assert.equal(mode, 'preflight-rebind');
+            workspaceOpen = true;
+            return 'ready';
+          }
+          if (isPaused) {
+            if (alerted) throw new WorkspaceBlocked('manual-login-paused', 'Synthetic paused session');
+            alerted = true;
+            await alertOwner();
+            throw new WorkspaceBlocked('muse-login-required', 'Synthetic logout');
+          }
+          let submitted = false;
+          return { targetId: restartedTarget, baseline: await readReady(), async submit(text) { submitted = true; requests.push(text); },
+            async read() {
+              const snapshot = await readAtHandoff();
+              const messages = snapshot.messages.map(row => submitted || row.id === progress.id ?
+                { id: row.id, turn: row.turn, role: row.role } : row);
+              return { ...snapshot, messages: submitted ? [...messages, newPrompt, newReply] : messages };
+            },
+            async waitForChange() { processed.resolve(); await new Promise<void>(resolve => stop.signal.addEventListener('abort', () => resolve())); } };
+        }
+        return { prepare, hasWorkspace: () => !cold || workspaceOpen, async disconnect() {}, async recheckManualLogin() {
+          assert.equal(isPaused, true);
+          loginChecks++;
+          isPaused = false;
+          return 'ready';
+        }, async recover(_store, recoveredPrincipal, recoveredTaskId, openIfCold) {
+          assert.deepEqual(recoveredPrincipal, principal);
+          assert.equal(recoveredTaskId, taskId);
+          if (isPaused) {
+            if (alerted) throw new WorkspaceBlocked('manual-login-paused', 'Synthetic paused session');
+            alerted = true;
+            await alertOwner();
+            throw new WorkspaceBlocked('muse-login-required', 'Synthetic logout');
+          }
+          if (cold && !workspaceOpen) {
+            assert.equal(openIfCold, true);
+            workspaceOpen = true;
+          }
+          const observer = { targetId: restartedTarget, read: readReady,
+            async waitForChange() { assert.fail('Old observer must stay stopped'); } };
+          return { ...observer, async resume(text) {
+            assert.equal(text, oldPrompt.text);
+            return { ...observer, baseline: await readReady(), async readReady() {
+              readyReads++;
+              return readAtHandoff();
+            } };
+          } };
+        } };
+      },
+      transport: () => ({ getMe: identity, async getUpdates() {
+        if (++polls === 1) {
+          if (cold) {
+            assert.equal(workspaceOpen, false);
+            return [incoming(33, 'Trigger verification')];
+          }
+          if (mode === 'restart-new-target') {
+            assert.equal(readyReads, 0);
+            stop.abort();
+            return [];
+          }
+          if (mode === 'manual-login') return [first, discarded];
+          if (mode === 'safe') {
+            using store = openStore('', config.access);
+            const { task, route } = store.readTaskRecoverySnapshot(principal, taskId);
+            assert.equal(store.isHeldDeliverySlotReleased(principal, taskId), true);
+            const ordinary = store.enqueueTask(principal, { taskId: 'ordinary', requestId: 'ordinary',
+              conversationId: route.conversationId, instruction: 'Other work', inputCount: 0, mode: 'manual' });
+            assert.throws(() => store.claimAction(principal, { kind: 'prompt', taskId: ordinary.taskId }, 'other-worker'));
+            store.finishTask(principal, ordinary.taskId, 'cancelled');
+            assert.throws(() => store.prepareDelivery(principal, { taskId: task.taskId, deliveryId: 'old-extra',
+              source: { kind: 'message', museMessageId: oldReply.id }, version: 1, part: 1,
+              telegramTextPart: { kind: 'send', text: 'Out of order' } }));
+          }
+          return [first, next, next];
+        }
+        if (cold && polls === 2) {
+          await processed.promise;
+          if (mode === 'cold-diagnostic-tail') {
+            assert.ok(readyReads > 0);
+            stop.abort();
+            return [];
+          }
+          // The trigger was durably discarded; wait for the original handoff, then send fresh input.
+          for (let attempt = 0; attempt < 100; attempt++) {
+            using store = openStore('', config.access);
+            if (store.isHeldDeliverySlotReleased(principal, taskId)) return [next];
+            await new Promise<void>(resolve => setTimeout(resolve, 10));
+          }
+          return assert.fail('Expected a cold transcript handoff');
+        }
+        if (mode === 'cold-rebind') await newReplySent.promise;
+        if (mode === 'manual-login' && polls === 2) {
+          await resumedLogin.promise;
+          return [discarded, next, next];
+        }
+        await processed.promise;
+        stop.abort();
+        return [];
+      }, async sendMessage(chatId, text) {
+        assert.equal(chatId, principal.chatId);
+        restartedSends.push(text);
+        if (text === newReply.text) newReplySent.resolve();
+        if (text.startsWith('BridgeMuse: sesi Muse siap.')) resumedLogin.resolve();
+        if (text.startsWith('Pesan baru ini tidak dikirim') || text.startsWith('BridgeMuse: pesan belum dikirim.')) processed.resolve();
+        return receipt;
+      } }),
+    });
+
+    assert.equal(result, 0);
+    assert.equal(readyReads > 0, mode !== 'restart-new-target');
+    assert.equal(sends.filter(text => text === oldReply.text).length, 1);
+    using store = openStore('', config.access);
+    const saved = store.readTaskRecoverySnapshot(principal, taskId);
+    assert.deepEqual(saved.actions, originalActions);
+    assert.equal(saved.task.status, 'running');
+    assert.equal(store.isGeneralSlotReleased(principal, taskId), false);
+    if (mode === 'safe' || mode === 'manual-login' || mode === 'preflight-rebind' || mode === 'cold-rebind') {
+      assert.deepEqual(requests, [oldPrompt.text, newPrompt.text]);
+      assert.deepEqual(restartedSends, mode === 'manual-login' ? ['BridgeMuse: silakan login manual di profil 01.',
+        'BridgeMuse: sesi Muse siap. Pesan ini belum dikirim; silakan kirim ulang.', newReply.text] :
+        mode === 'cold-rebind' ? ['Pesan baru ini tidak dikirim ke Muse dan tidak masuk antrean. Pesan sebelumnya masih perlu diperiksa. Jangan kirim ulang dulu.',
+          newReply.text] : [newReply.text]);
+      assert.equal(loginChecks, mode === 'manual-login' ? 1 : 0);
+      assert.ok(!store.listTasks(principal, saved.route.conversationId).some(task => task.instruction === discarded.message.text));
+      assert.equal(store.isHeldDeliverySlotReleased(principal, taskId), true);
+      if (newTarget) assert.equal(JSON.parse(saved.task.checkpoint ?? '').observation.targetId, restartedTarget);
+      assert.deepEqual(store.listTaskActions(principal, `telegram:${synthetic.botId}:${next.update_id}`)
+        .map(action => [action.kind, action.status, action.attempt, action.evidence]), [
+        ['prompt', 'confirmed', 1, newPrompt.id], ['delivery', 'confirmed', 1, '80'],
+      ]);
+    } else if (mode === 'restart-new-target') {
+      assert.deepEqual(requests, [oldPrompt.text]);
+      assert.deepEqual(restartedSends, []);
+      assert.equal(saved.task.problemCode, 'observation-held');
+      assert.equal(JSON.parse(saved.task.checkpoint ?? '').observation.targetId, targetId);
+    } else if (mode === 'changed-at-handoff' || mode === 'unlinked-edit') {
+      assert.deepEqual(requests, [oldPrompt.text]);
+      assert.deepEqual(restartedSends, ['BridgeMuse: pesan belum dikirim. Periksa sesi dan editor Muse.']);
+      assert.equal(store.isHeldDeliverySlotReleased(principal, taskId), true);
+      assert.deepEqual(store.listTaskActions(principal, `telegram:${synthetic.botId}:${next.update_id}`), []);
+    } else {
+      assert.deepEqual(requests, [oldPrompt.text]);
+      assert.equal(saved.task.problemCode, 'observation-held');
+      assert.deepEqual(restartedSends,
+        ['Pesan baru ini tidak dikirim ke Muse dan tidak masuk antrean. Pesan sebelumnya masih perlu diperiksa. Jangan kirim ulang dulu.']);
+    }
+  });
+}
+
 for (const mode of ['restart', 'reconnect', 'binding-mismatch', 'question', 'deferred-delivery',
-  'uncertain-prompt', 'uncertain-delivery'] as const) {
+  'uncertain-prompt', 'uncertain-delivery', 'notice-pending', 'notice-claimed', 'legacy-hold'] as const) {
   test(`app startup recovers the original General task: ${mode}`, { timeout: 5000 }, async () => {
     using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-app-recovery-'));
     const databasePath = join(directory.path, 'bridge.sqlite');
@@ -266,7 +540,8 @@ for (const mode of ['restart', 'reconnect', 'binding-mismatch', 'question', 'def
     const progress: ChatMessage = { id: 'progress', turn: outgoing.turn, role: 'assistant', text: 'Already delivered progress' };
     const answer: ChatMessage = { id: 'answer', turn: outgoing.turn, role: 'assistant', text: 'Result awaiting delivery' };
     const conversationId = 'original-main';
-    const checkpoint = JSON.stringify(mode === 'uncertain-prompt' ? { history } :
+    const unknownPrompt = mode === 'uncertain-prompt' || mode === 'notice-pending' || mode === 'notice-claimed' || mode === 'legacy-hold';
+    const checkpoint = JSON.stringify(unknownPrompt ? { history } :
       { history, outgoingId: outgoing.id, turn: outgoing.turn });
     let taskId: string;
     {
@@ -278,8 +553,14 @@ for (const mode of ['restart', 'reconnect', 'binding-mismatch', 'question', 'def
       store.recordTaskCheckpoint(principal, taskId, { expectedRevision: 0, checkpoint, problemCode: null });
       const prompt = store.claimAction(principal, { kind: 'prompt', taskId }, 'original-prompt-worker');
       assert.ok(prompt.won);
-      if (mode === 'uncertain-prompt') {
+      if (unknownPrompt) {
         store.recordOutcome(principal, prompt.action.actionId, prompt.claimToken, 'uncertain');
+        if (mode === 'legacy-hold') store.recordTaskCheckpoint(principal, taskId,
+          { expectedRevision: 1, checkpoint, problemCode: 'observation-held' });
+        if (mode === 'notice-pending' || mode === 'notice-claimed') {
+          store.holdGeneralObservation(principal, taskId, 'observation-held');
+          if (mode === 'notice-claimed') assert.equal(store.claimGeneralHoldNotice(principal, taskId), 'observation');
+        }
       } else {
         store.saveMessage(principal, { taskId, museMessageId: outgoing.id, position: 0, version: 1,
           role: 'requester', content: input.text });
@@ -365,7 +646,7 @@ for (const mode of ['restart', 'reconnect', 'binding-mismatch', 'question', 'def
         async getUpdates(options) {
           offsets.push(options?.offset ?? 0);
           if (offsets.length === 1) return [update, update];
-          await sent.promise;
+          if (mode !== 'notice-claimed' && mode !== 'legacy-hold') await sent.promise;
           stop.abort();
           return [];
         },
@@ -383,8 +664,10 @@ for (const mode of ['restart', 'reconnect', 'binding-mismatch', 'question', 'def
     if (mode === 'reconnect') expectedCalls.push('plan');
     if (readsWorkspace) expectedCalls.push('read');
     assert.deepEqual(calls, [...expectedCalls, 'disconnect']);
-    assert.deepEqual(messages, [{ chatId: principal.chatId,
-      text: restoresDelivery ? answer.text : 'BridgeMuse: status belum pasti. Perlu pemeriksaan.' }]);
+    assert.deepEqual(messages, mode === 'notice-claimed' || mode === 'legacy-hold' ? [] : [{ chatId: principal.chatId,
+      text: restoresDelivery ? answer.text : mode === 'uncertain-delivery' ?
+        'BridgeMuse: pengiriman balasan ke Telegram belum terkonfirmasi. Perlu pemeriksaan.' :
+        'BridgeMuse: status belum pasti. Perlu pemeriksaan.' }]);
     using store = openBridgeStore(databasePath, config.access);
     const saved = store.readTaskRecoverySnapshot(principal, taskId);
     assert.equal(saved.route.conversationId, conversationId);
@@ -394,7 +677,7 @@ for (const mode of ['restart', 'reconnect', 'binding-mismatch', 'question', 'def
       assert.deepEqual(destination, { kind: 'telegram', botId: principal.botId, chatId: principal.chatId, location: { kind: 'main' } });
       return [kind, status, attempt, evidence];
     });
-    assert.deepEqual(actions, mode === 'uncertain-prompt' ? [['prompt', 'uncertain', 1, null]] : [
+    assert.deepEqual(actions, unknownPrompt ? [['prompt', 'uncertain', 1, null]] : [
       ['prompt', 'confirmed', 1, outgoing.id], ['delivery', 'confirmed', 1, '70'],
       ...(restoresDelivery ? [['delivery', 'confirmed', mode === 'deferred-delivery' ? 2 : 1, '77']] :
         mode === 'uncertain-delivery' ? [['delivery', 'uncertain', 1, null]] : []),
@@ -560,6 +843,194 @@ test('opt-in preflight prepares once after identity, suppresses notices and poll
       status === 'unexpected' ? 'BridgeMuse preflight: workspace unavailable.' : `BridgeMuse preflight: UI ${status}.`);
     assert.ok(reports.every(line => !line.includes(synthetic.token)));
   }
+});
+
+test('a second app including preflight cannot enter workspace control while the first disconnects', { timeout: 5_000 }, async () => {
+  using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-app-controller-'));
+  const acquireController = () => lockLinuxController(join(directory.path, 'controller.lock'));
+  const config = parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile');
+  const disconnecting = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const stop = new AbortController();
+  const reports: string[] = [];
+  const common = { acquireController, readConfig: () => config, report: (line: string) => reports.push(line),
+    transport: () => ({
+      async getMe() { return { id: 123, is_bot: true }; },
+      async getUpdates() { stop.abort(); return []; },
+      async sendMessage() { return assert.fail('Unexpected message'); },
+    }),
+  };
+  const first = runApp(stop.signal, { ...common, openStore: (_, access) => openBridgeStore(':memory:', access),
+    workspace: () => ({ prepare: async () => assert.fail('Unexpected prepare'), async disconnect() {
+      disconnecting.resolve();
+      await finish.promise;
+    } }),
+  });
+  try {
+    await disconnecting.promise;
+    for (const preflight of [false, true, 'check'] as const) {
+      assert.equal(await runApp(new AbortController().signal, { ...common, preflight,
+        workspace: () => assert.fail('Concurrent workspace creation'),
+        openStore: () => assert.fail('Concurrent recovery'),
+      }), 1);
+    }
+    assert.deepEqual(reports, ['BridgeMuse: controller (already-running).',
+      'BridgeMuse preflight: controller (already-running).', 'BridgeMuse preflight: controller (already-running).']);
+  } finally {
+    finish.resolve();
+    assert.equal(await first, 0);
+  }
+  using lock = acquireController();
+});
+
+for (const mode of ['free', 'ready', 'busy', 'legacy', 'not-main', 'window-drift', 'dead-after-attach'] as const) {
+  test(`standard startup checks an occupied workspace before recovery and polling (${mode})`, { timeout: 5_000 }, async () => {
+    const stop = new AbortController();
+    const calls: string[] = [];
+    const reports: string[] = [];
+    const delivered = Promise.withResolvers<void>();
+    const config = parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile');
+    const workspace = { profileId: config.binding.profileId, targetId: 'work', windowId: 2, xWindow: '0x2' };
+    const input = readGeneralText(synthetic.botId, incoming(510));
+    assert.ok(input);
+    const outgoing = { id: 'outgoing', role: 'user', turn: 'existing' } as const;
+    const reply = { id: 'reply', role: 'assistant', turn: outgoing.turn, text: 'Observed during generation' } as const;
+    let windowId = workspace.windowId;
+    let isDead = false;
+    const page: ChatPage = {
+      async evaluate(probe: unknown, operation?: unknown) {
+        if (mode === 'busy' && probe !== inspectMainChat) {
+          await delivered.promise;
+          return runInNewContext('undefined');
+        }
+        assert.equal(probe, inspectMainChat);
+        if (mode === 'busy' && typeof operation === 'object' && operation && 'kind' in operation && operation.kind === 'read') {
+          assert.deepEqual('outgoing' in operation && operation.outgoing, outgoing);
+          return runInNewContext('snapshot', { snapshot: { busy: true, messages: [{ ...outgoing, text: input.text }, reply] } });
+        }
+        assert.deepEqual(operation, { kind: 'preflight', allowBusyObservation: true });
+        calls.push('main probe');
+        if (mode === 'window-drift') windowId++;
+        // As with Puppeteer, the browser-side evaluator supplies the remote result.
+        return runInNewContext('status', { status: mode === 'not-main' ? 'not-main' : 'ready' });
+      },
+      async evaluateHandle() { assert.fail('Startup must not insert a prompt'); },
+    };
+    const runtime: ManagedBrowser<ChatPage> = {
+      sdk: {
+        async authenticate() { return 'authenticated'; },
+        async hasExactProfile(id) { return id === workspace.profileId; },
+        async openProfilePage() { assert.fail('Restart must not open a target'); },
+      },
+      ownership: () => isDead ? 'dead' : 'owned', isConnected: () => !isDead,
+      targets: () => [{ kind: 'page', id: workspace.targetId, url: 'https://muse.ai/' }],
+      windows: () => [workspace.xWindow],
+      async windowId() { return windowId; },
+      async verifyTargets() { return true; },
+      onTargetChange() {},
+      isLivePage: (opened) => opened.page === page,
+      pageUrl: () => 'https://muse.ai/',
+      async closePicker() { assert.fail('Restart must not close a picker'); },
+      async closeNormally() { assert.fail('Restart must not close the browser'); },
+      async navigate() { assert.fail('Restart must not navigate'); },
+      async disconnect() { calls.push('disconnect'); },
+    };
+    const result = await runApp(stop.signal, {
+      readConfig: () => config,
+      workspace(binding, alertOwner, reportStage, reportSendProblem) {
+        const control = new LocalBrowserControl<ChatPage>({ profileIds: [workspace.profileId], reportStage,
+          platform: {
+            directoryStatus: () => mode === 'free' || isDead ? 'free' : 'locked',
+            async launch() { calls.push('launch'); assert.fail('Standard startup must not launch here'); },
+            async reconnect() {
+              calls.push('reconnect');
+              reportStage?.('startup-reconnect-provenance');
+              if (mode === 'legacy') throw new Error(synthetic.token);
+              return { browser: runtime, workspace, page: { ...workspace, page } };
+            },
+          },
+          async prepareMuse() { return { isSafe: () => true }; },
+        });
+        return bindManagedChat(binding, control, async () => ({ login: 'logged-in', editorReady: true }),
+          alertOwner, reportSendProblem, false, stage => {
+            if (mode === 'dead-after-attach' && stage === 'startup-reconnect-main') isDead = true;
+            reportStage?.(stage);
+          });
+      },
+      openStore: (_, access) => {
+        calls.push('store');
+        const store = openBridgeStore(':memory:', access);
+        if (mode === 'busy') {
+          const { principal } = input;
+          const conversationId = 'busy-general';
+          store.saveRoute(principal, { conversationId, profileId: workspace.profileId, title: 'General' });
+          const admitted = store.admitGeneral(principal, { ...input, conversationId });
+          assert.equal(admitted.decision, 'accepted');
+          const taskId = admitted.task.taskId;
+          const claim = store.claimAction(principal, { kind: 'prompt', taskId }, 'original-worker');
+          assert.ok(claim.won);
+          store.confirmPrompt(principal, { ...claim.action, claimToken: claim.claimToken, outgoingId: outgoing.id }, {
+            expectedRevision: 0, problemCode: null, checkpoint: JSON.stringify({ history: [], outgoingId: outgoing.id,
+              turn: outgoing.turn, observation: { targetId: workspace.targetId, following: [] } }),
+          });
+        }
+        return store;
+      },
+      transport: () => ({
+        async getMe() { calls.push('identity'); return { id: 123, is_bot: true }; },
+        async getUpdates() {
+          calls.push('poll');
+          if (mode === 'busy') await delivered.promise;
+          stop.abort();
+          return [];
+        },
+        async sendMessage(chatId, text) {
+          assert.equal(mode, 'busy');
+          assert.equal(text, reply.text);
+          delivered.resolve();
+          return { message_id: 81, chat: { id: Number(chatId), type: 'private' } };
+        },
+      }),
+      report: line => reports.push(line),
+    });
+    const flow = {
+      free: ['store', 'poll'], ready: ['reconnect', 'main probe', 'store', 'poll', 'disconnect'],
+      busy: ['reconnect', 'main probe', 'store', 'poll', 'disconnect'],
+      legacy: ['reconnect'], 'not-main': ['reconnect', 'main probe', 'disconnect'],
+      'window-drift': ['reconnect', 'main probe', 'disconnect'],
+      'dead-after-attach': ['reconnect', 'disconnect'],
+    };
+    assert.equal(result, mode === 'ready' || mode === 'free' || mode === 'busy' ? 0 : 1);
+    assert.deepEqual(calls, ['identity', ...flow[mode]]);
+    if (mode === 'ready' || mode === 'busy') assert.deepEqual(reports, ['BridgeMuse: stage startup-reconnect-verified.']);
+    if (mode === 'legacy') assert.deepEqual(reports, ['BridgeMuse: workspace (startup-reconnect-provenance).']);
+    if (mode === 'not-main') assert.deepEqual(reports, ['BridgeMuse: workspace (startup-reconnect-main).']);
+    if (mode === 'dead-after-attach') assert.deepEqual(reports, ['BridgeMuse: workspace (preflight-browser-control-unavailable).']);
+    assert.ok(reports.every(line => !line.includes(synthetic.token)));
+  });
+}
+
+test('the default grammY client uses and disposes its own IPv4 keep-alive agent', async t => {
+  const config = parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile');
+  const stop = new AbortController();
+  let usedAgent: Agent | undefined;
+  const destroy = t.mock.method(Agent.prototype, 'destroy');
+  const request = t.mock.method(https, 'request', (options: unknown) => {
+    if (typeof options === 'object' && options && 'agent' in options && options.agent instanceof Agent) {
+      usedAgent = options.agent;
+    }
+    throw new Error('Synthetic request stopped before opening a socket');
+  });
+  const result = await runApp(stop.signal, { readConfig: () => config, report() {},
+    workspace: () => assert.fail('Unexpected workspace'), openStore: () => assert.fail('Unexpected store') });
+  assert.equal(result, 1);
+  assert.equal(request.mock.callCount(), 1);
+  assert.ok(usedAgent && 'options' in usedAgent && typeof usedAgent.options === 'object' && usedAgent.options);
+  assert.notEqual(usedAgent, https.globalAgent);
+  assert.ok('family' in usedAgent.options && 'keepAlive' in usedAgent.options);
+  assert.equal(usedAgent.options.family, 4);
+  assert.equal(usedAgent.options.keepAlive, true);
+  assert.ok(destroy.mock.calls.some(call => call.this === usedAgent));
 });
 
 test('one grammY poller verifies identity and stops on shutdown', async () => {

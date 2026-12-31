@@ -6,13 +6,15 @@ import { BusyChat, WorkspaceBlocked } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { GeneralText } from '../../telegram/general.ts';
 import { admitGeneralText, type BridgeStore } from './general.ts';
-import { KNOWN_HISTORY_UNVERIFIED, KnownHistoryUnverified, REPLY_PROVENANCE_HELD, submitPrompt, type PromptContext } from './prompt.ts';
+import { KNOWN_HISTORY_UNVERIFIED, KnownHistoryUnverified, submitPrompt, type PromptContext } from './prompt.ts';
 import { mirrorReplies, type IdleObserver } from './replies.ts';
 import type { DeliverText } from './text-delivery.ts';
-import { recoverGeneralTask, recoverStoredDelivery } from './recover.ts';
+import { findHeldDeliveryCandidate, recoverGeneralTask, recoverStoredDelivery, releaseHeldDeliverySlot } from './recover.ts';
 
 const BUSY = 'Muse masih sibuk. Pesan ini belum dikirim. Silakan kirim lagi nanti.';
 const HELD = 'BridgeMuse: status belum pasti. Perlu pemeriksaan.';
+const HELD_DELIVERY_NOTICE = 'BridgeMuse: pengiriman balasan ke Telegram belum terkonfirmasi. Perlu pemeriksaan.';
+const HELD_INPUT = 'Pesan baru ini tidak dikirim ke Muse dan tidak masuk antrean. Pesan sebelumnya masih perlu diperiksa. Jangan kirim ulang dulu.';
 const UNSENT = 'BridgeMuse: pesan belum dikirim. Periksa sesi dan editor Muse.';
 const RESUMED_UNSENT = 'BridgeMuse: sesi Muse siap. Pesan ini belum dikirim; silakan kirim ulang.';
 const MANUAL_LOGIN_WINDOW_MS = 120_000;
@@ -108,7 +110,18 @@ export function createMessaging(options: {
     }
   }
 
-  function recoverAtStartup(principal: TelegramPrincipal) {
+  async function recoverHeldDelivery(context: PromptContext, allowRebind?: true) {
+    try {
+      if (!await releaseHeldDeliverySlot(context, muse, signal, allowRebind)) throw new Error('Held delivery handoff unverified');
+    } catch (error) {
+      if (needsManualLogin(error) || (error instanceof WorkspaceBlocked && error.reason === 'manual-login-paused')) {
+        manualLogin ??= { original: context, checking: false };
+      }
+      throw error;
+    }
+  }
+
+  function recoverAtStartup(principal: TelegramPrincipal, trigger: 'startup' | 'preflight' | 'input' = 'startup') {
     if (restoringRelease) return restoringRelease;
     const route = store.findTelegramRoute(principal);
     if (!route || route.navigation.kind !== 'main') return;
@@ -117,25 +130,40 @@ export function createMessaging(options: {
     const task = tasks[0] ?? store.latestGeneralTurn(principal, route.conversationId);
     if (!task || !store.isGeneralTextTask(principal, task.taskId)) return;
     const released = store.isGeneralSlotReleased(principal, task.taskId);
-    if (!tasks.length && !released) return;
+    const heldReleased = store.isHeldDeliverySlotReleased(principal, task.taskId);
+    if (!tasks.length && !released && !heldReleased) return;
     // Wait briefly for a previously released slot or an unsent reservation to be restored.
     // Unresolved work keeps the usual slot guard.
     const unsent = task.status === 'queued' && !store.listTaskActions(principal, task.taskId).length;
-    const restoreBeforePolling = released || unsent;
     const context = { store, principal, task, signal, report };
-    const worker = startWorker(recover(context).catch(async () => {
+    const heldDelivery = !!findHeldDeliveryCandidate(context);
+    if (trigger === 'input' && !heldDelivery && !needsReleaseProof) return;
+    if (heldDelivery && trigger === 'startup' && muse.hasWorkspace?.() === false) {
+      needsReleaseProof = heldReleased;
+      startWorker(notifyHold(context));
+      return;
+    }
+    const restoreBeforePolling = released || unsent || heldDelivery;
+    let heldRestored = false;
+    const recovery = (async () => {
+      await notifyHold(context);
+      if (heldDelivery) {
+        await recoverHeldDelivery(context, trigger === 'startup' ? undefined : true);
+        heldRestored = true;
+      } else await recover(context);
+    })();
+    const worker = startWorker(recovery.catch(async () => {
       if (signal.aborted || store.isGeneralSlotReleased(principal, task.taskId)) return;
-      hold({ store, principal, task, signal });
-      const actions = store.listTaskActions(principal, task.taskId);
-      const confirmedDelivery = actions.some(action => action.kind === 'delivery') &&
-        actions.every(action => action.status === 'confirmed');
-      if (task.problemCode !== 'observation-held' || !confirmedDelivery) await notify(HELD);
+      if (heldDelivery) report('messaging: held delivery handoff unverified');
+      hold(context);
+      await notifyHold(context);
     }).finally(async () => {
       if (restoreBeforePolling) restoringRelease = undefined;
       if (unsent && !signal.aborted && store.getTask(principal, task.taskId).status === 'cancelled') {
-        await recoverAtStartup(principal);
+        await recoverAtStartup(principal, trigger);
       } else if (restoreBeforePolling) {
-        needsReleaseProof = !idle && !signal.aborted && store.isGeneralSlotReleased(principal, task.taskId);
+        needsReleaseProof = !idle && !signal.aborted && (store.isGeneralSlotReleased(principal, task.taskId) ||
+          (heldReleased && !heldRestored));
       }
     }));
     if (restoreBeforePolling) {
@@ -144,8 +172,8 @@ export function createMessaging(options: {
     }
   }
 
-  async function prepareToPoll(principal: TelegramPrincipal) {
-    const restore = recoverAtStartup(principal);
+  async function prepareToPoll(principal: TelegramPrincipal, preflight = false) {
+    const restore = recoverAtStartup(principal, preflight ? 'preflight' : 'startup');
     if (!restore) return;
     // Recovery can run into a busy turn or need manual login. Never wait indefinitely before polling.
     const ready = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
@@ -155,11 +183,14 @@ export function createMessaging(options: {
   }
 
   function hold({ principal, task }: PromptContext) {
-    if (store.isGeneralSlotReleased(principal, task.taskId)) return;
-    const saved = store.getTask(principal, task.taskId);
-    if (saved.problemCode === 'observation-held' || saved.problemCode === REPLY_PROVENANCE_HELD) return;
-    store.recordTaskCheckpoint(principal, task.taskId, { expectedRevision: saved.checkpointRevision,
-      checkpoint: saved.checkpoint, problemCode: 'observation-held' });
+    store.holdGeneralObservation(principal, task.taskId, 'observation-held');
+  }
+
+  async function notifyHold({ principal, task }: PromptContext) {
+    if (signal.aborted) return;
+    const claim = store.claimGeneralHoldNotice(principal, task.taskId);
+    if (claim) await notify(claim === 'delivery' ? HELD_DELIVERY_NOTICE : HELD)
+      .catch(() => report('messaging: notice unavailable'));
   }
 
   function observeIdle(context: PromptContext, observe: Parameters<IdleObserver>[0], unchanged: () => Promise<boolean>, immediate = false) {
@@ -168,7 +199,7 @@ export function createMessaging(options: {
     const done = observe(idleSignal, immediate).catch(async () => {
       if (idleSignal.aborted || store.isGeneralSlotReleased(context.principal, context.task.taskId)) return;
       hold(context);
-      await notify(HELD);
+      await notifyHold(context);
     }).catch(() => report('messaging: idle observation held'));
     idle = { stop, done, unchanged, restart: () => observeIdle(context, observe, unchanged, true) };
   }
@@ -220,17 +251,39 @@ export function createMessaging(options: {
           }
         }
         hold(context);
+        if (!signal.aborted && confirmed && findHeldDeliveryCandidate(context)) {
+          // This notice describes the uncertain receipt, independently of whether the next turn can proceed.
+          await notifyHold(context);
+          try {
+            await recoverHeldDelivery(context);
+          } catch {
+            report('messaging: held delivery handoff unverified');
+          }
+          return;
+        }
       }
       if (signal.aborted) return;
       if (error instanceof BusyChat && !attempted) return notify(BUSY);
-      await notify(attempted && !cancelled ? HELD : UNSENT);
+      if (attempted && !cancelled) await notifyHold(context);
+      else await notify(UNSENT);
     }
   }
 
   async function recheckOnOwnerMessage(original?: PromptContext) {
     const ready = await resumeManualLogin(original, true);
     if (signal.aborted) return;
-    if (!ready) return notify(HELD);
+    if (!ready) return notify(HELD_INPUT);
+    if (original && findHeldDeliveryCandidate(original)) {
+      try {
+        await recoverHeldDelivery(original, true);
+        needsReleaseProof = false;
+      } catch {
+        if (!signal.aborted) await notify(HELD_INPUT);
+        return;
+      }
+      if (!signal.aborted) await notify(RESUMED_UNSENT);
+      return;
+    }
     if (original) {
       // Report the discarded update independently: a notice failure must not block original recovery.
       await notify(RESUMED_UNSENT).catch(() => report('messaging: notice unavailable'));
@@ -240,7 +293,7 @@ export function createMessaging(options: {
       } catch (error) {
         if (needsManualLogin(error)) manualLogin ??= { original, checking: false };
         hold(original);
-        if (!signal.aborted) await notify(HELD);
+        await notifyHold(original);
       }
     } else await notify(RESUMED_UNSENT);
   }
@@ -254,8 +307,8 @@ export function createMessaging(options: {
       return;
     }
     if (result?.decision === 'held') {
-      if (needsReleaseProof && !restoringRelease) recoverAtStartup(input.principal);
-      return notify('Pesan baru ini tidak dikirim ke Muse dan tidak masuk antrean. Pesan sebelumnya masih perlu diperiksa. Jangan kirim ulang dulu.');
+      if (!restoringRelease && !workers.size && !pending) recoverAtStartup(input.principal, 'input');
+      return notify(HELD_INPUT);
     }
     if (result?.decision === 'busy') return notify(BUSY);
     if (result?.decision !== 'accepted') return;

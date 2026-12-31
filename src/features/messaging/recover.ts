@@ -1,8 +1,9 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
-import { readConfirmedCheckpoint, retainedHistory } from '../../database/general-checkpoint.ts';
+import { excludeTurnsWithOldIds, readConfirmedCheckpoint, retainedHistory, sameIdentity } from '../../database/general-checkpoint.ts';
 import type { ChatMessage, MessageIdentity } from '../../muse/main-chat.ts';
-import { collectKnownExclusions, REPLY_PROVENANCE_HELD, type PromptContext } from './prompt.ts';
-import { mirrorReplies, type IdleObserver } from './replies.ts';
+import { appendedMessages, collectKnownExclusions, REPLY_PROVENANCE_HELD, type PromptContext } from './prompt.ts';
+import { mirrorReplies, READY_STABILITY_MS, sameIdleSnapshot, type IdleObserver } from './replies.ts';
 import { deliverStoredReply, isStoredReplyDelivered, retryDeadline, type DeliverText } from './text-delivery.ts';
 
 function waitForRetry(waitMs: number, signal: AbortSignal | undefined): Promise<void> {
@@ -77,6 +78,56 @@ export async function recoverStoredDelivery(context: PromptContext, send: Delive
     if (await deliverStoredReply(context, reply, send)) handled = true;
   }
   return handled;
+}
+
+export function findHeldDeliveryCandidate(context: PromptContext) {
+  const { store, principal } = context;
+  const { task, actions, route } = store.readTaskRecoverySnapshot(principal, context.task.taskId);
+  const lastAction = actions.at(-1);
+  if (task.status !== 'running' || (task.problemCode !== 'observation-held' && !store.isHeldDeliverySlotReleased(principal, task.taskId)) ||
+      route.navigation.kind !== 'main' ||
+      !task.checkpoint || lastAction?.kind !== 'delivery' || lastAction.status !== 'uncertain' ||
+      actions.slice(0, -1).some(action => action.status !== 'confirmed')) return;
+  const prompt = actions.find(action => action.kind === 'prompt' && action.status === 'confirmed');
+  if (prompt) return { task, checkpoint: task.checkpoint, outgoingId: prompt.evidence };
+}
+
+/** Prove a new turn can start without resolving or dispatching the previous Telegram action. */
+export async function releaseHeldDeliverySlot(context: PromptContext, muse: ManagedChat, signal: AbortSignal,
+  allowRebind?: true) {
+  const held = findHeldDeliveryCandidate(context);
+  if (!held || !muse.recover || signal.aborted) return false;
+  const { store, principal } = context;
+  const { task } = held;
+  const { history, outgoingId, turn, observation } = readConfirmedCheckpoint(JSON.parse(held.checkpoint), held.outgoingId);
+  if (!observation?.following.length) return false;
+  const outgoing: MessageIdentity = { id: outgoingId, turn, role: 'user' };
+  const exclusions = collectKnownExclusions(context);
+  const chat = await muse.recover(store, principal, task.taskId, allowRebind);
+  if (!chat.targetId || !chat.resume || signal.aborted) return false;
+  const targetId = chat.targetId;
+  const rebinding = targetId !== observation.targetId;
+  if (rebinding && !allowRebind) return false;
+  const resumed = await chat.resume(task.instruction);
+  if (!resumed.readReady || resumed.targetId !== targetId || !resumed.baseline.documentEpoch) return false;
+  const readReady = () => resumed.readReady?.(history, outgoing, observation.following, exclusions);
+  const ready = await readReady();
+  if (!ready || ready.busy || ready.pendingOutgoing || ready.documentEpoch !== resumed.baseline.documentEpoch || signal.aborted) return false;
+  const [request, ...following] = appendedMessages({ messages: history }, ready);
+  if (!request || !sameIdentity(outgoing, request) || !('text' in request) || request.text !== task.instruction ||
+      following.length !== observation.following.length ||
+      observation.following.some((row, index) => !sameIdentity(row, following[index]))) return false;
+  const excluded = excludeTurnsWithOldIds(new Set([...exclusions.turns, ...history.map(row => row.turn)]),
+    new Set([...exclusions.ids, ...history.map(row => row.id)]), following);
+  const replies = following.filter(row => !excluded.has(row.turn));
+  if (rebinding && replies.length !== following.length) return false;
+  if (!replies.every((row): row is ChatMessage => 'text' in row && typeof row.text === 'string')) return false;
+  await delay(READY_STABILITY_MS, undefined, { signal });
+  const stable = await readReady();
+  if (stable?.documentEpoch !== ready.documentEpoch || !sameIdleSnapshot(ready, stable) || signal.aborted) return false;
+  store.releaseGeneralSlot(principal, task.taskId, { expectedRevision: task.checkpointRevision,
+    targetId, previousTargetId: rebinding ? observation.targetId : undefined, replies, keepDeliveryHeld: true });
+  return true;
 }
 
 export async function recoverGeneralTask(context: PromptContext, muse: ManagedChat, send: DeliverText, onIdle?: IdleObserver) {

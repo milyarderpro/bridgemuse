@@ -6,7 +6,7 @@ import { BrowserSession } from '../../src/browser/browser-session.ts';
 import { matchesLinuxTargets, observeLinuxStartup } from '../../src/browser/linux-browser-control.ts';
 import type { StartupPicker } from '../../src/browser/local-browser-inventory.ts';
 import type { CloseCapableBrowser } from '../../src/browser/owned-browser-generation.ts';
-import type { WorkspaceStage } from '../../src/browser/local-browser-platform.ts';
+import type { WorkspaceIdentity, WorkspaceStage } from '../../src/browser/local-browser-platform.ts';
 import type { BlockReason, MuseReadiness, OwnerAlert } from '../../src/browser/session-control.ts';
 
 const location = {
@@ -90,7 +90,7 @@ function fixture(allowClose = true, audit?: (browser: ManagedBrowser<string>) =>
       calls.push('close');
     } : undefined,
   };
-  const control = new LocalBrowserControl<string>({
+  const makeControl = (reconnect?: LocalBrowserPlatform<string>['reconnect']) => new LocalBrowserControl<string>({
     profileIds: ['profile-a'],
     reportStage(stage) {
       stages.push(stage);
@@ -98,6 +98,7 @@ function fixture(allowClose = true, audit?: (browser: ManagedBrowser<string>) =>
     },
     platform: {
       directoryStatus: () => state.directory,
+      reconnect,
       async launch() {
         calls.push('launch');
         if (state.launchUncertain) throw new Error('synthetic launch acknowledgement lost');
@@ -115,7 +116,84 @@ function fixture(allowClose = true, audit?: (browser: ManagedBrowser<string>) =>
       return { isSafe: () => state.canUseMuse };
     },
   });
-  return { control, state, calls, stages, changeTargets: () => targetChanged(), runtime, windowIds };
+  return { control: makeControl(), makeControl, state, calls, stages, changeTargets: () => targetChanged(), runtime, windowIds };
+}
+
+test('a cold launch records the verified workspace and restart binds the same page without any browser effects', async () => {
+  const { runtime, state, makeControl, calls, changeTargets } = fixture(false);
+  let saved: WorkspaceIdentity | undefined;
+  runtime.rememberWorkspace = (workspace) => { saved = workspace; };
+  runtime.disconnect = async () => { calls.push('disconnect'); };
+  const sessionFor = (control: LocalBrowserControl<string>) => new BrowserSession({ processControl: control,
+    bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+    async observeMuse() { return { login: 'logged-in', editorReady: true }; },
+    async alertOwner() { assert.fail('unexpected alert'); },
+  });
+  const reconnect = async () => {
+    assert.ok(saved);
+    calls.push('reconnect');
+    return { browser: runtime, page: { ...saved, page: 'page-a' }, workspace: saved };
+  };
+  const cold = makeControl(reconnect);
+  assert.equal(await cold.reconnectIfOccupied(), false);
+  assert.equal(calls.length, 0);
+  await cold.start();
+  const before = await sessionFor(cold).ensureReady('profile-a');
+  assert.equal(before.status, 'ready');
+  assert.deepEqual(saved, { profileId: 'profile-a', targetId: 'work', windowId: 2, xWindow: '0x2' });
+  await cold.disconnect();
+
+  state.directory = 'locked';
+  const restarted = makeControl(reconnect);
+  assert.equal(await restarted.reconnectIfOccupied(), true);
+  const session = sessionFor(restarted);
+  const after = await session.ensureReady('profile-a');
+  if (before.status !== 'ready' || after.status !== 'ready') assert.fail('expected cold and restarted workspace');
+  assert.equal(after.page.targetId, before.page.targetId);
+  assert.equal(after.page.page, before.page.page);
+  assert.deepEqual(calls.slice(calls.indexOf('reconnect')), ['reconnect', 'prepare']);
+
+  state.targets = [];
+  state.windows = [];
+  changeTargets();
+  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'surface-unsafe' });
+  await restarted.disconnect();
+  assert.deepEqual(calls.slice(calls.indexOf('reconnect')), ['reconnect', 'prepare', 'disconnect']);
+});
+
+for (const unsafe of ['legacy', 'profile', 'target', 'CDP window', 'X11 window', 'extra tab', 'side chat', 'login', 'draft', 'drift'] as const) {
+  test(`locked startup holds ${unsafe} without falling back to launch, open or close`, async () => {
+    const { runtime, state, makeControl, calls, windowIds, stages } = fixture(false);
+    state.directory = 'locked';
+    state.targets = [{ id: 'work', kind: 'page', url: 'https://muse.ai/' }];
+    state.windows = ['0x2'];
+    runtime.disconnect = async () => { calls.push('disconnect'); };
+    const workspace = { profileId: 'profile-a', targetId: 'work', windowId: 2, xWindow: '0x2' };
+    if (unsafe === 'CDP window') windowIds.set('work', 3);
+    if (unsafe === 'X11 window') state.windows = ['0x3'];
+    if (unsafe === 'extra tab') state.targets.push({ id: 'extra', kind: 'page', url: 'https://muse.ai/' });
+    if (unsafe === 'side chat') state.targets[0].url = 'https://muse.ai/side';
+    if (unsafe === 'login') state.museReady = false;
+    if (unsafe === 'draft') state.canUseMuse = false;
+    if (unsafe === 'drift') state.onStage = (stage) => {
+      if (stage === 'startup-reconnect-muse') windowIds.set('work', 8);
+    };
+    const control = makeControl(async () => {
+      calls.push('reconnect');
+      if (unsafe === 'legacy') throw new Error('Missing provenance');
+      const page = { profileId: unsafe === 'profile' ? 'foreign-profile' : workspace.profileId,
+        targetId: unsafe === 'target' ? 'different-target' : workspace.targetId, page: 'page-a' };
+      return { browser: runtime, workspace, page };
+    });
+    await assert.rejects(() => control.start());
+    state.directory = 'free';
+    await assert.rejects(() => control.start());
+    assert.equal((await control.observe(location, 'profile-a')).status, 'unknown');
+    assert.equal(stages.at(-1), unsafe === 'legacy' ? undefined :
+      unsafe === 'login' || unsafe === 'draft' ? 'startup-reconnect-muse' : 'startup-reconnect-target');
+    assert.deepEqual(calls, unsafe === 'legacy' ? ['reconnect'] :
+      ['reconnect', ...(['login', 'draft', 'drift'].includes(unsafe) ? ['prepare'] : []), 'disconnect']);
+  });
 }
 
 test('bound chat checks skip SDK and read-side desktop scans but reject silent drift', async () => {

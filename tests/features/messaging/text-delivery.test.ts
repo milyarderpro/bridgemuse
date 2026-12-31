@@ -24,6 +24,12 @@ test('Telegram distinguishes definite rejection from an unknown effect without e
     { code: 'transport-unconfirmed', status: 'uncertain', respond: () => {
       throw new HttpError('private URL', new Error('private payload'));
     } },
+    { code: 'transport-unconfirmed', status: 'uncertain', respond: () => {
+      throw new HttpError('private URL', Object.assign(new Error('private payload'), { code: 'ETIMEDOUT' }));
+    } },
+    { code: 'transport-unconfirmed', status: 'uncertain', respond: () => {
+      throw new HttpError('private URL', Object.assign(new Error('private payload'), { code: 'ECONNRESET', syscall: 'read' }));
+    } },
     { code: 'receipt-invalid', status: 'uncertain', respond: () => ({ message_id: 0, chat: { id: 1, type: 'private' } }) },
   ];
   for (const { code, status, respond } of cases) {
@@ -43,6 +49,32 @@ test('Telegram distinguishes definite rejection from an unknown effect without e
     assert.deepEqual([claim.status, claim.attempt, claim.evidence], [status, 1, `telegram-${code}`]);
     assert.deepEqual(reports, [`messaging: Telegram delivery ${code}`]);
   }
+});
+
+test('the stored claim owns the bounded retry after a proven pre-send failure', async t => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  using store = openBridgeStore(':memory:', trustedAccess());
+  const context = admit(store);
+  const { principal, task } = context;
+  const reply = { id: 'response', turn: 'turn', role: 'assistant', text: 'Stored reply' } as const;
+  let calls = 0;
+  const send = generalSender({ async getMe() { return assert.fail('Unexpected identity query'); },
+    async getUpdates() { return assert.fail('Unexpected poll'); }, async sendMessage() {
+      if (++calls === 1) throw new HttpError('private URL', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      return { message_id: 10, chat: { id: Number(principal.chatId), type: 'private' } };
+    } }, principal.botId, principal.chatId);
+  await assert.rejects(mirrorMessage(context, reply, 1, send), /retry pending/);
+  const [failed] = store.listTaskActions(principal, task.taskId);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.evidence ?? '', /^telegram-transport-before-send\.\d+$/);
+  await assert.rejects(mirrorMessage(context, reply, 1, send), /retry pending/);
+  assert.equal(calls, 1);
+  t.mock.timers.tick(250);
+  await mirrorMessage(context, reply, 1, send);
+  await mirrorMessage(context, reply, 1, send);
+  assert.equal(calls, 2);
+  const [confirmed] = store.listTaskActions(principal, task.taskId);
+  assert.deepEqual([confirmed.status, confirmed.attempt, confirmed.evidence], ['confirmed', 2, '10']);
 });
 
 test('plain text parts preserve multilingual lines, avoid splitting emoji, and edit only changed parts', async () => {

@@ -1,10 +1,13 @@
 import { GrammyError, HttpError } from 'grammy';
 import type { Task } from '../database/tasks.ts';
 import type { TelegramApi } from './polling.ts';
+import { readNetworkFailure, retryAfterSeconds } from './request-failure.ts';
+
+const TRANSIENT_CONNECT_CODES = new Set(['ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'ECONNRESET']);
 
 export type TextPartChange = { kind: 'edit'; messageId: string } | { kind: 'delete'; messageId: string };
 
-type DeliveryFailureCode = 'destination-mismatch' | 'mapping-invalid' | 'api-rejected' | 'transport-unconfirmed' |
+type DeliveryFailureCode = 'destination-mismatch' | 'mapping-invalid' | 'api-rejected' | 'transport-before-send' | 'transport-unconfirmed' |
   'receipt-invalid' | 'unexpected';
 
 export class TelegramDeliveryFailure extends Error {
@@ -51,18 +54,22 @@ export function generalSender(api: TelegramApi, botId: string, ownerId: string) 
       }
       return String(sent.message_id);
     } catch (error) {
-      if (error instanceof GrammyError && error.error_code === 429) {
-        const seconds = error.parameters?.retry_after;
-        if (typeof seconds === 'number' && Number.isSafeInteger(seconds) && seconds > 0) {
-          throw new TelegramRateLimited(seconds);
-        }
-      }
+      const retryAfter = retryAfterSeconds(error);
+      if (retryAfter !== undefined) throw new TelegramRateLimited(retryAfter);
       if (error instanceof TelegramDeliveryFailure) throw error;
       if (error instanceof GrammyError) {
         const code = /^(4|5)\d\d$/u.test(String(error.error_code)) ? error.error_code : undefined;
         throw new TelegramDeliveryFailure('api-rejected', code);
       }
-      if (error instanceof HttpError) throw new TelegramDeliveryFailure('transport-unconfirmed');
+      if (error instanceof HttpError) {
+        // The real client does not follow redirects. DNS temporary failure or connection
+        // refusal cannot have sent the request. node-fetch drops the syscall, so a bare
+        // ETIMEDOUT or ECONNRESET cannot rule out a lost response instead.
+        const failure = readNetworkFailure(error);
+        const beforeSend = failure && (failure.code === 'EAI_AGAIN' || failure.code === 'ECONNREFUSED' ||
+          (failure.syscall === 'connect' && TRANSIENT_CONNECT_CODES.has(failure.code)));
+        throw new TelegramDeliveryFailure(beforeSend ? 'transport-before-send' : 'transport-unconfirmed');
+      }
       throw new TelegramDeliveryFailure('unexpected');
     }
   };

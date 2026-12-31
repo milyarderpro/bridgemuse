@@ -17,7 +17,8 @@ export type ChatObserver = Pick<MainChat, 'read' | 'readReady' | 'waitForChange'
 
 export interface ManagedChat {
   prepare(): Promise<MainChat>;
-  recover?(store: RecoveryStore, principal: Principal, taskId: string): Promise<ChatObserver>;
+  recover?(store: RecoveryStore, principal: Principal, taskId: string, openIfCold?: true): Promise<ChatObserver>;
+  hasWorkspace?(): boolean;
   recheckManualLogin?(signal: AbortSignal): Promise<'ready' | BlockReason>;
   disconnect(): Promise<void>;
 }
@@ -26,6 +27,7 @@ interface PreflightWorkspace extends ManagedChat {
   prepare(): Promise<MainChat>;
   prepare(preflight: true): Promise<UiStatus>;
   closePreflight?(): Promise<void>;
+  reconnectAtStartup?(): Promise<void>;
 }
 
 export function createManagedChat(binding: Readonly<AccountBinding>, alertOwner: () => Promise<void>,
@@ -34,13 +36,14 @@ export function createManagedChat(binding: Readonly<AccountBinding>, alertOwner:
   const { profileId } = binding;
   const control = createLinuxBrowserControl({
     profileIds: [profileId], profileNames: new Map([[profileId, PROVISIONED_PROFILE_LABEL]]), reportStage,
-    allowProcessClose: checkOnly,
+    allowProcessClose: checkOnly, allowRestart: !checkOnly,
   });
   return bindManagedChat(binding, control, observeMuse, alertOwner, reportSendProblem, checkOnly, reportStage);
 }
 
 export function bindManagedChat(binding: Readonly<AccountBinding>, control: BrowserProcessControl<ChatPage> & {
   start(): Promise<void>;
+  reconnectIfOccupied?(): Promise<boolean>;
   disconnect(): Promise<void>;
   close?(verifyWorkspace: (page: ProfilePage<ChatPage>) => Promise<boolean>): Promise<void>;
   waitForNormalClose?(): Promise<void>;
@@ -59,18 +62,21 @@ export function bindManagedChat(binding: Readonly<AccountBinding>, control: Brow
     startup ??= control.start();
     await startup;
     if (!preflight) return prepareCheckedPage ? prepareCheckedPage() : prepareMainChat(session, binding, false, reportSendProblem);
+    return checkWorkspace();
+  }
+  async function checkWorkspace(allowBusyObservation?: true): Promise<UiStatus> {
     verifyClose = undefined;
-    const checked = await prepareMainChat(session, binding, true, reportSendProblem, reportStage);
+    const checked = await prepareMainChat(session, binding, true, reportSendProblem, reportStage, allowBusyObservation);
     if (checked.status === 'ready') {
       prepareCheckedPage = checked.prepare;
       if (checkOnly) verifyClose = checked.verifyClose;
     }
     return checked.status;
   }
-  async function recover(store: RecoveryStore, principal: Principal, taskId: string): Promise<ChatObserver> {
+  async function recover(store: RecoveryStore, principal: Principal, taskId: string, openIfCold?: true): Promise<ChatObserver> {
     // Cold observation is safe after a confirmed round trip. It never resubmits the prompt.
     const cold = !startup;
-    if (cold && !store.isGeneralSlotReleased(principal, taskId)) {
+    if (cold && !openIfCold && !store.isGeneralSlotReleased(principal, taskId)) {
       const { actions } = store.readTaskRecoverySnapshot(principal, taskId);
       if (!actions.some(a => a.kind === 'delivery') || !actions.some(a => a.kind === 'prompt') ||
           actions.some(a => a.status !== 'confirmed')) throw new Error('Recovery workspace not initialized');
@@ -107,7 +113,24 @@ export function bindManagedChat(binding: Readonly<AccountBinding>, control: Brow
     prepareCheckedPage = bindMainChat(session, resumed.page, session.captureManualLoginGuard(profileId), reportSendProblem).prepare;
     return 'ready';
   }
-  return { prepare, recover, recheckManualLogin, disconnect: () => control.disconnect(),
+  return { prepare, recover, recheckManualLogin, hasWorkspace: () => startup !== undefined, disconnect: () => control.disconnect(),
+    reconnectAtStartup: control.reconnectIfOccupied && !checkOnly ? async () => {
+      if (startup) throw new Error('Workspace already initialized');
+      if (!await control.reconnectIfOccupied?.()) return;
+      startup = Promise.resolve();
+      reportStage?.('startup-reconnect-main');
+      if (await checkWorkspace(true) !== 'ready') {
+        reportStage?.('startup-reconnect-main');
+        throw new Error('Restart main chat is unverified');
+      }
+      // Recheck the held target and draft after the DOM probe, before recovery or polling can run.
+      const ready = await session.ensureExistingReady(profileId);
+      if (ready.status !== 'ready') {
+        reportStage?.(`preflight-browser-${ready.reason}`);
+        throw new WorkspaceBlocked(ready.reason, 'Restart workspace changed');
+      }
+      reportStage?.('startup-reconnect-verified');
+    } : undefined,
     closePreflight: checkOnly ? async () => {
       if (!verifyClose || !control.close || !control.waitForNormalClose) throw new Error('Guarded close unavailable');
       await control.close(verifyClose);

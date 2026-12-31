@@ -37,6 +37,7 @@ export function isMusePage(url: string): boolean {
 }
 
 export interface ManagedBrowser<Page> extends InventorySource {
+  rememberWorkspace?(workspace: WorkspaceIdentity): void;
   sdk: ProfileSdk<Page>;
   ownership(): 'owned' | 'dead' | 'unknown';
   isConnected(): boolean;
@@ -68,6 +69,14 @@ export interface ProxyErrorRetryProof {
 export interface LocalBrowserPlatform<Page> {
   directoryStatus(): 'free' | 'locked' | 'foreign' | 'unknown';
   launch(): Promise<ManagedBrowser<Page>>;
+  reconnect?(): Promise<{ browser: ManagedBrowser<Page>; page: ProfilePage<Page>; workspace: WorkspaceIdentity }>;
+}
+
+export interface WorkspaceIdentity {
+  profileId: string;
+  targetId: string;
+  windowId: number;
+  xWindow: string;
 }
 
 export interface DraftSafety {
@@ -93,6 +102,11 @@ export type MuseTargetProblem = 'control-lost' | 'no-inventory' | 'inventory-cha
   'target-changed' | 'window-changed' | 'url-unverified';
 
 export type WorkspaceStage = 'startup-launch' | 'startup-child-identity' | 'startup-stderr-endpoint' |
+  'startup-directory-unverified' | 'startup-provenance-capture' | 'startup-provenance-save' |
+  'startup-reconnect-provenance' | 'startup-reconnect-process' | 'startup-reconnect-endpoint' |
+  'startup-reconnect-connect' | 'startup-reconnect-desktop' | 'startup-reconnect-cdp' | 'startup-reconnect-sdk-auth' |
+  'startup-reconnect-profile' | 'startup-reconnect-target' | 'startup-reconnect-muse' |
+  'startup-reconnect-main' | 'startup-reconnect-verified' |
   'startup-singleton-lock' | 'startup-puppeteer-connect' | 'startup-cdp-session' | 'startup-sdk-client' |
   'startup-sdk-auth' | 'startup-sdk-login-required' | 'startup-inventory' | 'startup-inventory-verified' |
   'sdk-auth' | 'sdk-profile-check' | 'sdk-profile-verified' |

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { TelegramPrincipal } from '../../database/conversation-routes.ts';
 import { excludeTurnsWithOldIds, hasHistory, isMessageIdentity, sameIdentity, retainedHistory, KnownHistoryUnverified } from '../../database/general-checkpoint.ts';
 import type { Task } from '../../database/tasks.ts';
-import { PromptNotDispatched, WorkspaceBlocked, type ChatSnapshot, type MessageExclusions, type MessageIdentity } from '../../muse/main-chat.ts';
+import { HeldTranscriptChanged, PromptNotDispatched, WorkspaceBlocked, type ChatMessage, type ChatSnapshot, type MainChat, type MessageExclusions, type MessageIdentity } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { BridgeStore } from './general.ts';
 
@@ -46,9 +46,10 @@ export function collectKnownExclusions(context: PromptContext): MessageExclusion
   return readKnownHistory(context).exclusions;
 }
 
-function verifyKnownHistory(context: PromptContext, history: MessageIdentity[], targetId?: string): MessageExclusions {
+function verifyKnownHistory(context: PromptContext, history: MessageIdentity[], targetId?: string) {
   if (!hasHistory({ history })) throw new KnownHistoryUnverified();
-  const { exclusions, checkpoints } = readKnownHistory(context);
+  const { exclusions, checkpoints, heldHandoff } = readKnownHistory(context);
+  if (heldHandoff && targetId !== heldHandoff.targetId) throw new KnownHistoryUnverified();
   const checkpointIds = new Set<string>();
   let current = history;
   let retainedEnd = 0;
@@ -64,7 +65,36 @@ function verifyKnownHistory(context: PromptContext, history: MessageIdentity[], 
     }
   }
   if (current.slice(retainedEnd).some(row => checkpointIds.has(row.id))) throw new KnownHistoryUnverified();
-  return exclusions;
+  return { exclusions, heldHandoff };
+}
+
+async function verifyHeldTurn(context: PromptContext, muse: ManagedChat, chat: MainChat, history: MessageIdentity[],
+  handoff: NonNullable<ReturnType<typeof verifyKnownHistory>['heldHandoff']>) {
+  const { store, principal } = context;
+  const { outgoingId, turn, taskId } = handoff;
+  const index = history.findIndex(row => row.id === outgoingId && row.turn === turn && row.role === 'user');
+  if (index < 0 || !muse.recover) throw new KnownHistoryUnverified();
+  const observer = await muse.recover(store, principal, taskId);
+  const saved = new Map(store.listMessages(principal, taskId).map(row => [row.museMessageId, row]));
+  const prompt = saved.get(outgoingId);
+  if (!prompt || observer.targetId !== handoff.targetId || !observer.resume) throw new KnownHistoryUnverified();
+  // An anchored read exposes the bodies of verified replies with a different turn label.
+  const resumed = await observer.resume(prompt.content);
+  if (resumed.targetId !== chat.targetId || resumed.baseline.documentEpoch !== chat.baseline.documentEpoch) {
+    throw new KnownHistoryUnverified();
+  }
+  const snapshot = await resumed.readReady?.(history.slice(0, index), history[index], history.slice(index + 1));
+  if (!snapshot || snapshot.busy || snapshot.pendingOutgoing || appendedMessages({ messages: history }, snapshot).length) {
+    throw new KnownHistoryUnverified();
+  }
+  const observed = new Map(snapshot.messages.slice(index).map(row => [row.id, row]));
+  const bodies: ChatMessage[] = [];
+  for (const [id, message] of saved) {
+    const row = observed.get(id);
+    if (!row || !('text' in row) || message.content !== row.text) throw new KnownHistoryUnverified();
+    bodies.push(row);
+  }
+  return bodies;
 }
 
 export async function submitPrompt(context: PromptContext, muse: ManagedChat) {
@@ -77,10 +107,11 @@ export async function submitPrompt(context: PromptContext, muse: ManagedChat) {
   const { baseline } = chat;
   const history = baseline.messages.map(({ id, turn, role }) => ({ id, turn, role }));
   const targetId = baseline.documentEpoch !== undefined ? chat.targetId : undefined;
-  const exclusions = verifyKnownHistory(context, history, targetId);
+  const { exclusions, heldHandoff } = verifyKnownHistory(context, history, targetId);
   const priorTurns = new Set([...exclusions.turns, ...history.map(row => row.turn)]);
   const priorIds = new Set(exclusions.ids);
   await chat.wakeIfIdle?.(signal);
+  const heldBodies = heldHandoff && !signal.aborted ? await verifyHeldTurn(context, muse, chat, history, heldHandoff) : undefined;
   if (signal.aborted) throw new Error('Stopping');
   const prepared = store.recordTaskCheckpoint(principal, taskId, {
     expectedRevision: task.checkpointRevision, checkpoint: JSON.stringify({ history }), problemCode: null,
@@ -89,11 +120,12 @@ export async function submitPrompt(context: PromptContext, muse: ManagedChat) {
   if (!claim.won) return;
   const { action, claimToken } = claim;
   try {
-    await chat.submit(instruction, signal);
+    await chat.submit(instruction, signal, heldBodies);
     if (context.receivedAt !== undefined) context.timing?.('submitted', context.receivedAt);
   } catch (error) {
-    if (error instanceof PromptNotDispatched) {
-      store.cancelUnsentPrompt(principal, action.actionId, claimToken);
+    if (error instanceof PromptNotDispatched || error instanceof HeldTranscriptChanged) {
+      store.cancelUnsentPrompt(principal, action.actionId, claimToken,
+        error instanceof HeldTranscriptChanged ? 'held-transcript-changed-before-send' : 'muse-logout-before-send');
       throw error;
     }
     store.recordOutcome(principal, action.actionId, claimToken, 'uncertain');

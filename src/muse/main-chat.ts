@@ -32,8 +32,8 @@ export class BusyChat extends Error {}
 type ReadOperation = { kind: 'read'; history?: MessageIdentity[]; outgoing?: MessageIdentity;
   following?: MessageIdentity[]; exclusions?: MessageExclusions; captureDocument?: boolean;
   anchor?: { documentEpoch: number; text: string }; checkReady?: true };
-type WriteOperation = { kind: 'insert' | 'send'; baseline: ChatBaseline; text: string };
-type UiProbe = { kind: 'preflight' };
+type WriteOperation = { kind: 'insert' | 'send'; baseline: ChatBaseline; text: string; heldBodies?: readonly ChatMessage[] };
+type UiProbe = { kind: 'preflight'; allowBusyObservation?: true };
 const UI_STATUSES = ['ready', 'not-main', 'page-obstructed', 'editor-unsafe', 'login-conflict', 'busy',
   'composer-unverified', 'composer-changed', 'draft-mismatch', 'chat-changed', 'chats-unverified',
   'send-missing', 'send-ambiguous', 'send-disabled', 'send-unbound', 'input-unavailable'] as const;
@@ -66,6 +66,8 @@ export class WorkspaceBlocked extends Error {
 export class PromptNotDispatched extends WorkspaceBlocked {
   constructor() { super('muse-login-required', 'Muse logged out before Send'); }
 }
+
+export class HeldTranscriptChanged extends Error {}
 
 /** Runs entirely inside the managed page. Never navigate, clear a draft or guess a control. */
 export function inspectMainChat(operation: ReadOperation | WriteOperation | UiProbe, draft?: ChatInspection,
@@ -107,15 +109,16 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   if (chats.length !== 1 || chats[0].closest('[inert], [aria-disabled="true"], :disabled, [data-message-id]')) {
     return blocked('chats-unverified');
   }
+  const busy = !!document.querySelector('[aria-label="Stop"], [aria-label="Stop task"]');
+  const observesBusy = operation.kind === 'preflight' && operation.allowBusyObservation && busy;
   const checksComposer = operation.kind !== 'read' || operation.checkReady;
-  const sends = !checksComposer ? controls.filter(control => control.getAttribute('aria-label') === 'Send') :
+  const sends = !checksComposer || observesBusy ? controls.filter(control => control.getAttribute('aria-label') === 'Send') :
     allControls.filter(control => labels(control).some(label => label && /^send$/iu.test(label.trim())));
   if (sends.length > 1) return blocked('send-ambiguous');
-  const busy = !!document.querySelector('[aria-label="Stop"], [aria-label="Stop task"]');
   const [send] = sends;
   let root: Element | null = null;
   if (checksComposer) {
-    if (busy) return blocked('busy');
+    if (busy && !observesBusy) return blocked('busy');
     const composerSelector = 'div[data-hatch-composer-chrome][data-hatch-composer-variant]';
     const markedRoots = Array.from(document.querySelectorAll(composerSelector)).filter(visible);
     const markedRoot = editor.closest(composerSelector);
@@ -135,8 +138,8 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
         control.matches('button[type="submit"], input[type="submit"], input[type="image"]'))) return blocked('send-unbound');
 
     // Only the marked composer is known to omit Send when empty.
-    if (!send && (!markedRoot || operation.kind === 'send')) return blocked('send-missing');
-    if (send) {
+    if (!observesBusy && !send && (!markedRoot || operation.kind === 'send')) return blocked('send-missing');
+    if (!observesBusy && send) {
       if (!visible(send)) return blocked('send-missing');
       if (!(send instanceof HTMLButtonElement) || !send.matches(':enabled') ||
           send.closest('[inert], [aria-disabled="true"], [data-message-id]')) return blocked('send-disabled');
@@ -219,6 +222,19 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
     return snapshot;
   }
   if (messages.length !== history.length || busy !== operation.baseline.busy) return blocked('chat-changed');
+  if (operation.heldBodies) {
+    if (!operation.heldBodies.length || operation.heldBodies[0].role !== 'user') return blocked('chat-changed');
+    for (const expected of operation.heldBodies) {
+      const index = messages.findIndex(({ id }) => id === expected.id);
+      const actual = messages[index];
+      const row = rows[index];
+      const unlinked = expected.role === 'assistant' && expected.turn !== operation.heldBodies[0].turn;
+      if (!actual || actual.role !== expected.role || actual.turn !== expected.turn ||
+          readMessageText(row, expected.role === 'assistant' && (unlinked || row.matches('[data-message-item]'))) !== expected.text) {
+        return blocked('chat-changed');
+      }
+    }
+  }
   if (operation.kind === 'insert') {
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
     if (!setter || !root) return blocked('input-unavailable');
@@ -329,7 +345,7 @@ export interface MainChat {
   baseline: ChatBaseline;
   targetId?: string;
   wakeIfIdle?(signal: Pick<AbortSignal, 'aborted'>): Promise<void>;
-  submit(text: string, signal: Pick<AbortSignal, 'aborted'>): Promise<void>;
+  submit(text: string, signal: Pick<AbortSignal, 'aborted'>, heldBodies?: readonly ChatMessage[]): Promise<void>;
   read(history: MessageIdentity[], outgoing?: MessageIdentity, following?: MessageIdentity[],
     exclusions?: MessageExclusions): Promise<ChatSnapshot>;
   readReady?(history: MessageIdentity[], outgoing: MessageIdentity, following: MessageIdentity[],
@@ -352,7 +368,7 @@ function waitForChatMutation(timeoutMs = 350): Promise<void> {
 }
 
 type Session = Pick<BrowserSession<ChatPage>, 'hasBinding' | 'captureManualLoginGuard' | 'ensureReady' |
-  'recheckReadyPage' | 'recheckDraftPage'> & Partial<Pick<BrowserSession<ChatPage>, 'ensureChatReady'>>;
+  'recheckReadyPage' | 'recheckDraftPage'> & Partial<Pick<BrowserSession<ChatPage>, 'ensureChatReady' | 'ensureExistingReady'>>;
 type PreflightTarget = { recheck: () => ReturnType<Session['recheckReadyPage']>; isCurrent: () => boolean };
 type ChatPreflight = { status: Exclude<UiStatus, 'ready'> } | {
   status: 'ready'; prepare(): Promise<MainChat>; verifyClose(page: ProfilePage<ChatPage>): Promise<boolean>;
@@ -360,16 +376,19 @@ type ChatPreflight = { status: Exclude<UiStatus, 'ready'> } | {
 
 export function prepareMainChat(session: Session, profile: AgentProfile, preflight?: false, reportSendProblem?: ReportSendProblem): Promise<MainChat>;
 export function prepareMainChat(session: Session, profile: AgentProfile, preflight: true, reportSendProblem?: ReportSendProblem,
-  reportStage?: (stage: WorkspaceStage) => void): Promise<ChatPreflight>;
+  reportStage?: (stage: WorkspaceStage) => void, allowBusyObservation?: true): Promise<ChatPreflight>;
 export async function prepareMainChat(session: Session, profile: AgentProfile, preflight = false,
-  reportSendProblem?: ReportSendProblem, reportStage?: (stage: WorkspaceStage) => void): Promise<MainChat | ChatPreflight> {
+  reportSendProblem?: ReportSendProblem, reportStage?: (stage: WorkspaceStage) => void,
+  allowBusyObservation?: true): Promise<MainChat | ChatPreflight> {
   const { profileId, museAccountId } = profile;
   if (!session.hasBinding(profileId, museAccountId)) throw new Error('Profile mismatch');
   const active = session.captureManualLoginGuard(profileId);
   let target: PreflightTarget | undefined;
   if (preflight) reportStage?.('preflight-browser-readiness');
+  const check = allowBusyObservation ? session.ensureExistingReady : session.ensureReady;
+  if (!check) throw new Error('Restart workspace proof is unavailable');
   const ready = !preflight && session.ensureChatReady ? await session.ensureChatReady(profileId) :
-    await session.ensureReady(profileId, preflight ? (recheck, isCurrent) => { target = { recheck, isCurrent }; } : undefined);
+    await check.call(session, profileId, preflight ? (recheck, isCurrent) => { target = { recheck, isCurrent }; } : undefined);
   if (ready.status === 'blocked') {
     reportStage?.(`preflight-browser-${ready.reason}`);
     throw new WorkspaceBlocked(ready.reason, 'Muse unavailable');
@@ -381,7 +400,7 @@ export async function prepareMainChat(session: Session, profile: AgentProfile, p
   const chat = bindMainChat(session, ready.page, active, reportSendProblem);
   if (!preflight) return chat.prepare();
   reportStage?.('preflight-browser-ready');
-  const status = await chat.preflight(target, reportStage);
+  const status = await chat.preflight(target, reportStage, allowBusyObservation);
   return status === 'ready' ? { status, prepare: chat.prepare, async verifyClose(page) {
     // The close controller holds its own exact target proof while this read-only DOM check runs.
     return page === ready.page && active() &&
@@ -406,12 +425,13 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
     return checked.isCurrent;
   }
 
-  async function preflight(target?: PreflightTarget, reportStage?: (stage: WorkspaceStage) => void): Promise<UiStatus> {
+  async function preflight(target?: PreflightTarget, reportStage?: (stage: WorkspaceStage) => void,
+    allowBusyObservation?: true): Promise<UiStatus> {
     reportStage?.('preflight-dom-target-check');
     try {
       await recheckTarget('read', target);
       reportStage?.('preflight-dom-target-verified');
-      const status = await page.evaluate(inspectMainChat, { kind: 'preflight' });
+      const status = await page.evaluate(inspectMainChat, allowBusyObservation ? { kind: 'preflight', allowBusyObservation } : { kind: 'preflight' });
       if (!current() || (target && !target.isCurrent())) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
       if (!UI_STATUSES.includes(status)) throw new Error('Preflight status unavailable');
       return status;
@@ -482,17 +502,17 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         throw sendFailure(error instanceof WorkspaceBlocked ? error.reason : 'workspace-unverified');
       }
     }
-    async function submit(text: string, signal: Pick<AbortSignal, 'aborted'>) {
+    async function submit(text: string, signal: Pick<AbortSignal, 'aborted'>, heldBodies?: readonly ChatMessage[]) {
       const canInsert = await recheckBeforeSend();
       if ((canInsert && !await canInsert()) || signal.aborted || !current() || attempted || !text.trim()) throw new Error('Editor changed');
       // Textareas normalize CR and CRLF; do not write text the editor cannot retain exactly.
       if (text.includes('\r')) throw new Error('Insert blocked: input-unavailable');
       attempted = true;
       // Keep the actual DOM identities in the page, without mutating the composer to mark it.
-      const draft = await page.evaluateHandle(inspectMainChat, { kind: 'insert', baseline, text }).catch(() => {
+      const draft = await page.evaluateHandle(inspectMainChat, { kind: 'insert', baseline, text, heldBodies }).catch(() => {
         throw sendFailure('draft-unverified');
       });
-      let loggedOutBeforeSend = false;
+      let provedNoDispatch = false;
       try {
         const inserted = await draft.evaluate(async result => {
           if (typeof result !== 'object' || !('root' in result)) return typeof result === 'string' ? result : 'input-unavailable';
@@ -512,25 +532,27 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
           }
           return 'ready';
         }).catch(() => { throw sendFailure('draft-unverified'); });
+        if (heldBodies && inserted === 'chat-changed') throw new HeldTranscriptChanged();
         if (inserted !== 'ready') throw new Error(`Insert blocked: ${UI_STATUSES.includes(inserted) ? inserted : 'input-unavailable'}`);
         if (signal.aborted || !current()) throw sendFailure('workspace-changed');
         const canSend = await recheckBeforeSend(true);
         if ((canSend && !await canSend()) || signal.aborted || !current()) throw sendFailure('workspace-changed');
         let status: UiStatus;
         try {
-          status = await page.evaluate(inspectMainChat, { kind: 'send', baseline, text }, draft);
+          status = await page.evaluate(inspectMainChat, { kind: 'send', baseline, text, heldBodies }, draft);
         } catch {
           throw sendFailure('page-evaluation');
         }
+        if (heldBodies && status === 'chat-changed') throw new HeldTranscriptChanged();
         if (status !== 'ready') throw sendFailure(UI_STATUSES.includes(status) ? status : 'send-unverified');
         submittedText = text;
       } catch (error) {
-        loggedOutBeforeSend = error instanceof PromptNotDispatched;
+        provedNoDispatch = error instanceof PromptNotDispatched || error instanceof HeldTranscriptChanged;
         throw error;
       } finally {
         await draft.dispose().catch(error => {
           // Handle disposal cannot turn a proven non-dispatch into an uncertain click.
-          if (!loggedOutBeforeSend) throw error;
+          if (!provedNoDispatch) throw error;
           reportSendProblem?.('draft-unverified');
         });
       }
@@ -576,7 +598,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         if (!anchor) return;
         const guard = await recheckTarget();
         const snapshot = await inspectSnapshot({ kind: 'read', history, outgoing, following,
-          exclusions, anchor, checkReady: true });
+          exclusions, anchor, checkReady: true, captureDocument: true });
         if (!guard) await recheckTarget();
         if ((guard && !await guard()) || !current()) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
         return snapshot;

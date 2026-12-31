@@ -104,8 +104,8 @@ export class BrowserSession<Page> {
     return this.requestReadiness(profileId, undefined, capturePreflight);
   }
 
-  ensureExistingReady(profileId: string): Promise<ReadyResult<Page>> {
-    return this.requestReadiness(profileId, {});
+  ensureExistingReady(profileId: string, capturePreflight?: CapturePreflight<Page>): Promise<ReadyResult<Page>> {
+    return this.requestReadiness(profileId, {}, capturePreflight);
   }
 
   /** Normal service startup can also bind on the first prompt instead of running preflight. */

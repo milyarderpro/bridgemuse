@@ -10,12 +10,14 @@ import type { StartupPicker, WindowTarget } from './local-browser-inventory.ts';
 import {
   linuxDirectoryStatus, linuxWindowsForPid, resolveXauthority,
 } from './linux-browser-evidence.ts';
-import { launchLinuxBrowserProcess, LINUX_STARTUP_TIMEOUT_MS } from './linux-browser-process.ts';
-import { CHROMIUM_ERROR_URL, isMusePage, isSameProfilePageUrl, LOCAL_BROWSER_LOCATION, MUSE_HOME } from './local-browser-platform.ts';
-import type { LocalBrowserOptions, WorkspaceStage } from './local-browser-platform.ts';
+import { launchLinuxBrowserProcess, LINUX_STARTUP_TIMEOUT_MS, reconnectLinuxBrowserProcess,
+  type LinuxBrowserConnection } from './linux-browser-process.ts';
+import { readBrowserProvenance, saveBrowserProvenance } from './linux-browser-provenance.ts';
+import { CHROMIUM_ERROR_URL, isExactMuseMainUrl, isMusePage, isSameProfilePageUrl, LOCAL_BROWSER_LOCATION, MUSE_HOME } from './local-browser-platform.ts';
+import type { LocalBrowserOptions, WorkspaceIdentity, WorkspaceStage } from './local-browser-platform.ts';
 import { createOneBrowserSdkAdapter } from './one-browser-sdk.ts';
 import type { CloseCapableBrowser, ProcessCloseProof } from './owned-browser-generation.ts';
-import type { ProfileSdk } from './session-control.ts';
+import type { ProfilePage, ProfileSdk } from './session-control.ts';
 
 export interface TrustedXfceEnvironment {
   DISPLAY: ':90';
@@ -338,11 +340,17 @@ export async function closeVerifiedBrowser(
 }
 
 async function controlledBrowser(
-  child: Awaited<ReturnType<typeof launchLinuxBrowserProcess>>, cdp: CDPSession,
-  desktop: ResolvedDesktop, allowProcessClose: boolean, profileNames?: ReadonlyMap<string, string>,
-  reportStage?: (stage: WorkspaceStage) => void,
-): Promise<CloseCapableBrowser<Page>> {
-  const { browser, pid, ownership } = child;
+  connection: LinuxBrowserConnection, cdp: CDPSession, desktop: ResolvedDesktop, options: {
+    child?: Awaited<ReturnType<typeof launchLinuxBrowserProcess>>;
+    allowProcessClose?: boolean;
+    saveProvenance?: boolean;
+    workspace?: WorkspaceIdentity;
+    profileNames?: ReadonlyMap<string, string>;
+    reportStage?: (stage: WorkspaceStage) => void;
+  },
+): Promise<{ browser: CloseCapableBrowser<Page>; restoredPage?: ProfilePage<Page> }> {
+  const { browser, pid, ownership } = connection;
+  const { child, workspace, reportStage, profileNames } = options;
 
   function hasControl(): boolean {
     return ownership() === 'owned' && browser.connected && !cdp.detached;
@@ -377,23 +385,54 @@ async function controlledBrowser(
     }
   }
 
-  reportStage?.('startup-sdk-client');
+  reportStage?.(workspace ? 'startup-reconnect-sdk-auth' : 'startup-sdk-client');
   const sdk = createOneBrowserSdkAdapter({ browser, cdp }, profileNames);
-  // Capture the picker before exposing this generation. The first observation must prove it again.
-  const launchPicker = await observeLinuxStartup({
-    authenticate: sdk.authenticate, hasControl, targets: () => targetsWithWindows(browser), windows,
-    readTargets: readRawTargets, reportStage,
-  });
-  reportStage?.('startup-inventory-verified');
+  let launchPicker: StartupPicker | undefined;
+  let restoredPage: ProfilePage<Page> | undefined;
+  if (workspace) {
+    if (!hasControl() || await sdk.authenticate() !== 'authenticated') throw new Error('Restart SDK auth is unverified');
+    reportStage?.('startup-reconnect-profile');
+    if (!hasControl() || !await sdk.hasExactProfile(workspace.profileId)) throw new Error('Restart SDK profile is unverified');
+    reportStage?.('startup-reconnect-target');
+    openedTargetId = workspace.targetId;
+    const observed = targetsWithWindows(browser);
+    const pages = observed.filter(({ kind }) => kind !== 'unknown');
+    const [pageTarget] = pages;
+    const ownedWindows = windows();
+    if (pages.length !== 1 || pageTarget.kind !== 'page' || pageTarget.id !== openedTargetId ||
+        !isExactMuseMainUrl(pageTarget.url) || ownedWindows?.length !== 1 || ownedWindows[0] !== workspace.xWindow ||
+        await windowId(openedTargetId) !== workspace.windowId || !await verifyTargets(observed)) {
+      throw new Error('Restart target and window identity are unverified');
+    }
+    const target = browser.targets().find(target => target.type() === 'page' && targetId(target) === openedTargetId);
+    const page = hasControl() && target && await target.page();
+    if (!page || !hasControl()) throw new Error('Restart target page is unavailable');
+    restoredPage = { profileId: workspace.profileId, targetId: workspace.targetId, page };
+  } else {
+    // Capture the picker before exposing this generation. The first observation must prove it again.
+    launchPicker = await observeLinuxStartup({
+      authenticate: sdk.authenticate, hasControl, targets: () => targetsWithWindows(browser), windows,
+      readTargets: readRawTargets, reportStage,
+    });
+    reportStage?.('startup-inventory-verified');
+  }
   browser.on('targetdestroyed', (target) => {
     if (openedTargetId === targetId(target)) openedTargetId = undefined;
   });
-  return {
+  const managed: CloseCapableBrowser<Page> = {
     launchPicker,
+    rememberWorkspace: child && options.saveProvenance ? (identity) => {
+      if (!hasControl() || identity.targetId !== openedTargetId) throw new Error('Cannot persist unverified workspace');
+      try {
+        saveBrowserProvenance(child.provenance(identity));
+      } catch {
+        throw new Error('Managed browser provenance could not be saved');
+      }
+    } : undefined,
     sdk: {
       ...sdk,
       async openProfilePage(profileId) {
-        if (!hasControl()) throw new Error('Browser child control changed');
+        if (!child || !hasControl()) throw new Error('Browser child control changed');
         const page = await sdk.openProfilePage(profileId);
         openedTargetId = page.targetId;
         return page;
@@ -470,7 +509,7 @@ async function controlledBrowser(
       if (!hasControl() || page.isClosed() || !isMusePage(page.url())) throw new Error('Muse workspace changed');
       await page.bringToFront();
     },
-    async waitForNormalClose() {
+    waitForNormalClose: child ? async () => {
       const disconnected = Promise.withResolvers<void>();
       const onDisconnect = () => disconnected.resolve();
       const connection = cdp.connection();
@@ -488,14 +527,14 @@ async function controlledBrowser(
         browser.off('disconnected', onDisconnect);
         connection?.off('sessiondetached', onSessionDetached);
       }
-    },
-    disconnect: child.disconnect,
+    } : undefined,
+    disconnect: connection.disconnect,
     async closeNormally() {
       throw new Error('Process-wide close requires fresh inventory proof');
     },
-    guardedClose: allowProcessClose ? async (proof) => {
+    guardedClose: child && options.allowProcessClose ? async (proof) => {
       const canAuthorize = () => proof.authorize() && hasControl();
-      await closeVerifiedBrowser(allowProcessClose, { ...proof, authorize: canAuthorize }, readRawTargets, async () => {
+      await closeVerifiedBrowser(true, { ...proof, authorize: canAuthorize }, readRawTargets, async () => {
         // A direct graceful command avoids Puppeteer's browser.close() force-kill fallback.
         try {
           await cdp.send('Browser.close');
@@ -508,6 +547,7 @@ async function controlledBrowser(
       }
     } : undefined,
   };
+  return { browser: managed, restoredPage };
 }
 
 export function createLinuxBrowserControl(options: Pick<LocalBrowserOptions<Page>, 'profileIds' | 'reportStage'> & {
@@ -515,16 +555,44 @@ export function createLinuxBrowserControl(options: Pick<LocalBrowserOptions<Page
   prepareMuse?: LocalBrowserOptions<Page>['prepareMuse'];
   profileNames?: ReadonlyMap<string, string>;
   allowProcessClose?: boolean;
+  allowRestart?: boolean;
 }): LocalBrowserControl<Page> {
   const desktop = options.desktop && { ...options.desktop };
   const profileNames = options.profileNames && new Map(options.profileNames);
   const allowProcessClose = options.allowProcessClose === true;
+  const allowRestart = options.allowRestart === true && !allowProcessClose && options.profileIds.length === 1 &&
+    profileNames?.get(options.profileIds[0]) === PROVISIONED_PROFILE_LABEL;
   return new LocalBrowserControl({
     profileIds: options.profileIds,
     reportStage: options.reportStage,
     prepareMuse: options.prepareMuse ?? prepareMuseWorkspace,
     platform: {
       directoryStatus: linuxDirectoryStatus,
+      reconnect: allowRestart ? async () => {
+        options.reportStage?.('startup-reconnect-provenance');
+        const provenance = readBrowserProvenance();
+        if (linuxLaunchClaimed || process.platform !== 'linux' || !provenance || provenance.profileId !== options.profileIds[0]) {
+          throw new Error('No matching managed browser launch provenance');
+        }
+        linuxLaunchClaimed = true;
+        let connection: LinuxBrowserConnection | undefined;
+        try {
+          connection = await reconnectLinuxBrowserProcess(provenance, options.reportStage);
+          options.reportStage?.('startup-reconnect-desktop');
+          const resolved = desktop ?? discoverDesktop();
+          const xfce = { ...resolved, XAUTHORITY: resolveXauthority(resolved.HOME, resolved.XAUTHORITY) };
+          if (xfce.DISPLAY !== LOCAL_BROWSER_LOCATION.display) throw new Error('Restart desktop is unverified');
+          options.reportStage?.('startup-reconnect-cdp');
+          const cdp = await connection.browser.target().createCDPSession();
+          const { browser, restoredPage } = await controlledBrowser(connection, cdp, xfce,
+            { workspace: provenance, profileNames, reportStage: options.reportStage });
+          if (!restoredPage) throw new Error('Restart target page is unavailable');
+          return { browser, page: restoredPage, workspace: provenance };
+        } catch {
+          await connection?.disconnect();
+          throw new Error('Managed browser reconnect failed');
+        }
+      } : undefined,
       async launch() {
         // A pending/uncertain launch keeps the in-process claim. Chromium is the cross-process arbiter.
         if (linuxLaunchClaimed || process.platform !== 'linux' ||
@@ -537,10 +605,12 @@ export function createLinuxBrowserControl(options: Pick<LocalBrowserOptions<Page
         linuxLaunchClaimed = true;
         let child: Awaited<ReturnType<typeof launchLinuxBrowserProcess>> | undefined;
         try {
-          child = await launchLinuxBrowserProcess(launchOptions, () => { linuxLaunchClaimed = false; }, options.reportStage);
+          child = await launchLinuxBrowserProcess(launchOptions, () => { linuxLaunchClaimed = false; }, options.reportStage, allowRestart);
           options.reportStage?.('startup-cdp-session');
           const cdp = await child.browser.target().createCDPSession();
-          return await controlledBrowser(child, cdp, launchOptions.env, allowProcessClose, profileNames, options.reportStage);
+          const { browser } = await controlledBrowser(child, cdp, launchOptions.env,
+            { child, allowProcessClose, saveProvenance: allowRestart, profileNames, reportStage: options.reportStage });
+          return browser;
         } catch (error) {
           await child?.disconnect();
           throw error;

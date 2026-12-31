@@ -8,7 +8,7 @@ import { excludeTurnsWithOldIds, hasHistory, readConfirmedCheckpoint, sameIdenti
 import { messageRecords } from './messages.ts';
 import { migrate } from './migrations.ts';
 import { conflict, transaction } from './sqlite.ts';
-import { GENERAL_SLOT_RELEASED, taskRecords, type Task } from './tasks.ts';
+import { GENERAL_DELIVERY_HELD, GENERAL_HELD_DELIVERY_RELEASED, GENERAL_SLOT_RELEASED, taskRecords, type Task } from './tasks.ts';
 
 /** Opens the local store in a private directory with the caller's current trusted authorization policy. */
 export function openBridgeStore(path: string, access: AccountAccess) {
@@ -55,11 +55,49 @@ export function openBridgeStore(path: string, access: AccountAccess) {
         const task = tasks.getTask(principal, action.taskId);
         writePromptMapping(principal, task, receipt.outgoingId, checkpoint);
         writeOutcome(principal, action.actionId, receipt.claimToken, 'confirmed', receipt.outgoingId);
+        if (checkpoint.problemCode === 'reply-provenance-held' && tasks.isGeneralTextTask(principal, task.taskId)) {
+          saveHoldNotice(task.taskId, 'observation');
+        }
       });
     }
 
     function expectGeneralText(principal: Principal, task: Task) {
       if (!tasks.isGeneralTextTask(principal, task.taskId)) conflict();
+    }
+
+    function saveHoldNotice(taskId: string, kind: 'observation' | 'delivery') {
+      database.prepare('INSERT INTO general_hold_notices (task_id, kind) VALUES (?, ?) ON CONFLICT DO NOTHING').run(taskId, kind);
+    }
+
+    function holdGeneralObservation(principal: Principal, taskId: string, reason: 'observation-held' | 'reply-provenance-held') {
+      transaction(database, () => {
+        const task = tasks.getTask(principal, taskId);
+        expectGeneralText(principal, task);
+        if (['completed', 'failed', 'cancelled'].includes(task.status) || tasks.isGeneralSlotReleased(principal, taskId) ||
+            task.problemCode === GENERAL_DELIVERY_HELD || task.problemCode === 'reply-provenance-held' ||
+            task.problemCode === reason) return;
+        const taskActions = actions.listTaskActions(principal, taskId);
+        if (!taskActions.some(action => action.kind === 'prompt' && action.status !== 'failed')) return;
+        const last = taskActions.at(-1);
+        writeTaskCheckpoint(principal, taskId, { expectedRevision: task.checkpointRevision,
+          checkpoint: task.checkpoint, problemCode: reason });
+        // An older hold has no evidence of whether a notice was already sent.
+        if (task.problemCode !== 'observation-held') {
+          saveHoldNotice(taskId, last?.kind === 'delivery' && last.status === 'uncertain' ? 'delivery' : 'observation');
+        }
+      });
+    }
+
+    function claimGeneralHoldNotice(principal: Principal, taskId: string) {
+      return transaction(database, () => {
+        const task = tasks.getTask(principal, taskId);
+        expectGeneralText(principal, task);
+        if (['completed', 'failed', 'cancelled'].includes(task.status) || (task.problemCode !== 'observation-held' &&
+            task.problemCode !== 'reply-provenance-held' && task.problemCode !== GENERAL_DELIVERY_HELD)) return;
+        const kind = database.prepare('UPDATE general_hold_notices SET claimed = 1 WHERE task_id = ? AND claimed = 0 RETURNING kind')
+          .get(taskId)?.kind;
+        if (kind === 'delivery' || kind === 'observation') return kind;
+      });
     }
 
     function readEarlierGeneralHistory(principal: Principal, taskId: string, requireLatest = false) {
@@ -68,14 +106,17 @@ export function openBridgeStore(path: string, access: AccountAccess) {
       const ids = new Set<string>();
       const turns = new Set<string>();
       const checkpoints: { rows: MessageIdentity[]; history: MessageIdentity[]; released: boolean; confirmed: boolean }[] = [];
+      let heldHandoff: { taskId: string; targetId: string; outgoingId: string; turn: string } | undefined;
       const conversationTasks = tasks.listTasks(principal, task.conversationId);
       if (requireLatest && tasks.latestGeneralTurn(principal, task.conversationId)?.taskId !== taskId) conflict();
       for (const previous of conversationTasks) {
         if (previous.queuePosition >= task.queuePosition) break;
-        const released = tasks.isGeneralSlotReleased(principal, previous.taskId);
+        const heldDelivery = tasks.isHeldDeliverySlotReleased(principal, previous.taskId);
+        const released = heldDelivery || tasks.isGeneralSlotReleased(principal, previous.taskId);
         if (!released && !['completed', 'cancelled', 'failed'].includes(previous.status)) conflict();
         const earlierActions = actions.listTaskActions(principal, previous.taskId);
-        if (earlierActions.some(action => action.status === 'claimed' || action.status === 'uncertain')) conflict();
+        if (earlierActions.some(action => action.status === 'claimed' ||
+            (action.status === 'uncertain' && !(heldDelivery && action.kind === 'delivery')))) conflict();
         const prompt = earlierActions.find(action => action.kind === 'prompt' && action.status === 'confirmed');
         const durableIds = messages.listMessageIds(principal, previous.taskId);
         if (!prompt && durableIds.length) conflict();
@@ -86,6 +127,8 @@ export function openBridgeStore(path: string, access: AccountAccess) {
         const rows = [...saved.history];
         if (prompt) {
           const { outgoingId, turn, observation } = readConfirmedCheckpoint(saved, prompt.evidence);
+          if (heldDelivery && !observation) conflict();
+          heldHandoff = heldDelivery && observation ? { taskId: previous.taskId, targetId: observation.targetId, outgoingId, turn } : undefined;
           rows.push({ id: outgoingId, turn, role: 'user' }, ...(observation?.following ?? []));
         }
         for (const row of rows) {
@@ -94,7 +137,7 @@ export function openBridgeStore(path: string, access: AccountAccess) {
         }
         if (rows.length) checkpoints.push({ rows, history: saved.history, released, confirmed: !!prompt });
       }
-      return { exclusions: { ids: [...ids], turns: [...turns] }, checkpoints };
+      return { exclusions: { ids: [...ids], turns: [...turns] }, checkpoints, heldHandoff };
     }
 
     /** The old executor must be stopped. The caller verifies the exact text on the original main target. */
@@ -122,22 +165,31 @@ export function openBridgeStore(path: string, access: AccountAccess) {
 
     /** Caller has stopped the original observer or is that observer, and verified stable ready UI on this target. */
     function releaseGeneralSlot(principal: Principal, taskId: string, proof: {
-      expectedRevision: number; targetId: string; replies: readonly { id: string; text: string }[];
+      expectedRevision: number; targetId: string; replies: readonly { id: string; text: string }[]; keepDeliveryHeld?: true;
+      previousTargetId?: string;
     }): void {
       transaction(database, () => {
         const task = tasks.getTask(principal, taskId);
         expectGeneralText(principal, task);
-        if (task.status !== 'running' || (task.problemCode !== null && task.problemCode !== 'observation-held') ||
-            task.checkpointRevision !== proof.expectedRevision || tasks.isGeneralSlotReleased(principal, taskId) ||
+        const problemAllowed = proof.keepDeliveryHeld ? task.problemCode === 'observation-held' || tasks.isHeldDeliverySlotReleased(principal, taskId) :
+          task.problemCode === null || task.problemCode === 'observation-held';
+        if (task.status !== 'running' || !problemAllowed || task.checkpointRevision !== proof.expectedRevision ||
+            tasks.isGeneralSlotReleased(principal, taskId) ||
             database.prepare(`SELECT 1 FROM tasks WHERE conversation_id = ? AND task_id <> ?
-              AND status NOT IN ('completed', 'failed', 'cancelled') AND NOT (${GENERAL_SLOT_RELEASED})`)
+              AND status NOT IN ('completed', 'failed', 'cancelled') AND NOT (${GENERAL_SLOT_RELEASED})
+              AND NOT (${GENERAL_HELD_DELIVERY_RELEASED})`)
               .get(task.conversationId, taskId)) conflict();
         const taskActions = actions.listTaskActions(principal, taskId);
         const prompts = taskActions.filter(action => action.kind === 'prompt');
-        if (prompts.length !== 1 || taskActions.some(action => action.status !== 'confirmed' ||
+        const lastAction = taskActions.at(-1);
+        const heldDeliveryId = proof.keepDeliveryHeld && lastAction?.kind === 'delivery' && lastAction.status === 'uncertain' ?
+          lastAction.deliveryId : undefined;
+        if (prompts.length !== 1 || (proof.keepDeliveryHeld && !heldDeliveryId) ||
+            taskActions.some(action => (action.status !== 'confirmed' && !(heldDeliveryId && action === lastAction)) ||
             (action.kind !== 'prompt' && action.kind !== 'delivery'))) conflict();
         const { history, outgoingId, turn, observation } = readConfirmedCheckpoint(JSON.parse(task.checkpoint ?? 'null'), prompts[0].evidence);
-        if (!observation || observation.targetId !== proof.targetId) conflict();
+        if (!observation || observation.targetId !== (proof.previousTargetId ?? proof.targetId) ||
+            (proof.previousTargetId !== undefined && !heldDeliveryId)) conflict();
         const versions = messages.listMessages(principal, taskId);
         const request = versions.filter(row => row.role === 'requester');
         if (request.length !== 1 || request[0].museMessageId !== outgoingId || request[0].position !== 0 ||
@@ -145,26 +197,31 @@ export function openBridgeStore(path: string, access: AccountAccess) {
         const latestReplies = new Map(versions.filter(row => row.role !== 'requester').map(row => [row.museMessageId, row]));
         const taskDeliveries = deliveries.listDeliveries(principal, taskId);
         const receipts = new Map(taskActions.map(action => [action.deliveryId, action.evidence]));
-        verifyConfirmedText(taskDeliveries, latestReplies, receipts);
-        const { exclusions } = readEarlierGeneralHistory(principal, taskId);
+        verifyConfirmedText(taskDeliveries, latestReplies, receipts, heldDeliveryId);
+        const { exclusions } = readEarlierGeneralHistory(principal, taskId, proof.keepDeliveryHeld);
         const oldTurns = new Set([...exclusions.turns, ...history.map(row => row.turn)]);
         const oldIds = new Set([...exclusions.ids, ...history.map(row => row.id)]);
         if (oldTurns.has(turn) || oldIds.has(outgoingId)) conflict();
         const excluded = excludeTurnsWithOldIds(oldTurns, oldIds, observation.following);
         const eligible = observation.following.filter(row => !excluded.has(row.turn));
+        // A new target requires every following identity and body to be backed by the original task.
+        if (proof.previousTargetId !== undefined && eligible.length !== observation.following.length) conflict();
         if (eligible.length !== latestReplies.size || eligible.length !== proof.replies.length || eligible.some((row, index) => {
           const reply = latestReplies.get(row.id);
           const observed = proof.replies[index];
           return !reply || observed?.id !== row.id || observed.text !== reply.content || reply.position !== index + 1 ||
             reply.role !== (row.turn === turn ? 'muse' : 'conversation');
         })) conflict();
+        const savedCheckpoint = proof.previousTargetId === undefined ? task.checkpoint :
+          JSON.stringify({ history, outgoingId, turn, observation: { ...observation, targetId: proof.targetId } });
         const checkpoint = writeTaskCheckpoint(principal, taskId, { expectedRevision: proof.expectedRevision,
-          checkpoint: task.checkpoint, problemCode: null });
+          checkpoint: savedCheckpoint, problemCode: heldDeliveryId ? GENERAL_DELIVERY_HELD : null });
         database.prepare(`INSERT INTO general_slot_releases VALUES (?, ?, ?, ?)
           ON CONFLICT (task_id) DO UPDATE SET checkpoint_revision = excluded.checkpoint_revision,
             message_versions = excluded.message_versions, deliveries = excluded.deliveries`)
           .run(taskId, checkpoint.checkpointRevision, versions.length, taskDeliveries.length);
-        if (!tasks.isGeneralSlotReleased(principal, taskId)) conflict();
+        const released = heldDeliveryId ? tasks.isHeldDeliverySlotReleased(principal, taskId) : tasks.isGeneralSlotReleased(principal, taskId);
+        if (!released) conflict();
       });
     }
 
@@ -179,11 +236,12 @@ export function openBridgeStore(path: string, access: AccountAccess) {
       });
     }
 
-    function cancelUnsentPrompt(principal: Principal, actionId: string, claimToken: string) {
+    function cancelUnsentPrompt(principal: Principal, actionId: string, claimToken: string,
+      reason: 'muse-logout-before-send' | 'held-transcript-changed-before-send' = 'muse-logout-before-send') {
       transaction(database, () => {
         const action = actions.getAction(principal, actionId);
         if (action.kind !== 'prompt' || action.status !== 'claimed' || tasks.getTask(principal, action.taskId).status !== 'queued') conflict();
-        writeOutcome(principal, actionId, claimToken, 'failed', 'muse-logout-before-send');
+        writeOutcome(principal, actionId, claimToken, 'failed', reason);
         writeTaskOutcome(principal, action.taskId, 'cancelled');
       });
     }
@@ -204,7 +262,7 @@ export function openBridgeStore(path: string, access: AccountAccess) {
     }
 
     return { ...records, ...actions, readTaskRecoverySnapshot, readEarlierGeneralHistory, confirmPrompt, reconcileObservedPrompt,
-      releaseGeneralSlot, resumeReleasedGeneralSlot,
+      releaseGeneralSlot, resumeReleasedGeneralSlot, holdGeneralObservation, claimGeneralHoldNotice,
       cancelUnsentPrompt, close, [Symbol.dispose]: close };
   } catch (error) {
     database.close();

@@ -5,7 +5,7 @@ import { excludeTurnsWithOldIds, sameIdentity, type ChatObservation } from '../.
 import { appendedMessages, REPLY_PROVENANCE_HELD, type PromptContext } from './prompt.ts';
 import { DeliveryCoolingDown, deliverStoredReply, isStoredReplyDelivered, type DeliverText } from './text-delivery.ts';
 
-const READY_STABILITY_MS = 150;
+export const READY_STABILITY_MS = 150;
 const IDLE_RECHECK_MS = 300;
 const MAX_IDLE_BACKOFF_MS = 2_400;
 
@@ -17,7 +17,7 @@ function sameTranscript(before: ChatSnapshot, after: ChatSnapshot): boolean {
     });
 }
 
-function sameIdleSnapshot(before: ChatSnapshot, after: ChatSnapshot | undefined): boolean {
+export function sameIdleSnapshot(before: ChatSnapshot, after: ChatSnapshot | undefined): boolean {
   return !!after && !before.busy && !after.busy && sameTranscript(before, after);
 }
 
@@ -151,11 +151,7 @@ export async function mirrorReplies(context: PromptContext, accepted: {
       const newUnlinked = unlinked.filter(row => !verifiedUnlinked.has(row.id));
       // Persist the hold even when shutdown races with an in-flight read.
       if (unlinked.some(row => !canReadUnlinked || (verifiedUnlinked.has(row.id) && !('text' in row)))) {
-        const saved = store.getTask(principal, task.taskId);
-        if (saved.problemCode !== REPLY_PROVENANCE_HELD) {
-          store.recordTaskCheckpoint(principal, task.taskId, { expectedRevision: saved.checkpointRevision,
-            checkpoint: saved.checkpoint, problemCode: REPLY_PROVENANCE_HELD });
-        }
+        store.holdGeneralObservation(principal, task.taskId, REPLY_PROVENANCE_HELD);
         throw new Error('Turn changed');
       }
       if (signal.aborted) return;

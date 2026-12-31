@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { Principal } from './conversation-routes.ts';
 import type { fileRecords } from './files.ts';
 import { selectCurrentQuestion } from './messages.ts';
-import type { Task, taskRecords } from './tasks.ts';
+import { GENERAL_DELIVERY_HELD, type Task, type taskRecords } from './tasks.ts';
 import { conflict, denied, integer, requireId, requireInteger, text, transaction, type Row } from './sqlite.ts';
 
 type Notification = { kind: 'notification'; event: 'ready' | 'failed' }
@@ -90,21 +90,31 @@ export function deliveryRecords(database: DatabaseSync, records: ReturnType<type
       .map((row) => readDelivery(row, task));
   }
 
-  /** Reconstruct the confirmed Telegram text, including unchanged parts from earlier versions. */
+  /** Reconstruct Telegram text, allowing only an explicitly identified, unresolved final append. */
   function verifyConfirmedText(deliveries: Delivery[], replies: ReadonlyMap<string, { version: number; content: string }>,
-    receipts: ReadonlyMap<string | undefined, string | null>) {
+    receipts: ReadonlyMap<string | undefined, string | null>, heldDeliveryId?: string) {
     if (!replies.size || !deliveries.length) conflict();
-    const activeParts = new Map<string, Map<number, { id: string; text: string }>>();
+    const activeParts = new Map<string, Map<number, { id: string | undefined; text: string }>>();
     const sentIds = new Set<string>();
+    const lastReplyId = [...replies.keys()].at(-1);
+    let heldPart: { messageId: string; part: number } | undefined;
     for (const delivery of [...deliveries].sort((a, b) => a.version - b.version)) {
       const { source, telegramTextPart: operation, part } = delivery;
-      if ((source.kind !== 'message' && source.kind !== 'conversation-message') || !operation || delivery.status !== 'confirmed') conflict();
+      if (source.kind !== 'message' && source.kind !== 'conversation-message') conflict();
       const reply = replies.get(source.museMessageId);
       if (!reply || delivery.version > reply.version) conflict();
       const receipt = receipts.get(delivery.deliveryId);
       const parts = activeParts.get(source.museMessageId) ?? new Map();
       activeParts.set(source.museMessageId, parts);
       const before = parts.get(part);
+      if (delivery.deliveryId === heldDeliveryId) {
+        if (delivery.status !== 'uncertain' || source.kind !== 'message' || operation?.kind !== 'send' ||
+            delivery.version !== reply.version || before) conflict();
+        heldPart = { messageId: source.museMessageId, part };
+        parts.set(part, { id: undefined, text: operation.text });
+        continue;
+      }
+      if (!operation || delivery.status !== 'confirmed') conflict();
       if (operation.kind === 'send') {
         if (before || !receipt || !/^[1-9]\d*$/u.test(receipt) || !Number.isSafeInteger(Number(receipt)) || sentIds.has(receipt)) conflict();
         sentIds.add(receipt);
@@ -121,11 +131,14 @@ export function deliveryRecords(database: DatabaseSync, records: ReturnType<type
       const parts = [...(activeParts.get(id) ?? [])].sort(([a], [b]) => a - b);
       if (!parts.length || parts.some(([part], index) => part !== index) ||
           parts.map(([, part]) => part.text).join('') !== reply.content) conflict();
-      for (const [, part] of parts) {
-        if (Number(part.id) <= previousTelegramId) conflict();
+      for (const [index, part] of parts) {
+        if (part.id === undefined && heldPart?.messageId === id && heldPart.part === index &&
+            id === lastReplyId && index === parts.length - 1) continue;
+        if (!part.id || Number(part.id) <= previousTelegramId) conflict();
         previousTelegramId = Number(part.id);
       }
     }
+    if (heldDeliveryId && !heldPart) conflict();
   }
 
   function prepareDelivery(principal: Principal, input: DeliveryInput): Delivery {
@@ -135,6 +148,7 @@ export function deliveryRecords(database: DatabaseSync, records: ReturnType<type
     requireInteger(part, 0);
     return transaction(database, () => {
       const task = records.getTask(principal, taskId);
+      if (task.problemCode === GENERAL_DELIVERY_HELD) conflict();
       if (telegramTextPart && (task.destination.kind !== 'telegram' || task.destination.location.kind !== 'main' ||
           (source.kind !== 'message' && source.kind !== 'conversation-message'))) conflict();
       const encodedPart = telegramTextPart ? JSON.stringify(parseTextPart(telegramTextPart)) : null;

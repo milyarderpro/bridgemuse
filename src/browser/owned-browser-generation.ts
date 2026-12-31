@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { LocalBrowserInventory } from './local-browser-inventory.ts';
 import type { WindowInventory, WindowTarget } from './local-browser-inventory.ts';
-import type { DraftSafety, LocalBrowserOptions, ManagedBrowser, MuseTargetProblem, WorkspaceStage } from './local-browser-platform.ts';
+import type { DraftSafety, LocalBrowserOptions, ManagedBrowser, MuseTargetProblem, WorkspaceIdentity, WorkspaceStage } from './local-browser-platform.ts';
 import {
   CHROMIUM_ERROR_URL, classifyInitialProfileUrl, isExactMuseMainUrl, isMusePage, isSameProfilePageUrl,
 } from './local-browser-platform.ts';
@@ -57,6 +57,7 @@ export class OwnedBrowserGeneration<Page> {
   private busy = false;
   private stopping = false;
   private proxyRetryAttempted = false;
+  private restored = false;
 
   constructor(browser: ManagedBrowser<Page>, profiles: ReadonlySet<string>, prepare: LocalBrowserOptions<Page>['prepareMuse'],
     reportStage?: (stage: WorkspaceStage) => void) {
@@ -102,6 +103,28 @@ export class OwnedBrowserGeneration<Page> {
 
   private assertConnected(): void {
     if (!this.isConnected()) throw new Error('Owned browser control is unavailable');
+  }
+
+  async restoreWorkspace(page: ProfilePage<Page>, { profileId, targetId, windowId, xWindow }: WorkspaceIdentity): Promise<void> {
+    this.restored = true;
+    this.reportStage?.('startup-reconnect-target');
+    const record = { page, windowId, xWindow };
+    const snapshot = await this.inventory.read();
+    const target = this.getPageTarget(snapshot, targetId);
+    if (!this.profiles.has(profileId) || page.profileId !== profileId || page.targetId !== targetId ||
+        !snapshot || !target || !isExactMuseMainUrl(target.url) || !this.hasOnlyWorkWindow(snapshot, record) ||
+        !this.isCurrentMusePage(snapshot, page)) throw new Error('Restart workspace target is unverified');
+    const stillCurrent = () => this.isCurrentMusePage(snapshot, page);
+    this.reportStage?.('startup-reconnect-muse');
+    const draftSafety = await this.prepareMuse(page, stillCurrent);
+    if (!draftSafety?.isSafe() || !stillCurrent()) throw new Error('Restart Muse login, editor or draft is unsafe');
+    this.reportStage?.('startup-reconnect-target');
+    // WindowID and raw target drift need not emit a Puppeteer target event.
+    const verified = await this.inventory.read();
+    if (!verified || !this.hasOnlyWorkWindow(verified, record) || !stillCurrent() ||
+        !this.isCurrentMusePage(verified, page)) throw new Error('Restart workspace changed during Muse checks');
+    this.pages.set(profileId, { ...record, draftSafety, preparationUrl: target.url });
+    this.snapshot = verified;
   }
 
   async observe(profileId: string) {
@@ -174,6 +197,7 @@ export class OwnedBrowserGeneration<Page> {
     if (this.uncertainOpens.has(profileId)) return { status: 'unsafe' };
     const target = record && snapshot.targets.find(({ id }) => id === record.page.targetId);
     if (!record || !target) {
+      if (this.restored) return { status: 'unsafe' };
       const hasPendingPage = [...this.pages.values()].some((work) =>
         (work.pendingPreparation || work.pickerCloseUnconfirmed) && this.getPageTarget(snapshot, work.page.targetId));
       return { status: hasPendingPage ? 'unsafe' : 'missing' };
@@ -216,6 +240,7 @@ export class OwnedBrowserGeneration<Page> {
   }
 
   private async openProfilePage(profileId: string): Promise<undefined> {
+    if (this.restored) throw new Error('Cannot replace a restarted workspace');
     const before = this.snapshot;
     if (!before || !this.isCurrent(profileId, { status: 'missing' })) throw new Error('No safe missing profile workspace');
     this.busy = true;
@@ -493,6 +518,18 @@ export class OwnedBrowserGeneration<Page> {
           !record.draftSafety?.isSafe() || !this.isCurrentMusePage(verified, page)) {
         record.draftSafety = undefined;
         return undefined;
+      }
+      const target = this.getPageTarget(verified, page.targetId);
+      if (this.browser.rememberWorkspace && target && isExactMuseMainUrl(target.url) && this.hasOnlyWorkWindow(verified, record)) {
+        this.reportStage?.('startup-provenance-save');
+        const [sameTargets, windowId] = await Promise.all([
+          this.browser.verifyTargets(verified.observedTargets), this.browser.windowId(page.targetId),
+        ]);
+        if (!sameTargets || windowId !== record.windowId || !this.isCurrentMusePage(verified, page)) {
+          throw new Error('Workspace changed before saving browser provenance');
+        }
+        this.browser.rememberWorkspace({ profileId: page.profileId, targetId: page.targetId,
+          windowId: record.windowId, xWindow: record.xWindow });
       }
       record.pendingPreparation = undefined;
       record.pendingTargetUrl = undefined;

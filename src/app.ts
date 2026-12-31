@@ -1,6 +1,9 @@
 import { fileURLToPath } from 'node:url';
+import { Agent } from 'node:https';
 import { Api } from 'grammy';
 import { AbortController, type AbortSignal } from 'abort-controller';
+import type { WorkspaceStage } from './browser/local-browser-platform.ts';
+import { ControllerAlreadyRunning, lockLinuxController } from './browser/linux-controller-lock.ts';
 import { readTelegramConfig } from './config/telegram.ts';
 import { openBridgeStore } from './database/bridge-store.ts';
 import { createMessaging } from './features/messaging/service.ts';
@@ -15,12 +18,14 @@ type PreflightMode = boolean | 'check';
 
 export async function runApp(signal: AbortSignal, {
   readConfig = readTelegramConfig,
-  transport = (token: string): TelegramApi => new Api(token),
+  transport,
   openStore = openBridgeStore,
   workspace = createManagedChat,
   report = console.error,
   timing = false,
   preflight = false,
+  acquireController = workspace === createManagedChat ? () =>
+    lockLinuxController(fileURLToPath(new URL('../storage/private/browser-controller.lock', import.meta.url))) : undefined,
 }: {
   readConfig?: typeof readTelegramConfig;
   transport?: (token: string) => TelegramApi;
@@ -29,14 +34,20 @@ export async function runApp(signal: AbortSignal, {
   report?: (line: string) => void;
   timing?: boolean;
   preflight?: PreflightMode;
+  acquireController?: () => Disposable;
 } = {}): Promise<number> {
   const checkOnly = preflight === 'check';
-  let stage: 'config' | 'transport' | 'getMe' | 'identity' | 'workspace' | 'service' = 'config';
+  let telegramAgent: Agent | undefined;
+  let workspaceStage: WorkspaceStage | undefined;
+  let stage: 'config' | 'transport' | 'getMe' | 'identity' | 'controller' | 'workspace' | 'service' = 'config';
   try {
     if (signal.aborted) throw new Error('Startup cancelled');
     const config = readConfig();
     stage = 'transport';
-    const api = transport(config.token);
+    if (!transport) telegramAgent = new Agent({ family: 4, keepAlive: true });
+    const api = transport ? transport(config.token) : new Api(config.token, {
+      baseFetchConfig: { agent: telegramAgent, redirect: 'error' },
+    });
     stage = 'getMe';
     const bot = await readBotIdentity(api, signal);
     stage = 'identity';
@@ -50,13 +61,17 @@ export async function runApp(signal: AbortSignal, {
     async function notify(text: string) {
       await api.sendMessage(config.ownerTelegramUserId, text);
     }
+    stage = 'controller';
+    using controller = acquireController?.();
     let preflighting = Boolean(preflight);
     stage = 'workspace';
     const muse = workspace(config.binding, async () => {
-      if (!preflighting) await notify('BridgeMuse: silakan login manual di profil 01.');
-    }, preflight ? stage => {
+      if (stage !== 'workspace' && !preflighting) await notify('BridgeMuse: silakan login manual di profil 01.');
+    }, stage => {
+      workspaceStage = stage;
       if (preflighting) report(`BridgeMuse preflight: stage ${stage}.`);
-    } : undefined, reason => report(`BridgeMuse: Muse Send (${reason}).`), checkOnly);
+      else if (stage === 'startup-reconnect-verified') report(`BridgeMuse: stage ${stage}.`);
+    }, reason => report(`BridgeMuse: Muse Send (${reason}).`), checkOnly);
     async function checkWorkspace() {
       report('BridgeMuse preflight: bot verified; preparing workspace.');
       try {
@@ -100,6 +115,9 @@ export async function runApp(signal: AbortSignal, {
         if (signal.aborted) return 0;
         if (!ready) return 1;
         preflighting = false;
+      } else {
+        await muse.reconnectAtStartup?.();
+        if (signal.aborted) return 0;
       }
       stage = 'service';
       const path = fileURLToPath(new URL('../storage/private/bridge.sqlite', import.meta.url));
@@ -112,7 +130,7 @@ export async function runApp(signal: AbortSignal, {
         timing: timing ? (stage, start) => report(`BridgeMuse timing: ${stage} ${(performance.now() - start).toFixed(1)} ms`) : undefined });
       try {
         await messaging.prepareToPoll({ kind: 'telegram', botId: String(bot.id), senderUserId: config.ownerTelegramUserId,
-          chatId: config.ownerTelegramUserId, chatType: 'private', location: { kind: 'main' } });
+          chatId: config.ownerTelegramUserId, chatType: 'private', location: { kind: 'main' } }, preflight);
         if (signal.aborted) return 0;
         if (preflight) report('BridgeMuse preflight: ready to poll.');
         await pollTelegram(api, signal, async update => {
@@ -134,9 +152,13 @@ export async function runApp(signal: AbortSignal, {
       return checkOnly ? 1 : 0;
     }
     const category = stage === 'getMe' ? classifyGetMeFailure(error) :
+      stage === 'controller' && error instanceof ControllerAlreadyRunning ? 'already-running' :
+      stage === 'workspace' && workspaceStage ? workspaceStage :
       stage === 'identity' ? 'mismatch' : 'unavailable';
     report(`${preflight ? 'BridgeMuse preflight' : 'BridgeMuse'}: ${stage} (${category}).`);
     return 1;
+  } finally {
+    telegramAgent?.destroy();
   }
 }
 

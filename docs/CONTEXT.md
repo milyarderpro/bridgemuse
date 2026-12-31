@@ -62,6 +62,10 @@ Gunakan satu aturan untuk semua kanal yang membutuhkannya. Misalnya, Telegram da
 
 **Bukti lokal:** Node 24.24.0, typecheck dan 168 tes sintetis lulus. Review independen menemukan risiko tombol salah dan logout tanpa navigasi. Setelah perbaikan, typecheck dan 30 tes terkait lulus. Pemrosesan menahan pengiriman berikutnya sampai ada bukti chat siap (VS2). Jangan mencoba ulang aksi dengan status tidak pasti.
 
+**P0 · verifikasi integrasi 31 Desember 2026 malam:** Node 24.24.0 typecheck dan 370 tes serial lulus, lima koreksi review diperiksa independen. Proses 1Browser nyata menulis ulang argv menjadi satu judul; sesudah perbaikan parser terbatas executable dan suffix launcher, lima tes provenance dan typecheck lulus. `pollTelegram` mengalami satu penolakan koneksi sengaja pada socket klien uji saja, kemudian berhasil membaca antrean kosong via Bot API asli dan `generalSender` mendapat receipt 40. Bukan bukti pesan masuk Owner. Setelah penutupan normal sesi lama terverifikasi, startup dingin `BRIDGEMUSE_PREFLIGHT=1 npm start` mencapai UI ready dan ready to poll. Restart `npm start` mencapai `startup-reconnect-verified` pada PID yang sama. Store asli tetap `observation-held`, tanpa replay: DOM memuat dua baris tambahan dari D. Pemeriksaan baca saja menemukan pasangan prompt/jawaban lama dan D sama dengan isi dua store, rute sama, identitas jendela riwayat D cocok dengan DOM. Jangan melepas hold tanpa rekonsiliasi terverifikasi. VS1 belum lulus.
+
+**Mandat FT01:** Owner mengizinkan Devo menguji live secara mandiri dengan bot uji Telegram dan profil Muse `01` untuk kebutuhan FT01. Tunda input asli Owner sampai uji manual akhir; lanjutkan pekerjaan independen. Bukan izin menyamar sebagai Owner, logout, menghapus data, mengirim ulang aksi ambigu, deploy atau publikasi.
+
 **Operasi uji nonproduksi, hanya dengan izin:**
 
 1. Gunakan bot uji khusus tanpa webhook, konsumen lain atau pesan lama yang menunggu. Pastikan akun uji yang benar sudah login di profil `01`, Xfce `:90`, tanpa launcher lain. Jangan gunakan riwayat pribadi.

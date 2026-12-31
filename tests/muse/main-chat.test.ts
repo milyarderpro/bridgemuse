@@ -14,7 +14,7 @@ import type { OwnerAlert } from '../../src/browser/session-control.ts';
 import { parseTelegramConfig } from '../../src/config/telegram.ts';
 import { openBridgeStore } from '../../src/database/bridge-store.ts';
 import { bindManagedChat } from '../../src/muse/managed-chat.ts';
-import { bindMainChat, inspectMainChat, prepareMainChat, PromptNotDispatched, type ChatPage } from '../../src/muse/main-chat.ts';
+import { bindMainChat, HeldTranscriptChanged, inspectMainChat, prepareMainChat, PromptNotDispatched, type ChatPage } from '../../src/muse/main-chat.ts';
 import { readGeneralText } from '../../src/telegram/general.ts';
 
 class MessageElement {
@@ -401,6 +401,70 @@ for (const mode of ['ready', 'proxy-ready', 'proxy-busy', 'draft-at-close', 'ui-
       assert.equal(reports.at(-2), `BridgeMuse preflight: UI ${status}.`);
       assert.equal(reports.at(-1), 'BridgeMuse preflight cleanup: normal close held or unconfirmed.');
     }
+  });
+}
+
+test('busy restart can observe an exact main chat while draft, login and submission guards still apply', () => {
+  const { inspect, state, editor, buttons, links, Control, effects } = composer(true);
+  state.busy = true;
+  const restart = { kind: 'preflight', allowBusyObservation: true };
+  assert.equal(inspect(restart), 'ready');
+  assert.equal(inspect({ kind: 'preflight' }), 'busy');
+  assert.equal(inspect({ kind: 'read' })?.busy, true);
+  assert.equal(inspect({ kind: 'insert', baseline: { messages: [], busy: true }, text: 'new' }), 'busy');
+  editor.draft = 'private draft';
+  assert.equal(inspect(restart), 'editor-unsafe');
+  editor.draft = '';
+  links.push(new Control('Log in'));
+  assert.equal(inspect(restart), 'login-conflict');
+  links.length = 0;
+  buttons.shift();
+  assert.equal(inspect(restart), 'chats-unverified');
+  assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
+});
+
+for (const editAt of ['never', 'insert', 'send'] as const) {
+  test(`the DOM checks held unlinked reply text at insert and Send (${editAt})`, async () => {
+    const rows: MessageElement[] = [];
+    const { editor, buttons, send, inspect, effects } = composer(true, rows);
+    const request = message('old-prompt', 'user', 'held-turn', 'old instruction');
+    function reply(text: string) {
+      const row = message('held-reply', 'assistant', 'different-turn');
+      row.additionalSelectors.push('[data-message-item]');
+      row.childNodes.push(new MessageElement('[data-hatch-plain-text]', text));
+      return row;
+    }
+    rows.push(request, reply('saved reply'));
+    let receipt: unknown;
+    const page: ChatPage = {
+      async evaluate(_probe: unknown, operation?: unknown) {
+        if (typeof operation !== 'object' || operation === null || !('kind' in operation) || typeof operation.kind !== 'string') {
+          return assert.fail('Missing DOM operation');
+        }
+        if (operation.kind === 'send' && editAt === 'send') rows[1] = reply('late edit');
+        return inspect({ ...operation, kind: operation.kind }, receipt);
+      },
+      async evaluateHandle(_inspect, operation) {
+        if (editAt === 'insert') rows[1] = reply('late edit');
+        const inserted = inspect(operation);
+        receipt = inserted;
+        if (editor.value) {
+          buttons.push(send);
+        }
+        return { async evaluate(readReceipt) { return readReceipt(inserted); }, async dispose() {} };
+      },
+    };
+    const workspace = { page, profileId: 'profile', targetId: 'target' };
+    const ready = async () => ({ status: 'ready' as const, page: workspace });
+    const chat = await bindMainChat({ recheckReadyPage: ready, recheckDraftPage: ready }, workspace, () => true).prepare();
+    const submit = () => chat.submit('new instruction', { aborted: false }, [
+      { id: 'old-prompt', role: 'user', turn: 'held-turn', text: 'old instruction' },
+      { id: 'held-reply', role: 'assistant', turn: 'different-turn', text: 'saved reply' },
+    ]);
+    if (editAt === 'never') await submit();
+    else await assert.rejects(submit, HeldTranscriptChanged);
+    assert.equal(effects.clicks, editAt === 'never' ? 1 : 0);
+    assert.equal(effects.writes, editAt === 'insert' ? 0 : 1);
   });
 }
 
@@ -1007,7 +1071,8 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
     Object.defineProperty(foreignBody, 'innerText', { get() { foreignBodyReads++; return 'Foreign text'; } });
     foreign.childNodes.push(foreignBody);
     const expectedText = 'Siapkan benih dan media tanam.';
-    const held = 'BridgeMuse: status belum pasti. Perlu pemeriksaan.';
+    const held = mode === 'lost receipt' ? 'BridgeMuse: pengiriman balasan ke Telegram belum terkonfirmasi. Perlu pemeriksaan.' :
+      'BridgeMuse: status belum pasti. Perlu pemeriksaan.';
     const unsent = 'BridgeMuse: pesan belum dikirim. Periksa sesi dan editor Muse.';
     const mirrored = mode === 'delayed' || mode === 'already present' || mode === 'held on restart' ||
       mode === 'lost receipt' || mode === 'bounded history';
@@ -1126,7 +1191,7 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
           async getUpdates() {
             if (++polls === 1) return [update, update, { ...update, update_id: 2,
               message: { ...update.message, message_id: 11, message_thread_id: 7 } }];
-            await done.promise;
+            if (!restart || mode !== 'lost receipt') await done.promise;
             stop.abort();
             return [];
           },
@@ -1208,7 +1273,13 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
         done = Promise.withResolvers<void>();
         answer.dataset.messageTurnId = 'current'; // A persisted unlinked identity may never become a task result.
         assert.equal(await run(true), 0);
-        assert.deepEqual(messages, [expectedText, held, held]);
+        assert.deepEqual(messages, [expectedText, held]);
+        using reopened = openBridgeStore(database, config.access);
+        const route = reopened.findTelegramRoute(principal);
+        assert.ok(route);
+        const original = reopened.listTasks(principal, route.conversationId).at(-1);
+        assert.ok(original);
+        assert.deepEqual(reopened.listDeliveries(principal, original.taskId).map(row => row.status), ['uncertain']);
       }
       assert.equal(effects.clicks, 1);
     }

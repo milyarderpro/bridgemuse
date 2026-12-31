@@ -162,6 +162,11 @@ const migrations = [
   `CREATE TABLE general_operator_probes (
     task_id TEXT PRIMARY KEY REFERENCES tasks (task_id)
   ) STRICT;`,
+  `CREATE TABLE general_hold_notices (
+    task_id TEXT PRIMARY KEY REFERENCES tasks (task_id),
+    kind TEXT NOT NULL CHECK (kind IN ('observation', 'delivery')),
+    claimed INTEGER NOT NULL DEFAULT 0 CHECK (claimed IN (0, 1))
+  ) STRICT;`,
 ];
 
 export function migrate(database: DatabaseSync): void {

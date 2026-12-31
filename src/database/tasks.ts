@@ -25,14 +25,22 @@ type Destination = { kind: 'agent'; agentId: string } & AgentOrigin
 export type TaskStatus = 'queued' | 'running' | 'waiting-input' | 'completed' | 'failed' | 'cancelled';
 
 // A changed checkpoint, message set or delivery set invalidates the release proof.
-export const GENERAL_SLOT_RELEASED = `status = 'running' AND problem_code IS NULL AND EXISTS (
+const GENERAL_RELEASE_SNAPSHOT = `status = 'running' AND EXISTS (
   SELECT 1 FROM general_slot_releases AS release WHERE release.task_id = tasks.task_id
     AND release.checkpoint_revision = tasks.checkpoint_revision
     AND release.message_versions = (SELECT count(*) FROM message_versions WHERE task_id = tasks.task_id)
     AND release.deliveries = (SELECT count(*) FROM deliveries WHERE task_id = tasks.task_id)
-) AND NOT EXISTS (SELECT 1 FROM action_claims WHERE task_id = tasks.task_id AND status <> 'confirmed')
-  AND NOT EXISTS (SELECT 1 FROM files WHERE task_id = tasks.task_id)
+) AND NOT EXISTS (SELECT 1 FROM files WHERE task_id = tasks.task_id)
   AND NOT EXISTS (SELECT 1 FROM questions WHERE task_id = tasks.task_id AND consumed = 0)`;
+
+export const GENERAL_SLOT_RELEASED = `${GENERAL_RELEASE_SNAPSHOT} AND problem_code IS NULL
+  AND NOT EXISTS (SELECT 1 FROM action_claims WHERE task_id = tasks.task_id AND status <> 'confirmed')`;
+
+export const GENERAL_DELIVERY_HELD = 'telegram-delivery-held';
+export const GENERAL_HELD_DELIVERY_RELEASED = `${GENERAL_RELEASE_SNAPSHOT} AND problem_code IS '${GENERAL_DELIVERY_HELD}'
+  AND EXISTS (SELECT 1 FROM action_claims WHERE task_id = tasks.task_id AND kind = 'prompt' AND status = 'confirmed')
+  AND NOT EXISTS (SELECT 1 FROM action_claims WHERE task_id = tasks.task_id AND status <> 'confirmed'
+    AND NOT (kind = 'delivery' AND status = 'uncertain'))`;
 
 // Correlated with the task row; an ID prefix alone cannot grant General execution rights.
 const GENERAL_TEXT_ORIGIN = `(EXISTS (SELECT 1 FROM telegram_updates WHERE task_id = tasks.task_id
@@ -119,7 +127,7 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
   function listActiveGeneralTasks(principal: TelegramPrincipal, conversationId: string): Task[] {
     if (principal.kind !== 'telegram' || routes.getRoute(principal, conversationId).navigation.kind !== 'main') denied();
     return database.prepare(`${selectTask} WHERE conversation_id = ? AND status IN ('queued', 'running', 'waiting-input')
-      AND NOT (${GENERAL_SLOT_RELEASED})
+      AND NOT (${GENERAL_SLOT_RELEASED}) AND NOT (${GENERAL_HELD_DELIVERY_RELEASED})
       AND ${GENERAL_TEXT_ORIGIN} ORDER BY queue_position`).all(conversationId).map(readTask);
   }
 
@@ -128,7 +136,8 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
     if (routes.getRoute(principal, conversationId).navigation.kind !== 'main') denied();
     const row = database.prepare(`${selectTask} WHERE conversation_id = ? AND NOT (
       status = 'cancelled' AND NOT EXISTS (SELECT 1 FROM action_claims WHERE task_id = tasks.task_id
-        AND NOT (kind = 'prompt' AND status = 'failed' AND evidence IS 'muse-logout-before-send'))
+        AND NOT (kind = 'prompt' AND status = 'failed' AND (evidence IS 'muse-logout-before-send' OR
+          evidence IS 'held-transcript-changed-before-send')))
       AND NOT EXISTS (SELECT 1 FROM message_versions WHERE task_id = tasks.task_id))
       ORDER BY queue_position DESC LIMIT 1`).get(conversationId);
     return row && readTask(row);
@@ -147,6 +156,11 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
       !!database.prepare(`SELECT 1 FROM tasks WHERE task_id = ? AND (${GENERAL_SLOT_RELEASED})`).get(taskId);
   }
 
+  function isHeldDeliverySlotReleased(principal: Principal, taskId: string): boolean {
+    return isGeneralTextTask(principal, taskId) &&
+      !!database.prepare(`SELECT 1 FROM tasks WHERE task_id = ? AND (${GENERAL_HELD_DELIVERY_RELEASED})`).get(taskId);
+  }
+
   function enqueueTask(principal: Principal, input: TaskInput): Task {
     routes.getRoute(principal, input.conversationId);
     validateTask(principal, input);
@@ -154,9 +168,10 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
     return transaction(database, () => insertTask(principal, input));
   }
 
-  function occupiedGeneralSlot(conversationId: string) {
+  function occupiedGeneralSlot(conversationId: string, allowHeldDelivery = false) {
     return database.prepare(`SELECT problem_code FROM tasks WHERE conversation_id = ?
-      AND status NOT IN ('completed', 'failed', 'cancelled') AND NOT (${GENERAL_SLOT_RELEASED}) LIMIT 1`).get(conversationId);
+      AND status NOT IN ('completed', 'failed', 'cancelled') AND NOT (${GENERAL_SLOT_RELEASED})
+      AND NOT (? AND (${GENERAL_HELD_DELIVERY_RELEASED})) LIMIT 1`).get(conversationId, Number(allowHeldDelivery));
   }
 
   /** Trusted local nonproduction caller only. Never creates an update or a destination. */
@@ -210,7 +225,7 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
       const previous = database.prepare(`SELECT 1 FROM telegram_updates WHERE (bot_id = ? AND update_id = ?)
         OR (conversation_id = ? AND message_id = ?)`).get(principal.botId, updateId, conversationId, messageId);
       if (previous) return { decision: 'duplicate' };
-      const active = occupiedGeneralSlot(conversationId);
+      const active = occupiedGeneralSlot(conversationId, true);
       const taskId = `telegram:${principal.botId}:${updateId}`;
       const request: TaskInput = { taskId, conversationId, requestId: `message:${messageId}`,
         instruction: input.text, inputCount: 0, mode: 'manual' };
@@ -269,6 +284,6 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
   }
 
   return { admitGeneral, admitGeneralOperatorProbe, enqueueTask, getTask, listTasks, listQueue, listActiveGeneralTasks,
-    isGeneralTextTask, isGeneralSlotReleased, latestGeneralTurn, finishTask, recordTaskCheckpoint,
+    isGeneralTextTask, isGeneralSlotReleased, isHeldDeliverySlotReleased, latestGeneralTurn, finishTask, recordTaskCheckpoint,
     writeTaskCheckpoint, writeTaskOutcome };
 }

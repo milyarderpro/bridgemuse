@@ -28,7 +28,32 @@ export class LocalBrowserControl<Page> implements BrowserProcessControl<Page> {
 
   async start(): Promise<void> {
     if (this.generation) throw new Error('Local browser was already started');
+    if (await this.reconnectIfOccupied()) return;
     await this.launch();
+  }
+
+  /** The service keeps a free directory cold until a workspace is needed. */
+  async reconnectIfOccupied(): Promise<boolean> {
+    if (!this.options.platform.reconnect) return false;
+    if (this.generation || this.launchUnresolved) throw new Error('Local browser startup already attempted');
+    const status = this.options.platform.directoryStatus();
+    if (status === 'free') return false;
+    if (status !== 'locked') {
+      this.options.reportStage?.('startup-directory-unverified');
+      throw new Error('Local browser directory status is unverified');
+    }
+    this.launchUnresolved = true;
+    const { browser, page, workspace } = await this.options.platform.reconnect();
+    try {
+      const generation = new OwnedBrowserGeneration(browser, this.profiles, this.options.prepareMuse, this.options.reportStage);
+      await generation.restoreWorkspace(page, workspace);
+      this.generation = generation;
+      this.launchUnresolved = false;
+      return true;
+    } catch (error) {
+      await browser.disconnect?.();
+      throw error;
+    }
   }
 
   async observe(location: LocalBrowserLocation, profileId: string): Promise<BrowserObservation<Page>> {
