@@ -1,13 +1,13 @@
-import type { Page } from 'puppeteer-core';
 import type { AccountBinding } from '../config/account-bindings.ts';
 import { PROVISIONED_PROFILE_LABEL } from '../config/browser-profile-bindings.ts';
 import { BrowserSession } from '../browser/browser-session.ts';
+import type { BlockReason, BrowserProcessControl, BrowserSessionOptions } from '../browser/session-control.ts';
 import { createLinuxBrowserControl } from '../browser/linux-browser-control.ts';
 import type { WorkspaceStage } from '../browser/local-browser-platform.ts';
 import type { Principal } from '../database/conversation-routes.ts';
 import { planTaskRecovery } from '../recovery/task-recovery.ts';
 import { observeMuse } from './muse-session.ts';
-import { bindMainChat, prepareMainChat, WorkspaceBlocked, type MainChat, type SendProblem, type UiStatus } from './main-chat.ts';
+import { bindMainChat, prepareMainChat, WorkspaceBlocked, type ChatPage, type MainChat, type SendProblem, type UiStatus } from './main-chat.ts';
 
 type RecoveryStore = Parameters<typeof planTaskRecovery>[0]['store'];
 export type ChatObserver = Pick<MainChat, 'read' | 'waitForChange'>;
@@ -15,6 +15,7 @@ export type ChatObserver = Pick<MainChat, 'read' | 'waitForChange'>;
 export interface ManagedChat {
   prepare(): Promise<MainChat>;
   recover?(store: RecoveryStore, principal: Principal, taskId: string): Promise<ChatObserver>;
+  recheckManualLogin?(signal: AbortSignal): Promise<'ready' | BlockReason>;
   disconnect(): Promise<void>;
 }
 
@@ -29,7 +30,16 @@ export function createManagedChat(binding: Readonly<AccountBinding>, alertOwner:
   const control = createLinuxBrowserControl({
     profileIds: [profileId], profileNames: new Map([[profileId, PROVISIONED_PROFILE_LABEL]]), reportStage,
   });
-  const session = new BrowserSession<Page>({ bindings: [binding], processControl: control, observeMuse, alertOwner });
+  return bindManagedChat(binding, control, observeMuse, alertOwner, reportSendProblem);
+}
+
+export function bindManagedChat(binding: Readonly<AccountBinding>, control: BrowserProcessControl<ChatPage> & {
+  start(): Promise<void>;
+  disconnect(): Promise<void>;
+}, observeMuse: BrowserSessionOptions<ChatPage>['observeMuse'], alertOwner: () => Promise<void>,
+  reportSendProblem?: (reason: SendProblem) => void): PreflightWorkspace {
+  const { profileId } = binding;
+  const session = new BrowserSession<ChatPage>({ bindings: [binding], processControl: control, observeMuse, alertOwner });
   let startup: Promise<void> | undefined;
   let prepareCheckedPage: (() => Promise<MainChat>) | undefined;
   function prepare(): Promise<MainChat>;
@@ -63,5 +73,15 @@ export function createManagedChat(binding: Readonly<AccountBinding>, alertOwner:
     const { read, waitForChange } = bindMainChat(session, plan.page, plan.isSameLoginEpoch);
     return { read, waitForChange };
   }
-  return { prepare, recover, disconnect: () => control.disconnect() };
+  async function recheckManualLogin(signal: AbortSignal): Promise<'ready' | BlockReason> {
+    if (!startup || signal.aborted) return 'manual-login-paused';
+    await startup;
+    const resumed = await session.resumeAfterManualLogin(profileId, { signal });
+    if (resumed.status === 'blocked') return resumed.reason;
+    if (signal.aborted) return 'manual-login-paused';
+    // Replace the preflight closure: it carries the login epoch that just ended.
+    prepareCheckedPage = bindMainChat(session, resumed.page, session.captureManualLoginGuard(profileId), reportSendProblem).prepare;
+    return 'ready';
+  }
+  return { prepare, recover, recheckManualLogin, disconnect: () => control.disconnect() };
 }

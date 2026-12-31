@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { openBridgeStore } from '../../../src/database/bridge-store.ts';
 import { submitPrompt } from '../../../src/features/messaging/prompt.ts';
+import { WorkspaceBlocked } from '../../../src/muse/main-chat.ts';
 import { owner, trustedAccess } from '../../database/fixtures.ts';
 
 test('identical history, ambiguous new turns and duplicate outgoing IDs never confirm the prompt', async () => {
@@ -25,30 +26,54 @@ test('identical history, ambiguous new turns and duplicate outgoing IDs never co
   }
 });
 
-test('only the prompt winner submits; lost confirmation remains uncertain without replay', async () => {
+for (const afterSend of [new Error('Lost confirmation'), new WorkspaceBlocked('muse-login-required', 'Logout after Send')]) {
+  test(`only the prompt winner submits; ${afterSend.message} remains uncertain without replay`, async () => {
+    using store = openBridgeStore(':memory:', trustedAccess());
+    const principal = owner('bot-a', { kind: 'main' });
+    store.saveRoute(principal, { conversationId: 'general', profileId: 'profile-a', title: 'General' });
+    const accepted = store.admitGeneral(principal, { conversationId: 'general', updateId: 1, messageId: 1, text: 'sample' });
+    assert.ok(accepted.decision === 'accepted');
+    const { task } = accepted;
+    const context = { principal, store, task, signal: { aborted: false } };
+    let attempts = 0;
+    const chat = {
+      baseline: { busy: false, messages: [] },
+      async waitForChange() {},
+      async submit() {
+        assert.equal(store.listTaskActions(principal, task.taskId)[0].status, 'claimed');
+        assert.ok(store.getTask(principal, task.taskId).checkpoint);
+        attempts++;
+      },
+      async read(): Promise<never> { throw afterSend; },
+    };
+    const muse = { async prepare() { return chat; }, async disconnect() {} };
+    await assert.rejects(submitPrompt(context, muse), afterSend instanceof WorkspaceBlocked ? /Logout after Send/ : /unknown/);
+    const latest = store.getTask(principal, task.taskId);
+    assert.equal(store.listTaskActions(principal, task.taskId)[0].status, 'uncertain');
+    assert.equal(await submitPrompt({ ...context, task: latest }, muse), undefined);
+    assert.equal(attempts, 1);
+    assert.equal(store.listMessages(principal, task.taskId).length, 0);
+  });
+}
+
+test('outgoing mapping and checkpoint roll back when the prompt receipt is rejected', () => {
   using store = openBridgeStore(':memory:', trustedAccess());
   const principal = owner('bot-a', { kind: 'main' });
   store.saveRoute(principal, { conversationId: 'general', profileId: 'profile-a', title: 'General' });
-  const accepted = store.admitGeneral(principal, { conversationId: 'general', updateId: 1, messageId: 1, text: 'sample' });
-  assert.ok(accepted.decision === 'accepted');
-  const { task } = accepted;
-  const context = { principal, store, task, signal: { aborted: false } };
-  let attempts = 0;
-  const chat = {
-    baseline: { busy: false, messages: [] },
-    async waitForChange() {},
-    async submit() {
-      assert.equal(store.listTaskActions(principal, task.taskId)[0].status, 'claimed');
-      assert.ok(store.getTask(principal, task.taskId).checkpoint);
-      attempts++;
-    },
-    async read(): Promise<never> { throw new Error('Lost confirmation'); },
-  };
-  const muse = { async prepare() { return chat; }, async disconnect() {} };
-  await assert.rejects(submitPrompt(context, muse), /unknown/);
-  const latest = store.getTask(principal, task.taskId);
-  assert.equal(store.listTaskActions(principal, task.taskId)[0].status, 'uncertain');
-  assert.equal(await submitPrompt({ ...context, task: latest }, muse), undefined);
-  assert.equal(attempts, 1);
-  assert.equal(store.listMessages(principal, task.taskId).length, 0);
+  const admitted = store.admitGeneral(principal, { conversationId: 'general', updateId: 1, messageId: 1, text: 'sample' });
+  assert.ok(admitted.decision === 'accepted');
+  const { taskId } = admitted.task;
+  const claim = store.claimAction(principal, { kind: 'prompt', taskId }, 'original-worker');
+  assert.ok(claim.won);
+  const receipt = { actionId: claim.action.actionId, outgoingId: 'out' };
+  const checkpoint = { expectedRevision: 0, checkpoint: '{"history":[],"outgoingId":"out","turn":"turn"}', problemCode: null };
+  assert.throws(() => store.confirmPrompt(principal, { ...receipt, claimToken: 'wrong-token' }, checkpoint), /conflicts/);
+  assert.deepEqual(store.listMessages(principal, taskId), []);
+  assert.equal(store.getTask(principal, taskId).checkpointRevision, 0);
+  assert.equal(store.getAction(principal, receipt.actionId).status, 'claimed');
+  store.confirmPrompt(principal, { ...receipt, claimToken: claim.claimToken }, checkpoint);
+  assert.equal(store.listMessages(principal, taskId)[0].museMessageId, 'out');
+  assert.equal(store.getTask(principal, taskId).checkpoint, checkpoint.checkpoint);
+  assert.equal(store.getTask(principal, taskId).status, 'running');
+  assert.equal(store.getAction(principal, receipt.actionId).evidence, 'out');
 });

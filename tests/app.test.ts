@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { AbortController } from 'abort-controller';
 import { runApp } from '../src/app.ts';
+import { BrowserSession } from '../src/browser/browser-session.ts';
 import { parseTelegramConfig } from '../src/config/telegram.ts';
 import { openBridgeStore } from '../src/database/bridge-store.ts';
 import { WorkspaceBlocked, type ChatMessage, type MainChat, type UiStatus } from '../src/muse/main-chat.ts';
@@ -358,6 +359,111 @@ for (const mode of ['restart', 'reconnect', 'binding-mismatch', 'question', 'def
       assert.deepEqual(store.getActiveQuestion(principal, taskId)?.options, ['choice']);
     }
   });
+}
+
+for (const interruption of ['logout', 'unknown-login', 'control-loss'] as const) {
+  test(`app holds a confirmed prompt after ${interruption} without replay or private diagnostics`,
+    { timeout: 5000 }, async () => {
+      const privateSentinel = 'synthetic-private-session-and-prompt';
+      const config = parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile');
+      using store = openBridgeStore(':memory:', config.access);
+      const stop = new AbortController();
+      const held = Promise.withResolvers<void>();
+      const update = incoming(1, privateSentinel);
+      const input = readGeneralText(synthetic.botId, update);
+      assert.ok(input);
+      const { principal } = input;
+      const { profileId } = config.binding;
+      const page = { page: {}, targetId: 'existing-target', profileId };
+      const request: ChatMessage = { id: 'out', turn: 'turn', role: 'user', text: input.text };
+      const sdk = {
+        async authenticate() { return 'authenticated' as const; },
+        async hasExactProfile(id: string) { return id === profileId; },
+        async openProfilePage() { return assert.fail('Unexpected new tab'); },
+      };
+      const notices: string[] = [];
+      const reports: string[] = [];
+      const confirmedActions: unknown[] = [];
+      const heldNotice = 'BridgeMuse: status belum pasti. Perlu pemeriksaan.';
+      let interrupted = false;
+      let submitted = 0;
+      let recoveries = 0;
+      let firstPoll = true;
+      assert.equal(await runApp(stop.signal, {
+        readConfig: () => config, openStore: () => store, report: line => reports.push(line),
+        workspace(binding, alertOwner) {
+          const session = new BrowserSession({ bindings: [binding], alertOwner, processControl: {
+            async observe() {
+              if (interrupted && interruption === 'control-loss') return { status: 'owned-disconnected' };
+              return { status: 'owned-connected', processId: 'existing-process', sdk, surface: { status: 'present', page },
+                occupancy: { windows: 1, pages: 1, startupPickerWindows: 0, peakWindows: 1, peakPages: 1, peakStartupPickerWindows: 0 } };
+            },
+            isCurrent: () => true,
+            async relaunchIfStillDead() { return assert.fail('Unexpected new browser process'); },
+          }, async observeMuse() {
+            if (!interrupted) return { login: 'logged-in', editorReady: true };
+            if (interruption === 'logout') return { login: 'logged-out' };
+            throw new Error(privateSentinel);
+          } });
+          async function checkPage() {
+            const checked = await session.recheckReadyPage(page);
+            if (checked.status === 'blocked') throw new WorkspaceBlocked(checked.reason, privateSentinel);
+            assert.equal(checked.page, page);
+          }
+          function prepare(): Promise<MainChat>;
+          function prepare(preflight: true): Promise<UiStatus>;
+          async function prepare(preflight = false): Promise<MainChat | UiStatus> {
+            assert.equal(preflight, false);
+            await checkPage();
+            return {
+              baseline: { messages: [], busy: false },
+              async submit(text) { assert.equal(text, request.text); submitted++; },
+              async read() { await checkPage(); return { messages: [request], busy: true }; },
+              async waitForChange() { interrupted = true; },
+            };
+          }
+          return {
+            prepare,
+            async recover() {
+              recoveries++;
+              await checkPage();
+              return assert.fail('Unexpected recovery while the interruption persists');
+            },
+            async disconnect() {},
+          };
+        },
+        transport: () => ({
+          async getMe() { return { id: Number(synthetic.botId), is_bot: true }; },
+          async getUpdates() {
+            if (firstPoll) { firstPoll = false; return [update, update]; }
+            await held.promise;
+            stop.abort();
+            return [];
+          },
+          async sendMessage(chatId, text) {
+            assert.equal(chatId, principal.chatId);
+            notices.push(text);
+            if (text === heldNotice) {
+              const route = store.findTelegramRoute(principal);
+              assert.ok(route);
+              const [task] = store.listActiveGeneralTasks(principal, route.conversationId);
+              assert.equal(task.problemCode, 'observation-held');
+              assert.deepEqual(store.listDeliveries(principal, task.taskId), []);
+              confirmedActions.push(...store.listTaskActions(principal, task.taskId).map(({ kind, status, attempt }) =>
+                [kind, status, attempt]));
+              held.resolve();
+            }
+            return { message_id: notices.length, chat: { id: Number(chatId), type: 'private' } };
+          },
+        }),
+      }), 0);
+      assert.equal(submitted, 1);
+      assert.deepEqual(confirmedActions, [['prompt', 'confirmed', 1]]);
+      assert.deepEqual(notices, interruption === 'logout' ? ['BridgeMuse: silakan login manual di profil 01.', heldNotice] : [heldNotice]);
+      assert.equal(recoveries, interruption === 'control-loss' ? 2 : 0);
+      assert.deepEqual(reports, interruption === 'unknown-login' ? [] : ['messaging: recovery held']);
+      assert.ok([...reports, ...notices].every(line => !line.includes(privateSentinel)));
+    });
 }
 
 test('ambiguous private configuration is rejected without including a secret in the exception', () => {

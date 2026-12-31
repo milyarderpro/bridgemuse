@@ -57,6 +57,11 @@ export class WorkspaceBlocked extends Error {
   }
 }
 
+/** A verified logout stopped this submission before Send was dispatched. */
+export class PromptNotDispatched extends WorkspaceBlocked {
+  constructor() { super('muse-login-required', 'Muse logged out before Send'); }
+}
+
 /** Runs entirely inside the managed page. Never navigate, clear a draft or guess a control. */
 export function inspectMainChat(operation: ReadOperation | WriteOperation | UiProbe, draft?: ChatInspection,
   scope: Window = window): ChatInspection {
@@ -87,6 +92,12 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   if (controls.some(control => labels(control).some(label => label && /^(log in|sign in|sign up)$/iu.test(label.trim())))) {
     return blocked('login-conflict');
   }
+  // Flight props can survive in-place logout. Require the same live Chats control before reading any transcript.
+  const chats = controls.filter(control => control.matches('button, [role="button"]') &&
+    labels(control).includes('Chats\nOpen chat and side chats'));
+  if (chats.length !== 1 || chats[0].closest('[inert], [aria-disabled="true"], :disabled, [data-message-id]')) {
+    return blocked('chats-unverified');
+  }
   const sends = operation.kind === 'read' ? controls.filter(control => control.getAttribute('aria-label') === 'Send') :
     allControls.filter(control => labels(control).some(label => label && /^send$/iu.test(label.trim())));
   if (sends.length > 1) return blocked('send-ambiguous');
@@ -95,12 +106,6 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   let root: Element | null = null;
   if (operation.kind !== 'read') {
     if (busy) return blocked('busy');
-    // Flight props survive in-place logout. Require the live Chats control observed in spike 005/nav.cjs.
-    const chats = controls.filter(control => control.matches('button, [role="button"]') &&
-      labels(control).includes('Chats\nOpen chat and side chats'));
-    if (chats.length !== 1 || chats[0].closest('[inert], [aria-disabled="true"], :disabled, [data-message-id]')) {
-      return blocked('chats-unverified');
-    }
     const composerSelector = 'div[data-hatch-composer-chrome][data-hatch-composer-variant]';
     const markedRoots = Array.from(document.querySelectorAll(composerSelector)).filter(visible);
     const markedRoot = editor.closest(composerSelector);
@@ -328,8 +333,20 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       reportSendProblem?.(reason);
       return new Error(`Send ${reason === 'page-evaluation' ? 'unconfirmed' : 'blocked'}: ${reason}`);
     }
+    async function recheckBeforeSend(hasInsertedDraft = false) {
+      try {
+        await recheckTarget(hasInsertedDraft);
+      } catch (error) {
+        if (error instanceof WorkspaceBlocked && error.reason === 'muse-login-required') {
+          if (hasInsertedDraft) reportSendProblem?.(error.reason);
+          throw new PromptNotDispatched();
+        }
+        if (!hasInsertedDraft) throw error;
+        throw sendFailure(error instanceof WorkspaceBlocked ? error.reason : 'workspace-unverified');
+      }
+    }
     async function submit(text: string, signal: Pick<AbortSignal, 'aborted'>) {
-      await recheckTarget();
+      await recheckBeforeSend();
       if (signal.aborted || !current() || attempted || !text.trim()) throw new Error('Editor changed');
       // Textareas normalize CR and CRLF; do not write text the editor cannot retain exactly.
       if (text.includes('\r')) throw new Error('Insert blocked: input-unavailable');
@@ -338,6 +355,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       const draft = await page.evaluateHandle(inspectMainChat, { kind: 'insert', baseline, text }).catch(() => {
         throw sendFailure('draft-unverified');
       });
+      let loggedOutBeforeSend = false;
       try {
         const inserted = await draft.evaluate(result => {
           if (typeof result === 'object' && 'root' in result) return 'ready';
@@ -346,11 +364,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         if (inserted !== 'ready') throw new Error(`Insert blocked: ${UI_STATUSES.includes(inserted) ? inserted : 'input-unavailable'}`);
         await delay(450);
         if (signal.aborted || !current()) throw sendFailure('workspace-changed');
-        try {
-          await recheckTarget(true);
-        } catch (error) {
-          throw sendFailure(error instanceof WorkspaceBlocked ? error.reason : 'workspace-unverified');
-        }
+        await recheckBeforeSend(true);
         if (signal.aborted || !current()) throw sendFailure('workspace-changed');
         let status: UiStatus;
         try {
@@ -359,8 +373,15 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
           throw sendFailure('page-evaluation');
         }
         if (status !== 'ready') throw sendFailure(UI_STATUSES.includes(status) ? status : 'send-unverified');
+      } catch (error) {
+        loggedOutBeforeSend = error instanceof PromptNotDispatched;
+        throw error;
       } finally {
-        await draft.dispose();
+        await draft.dispose().catch(error => {
+          // Handle disposal cannot turn a proven non-dispatch into an uncertain click.
+          if (!loggedOutBeforeSend) throw error;
+          reportSendProblem?.('draft-unverified');
+        });
       }
     }
     return { baseline, submit, read, waitForChange };

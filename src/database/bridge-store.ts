@@ -6,6 +6,7 @@ import { deliveryRecords } from './deliveries.ts';
 import { fileRecords } from './files.ts';
 import { messageRecords } from './messages.ts';
 import { migrate } from './migrations.ts';
+import { conflict, transaction } from './sqlite.ts';
 import { taskRecords } from './tasks.ts';
 
 /** Opens the local store in a private directory with the caller's current trusted authorization policy. */
@@ -24,16 +25,40 @@ export function openBridgeStore(path: string, access: AccountAccess) {
       database.close();
       isClosed = true;
     }
-    const tasks = taskRecords(database, routes);
-    const messages = messageRecords(database, tasks);
-    const files = fileRecords(database, tasks);
-    const deliveries = deliveryRecords(database, { ...tasks, ...files });
+    const taskStore = taskRecords(database, routes);
+    const { writeTaskCheckpoint, writeTaskOutcome, ...tasks } = taskStore;
+    const { writeMessage, ...messages } = messageRecords(database, taskStore);
+    const files = fileRecords(database, taskStore);
+    const deliveries = deliveryRecords(database, { ...taskStore, ...files });
     const records = { ...routes, ...tasks, ...messages, ...files, ...deliveries };
-    const actions = actionClaims(database, {
+    const { writeOutcome, ...actions } = actionClaims(database, {
       getRoute: routes.getRoute,
       getTask: tasks.getTask,
       getDelivery: deliveries.getDelivery,
     });
+
+    /** Commit the outgoing mapping and the winner's receipt as one authorized transition. */
+    function confirmPrompt(principal: Principal, receipt: { actionId: string; claimToken: string; outgoingId: string },
+      checkpoint: Parameters<typeof writeTaskCheckpoint>[2]) {
+      transaction(database, () => {
+        const action = actions.getAction(principal, receipt.actionId);
+        if (action.kind !== 'prompt' || action.status !== 'claimed') conflict();
+        const task = tasks.getTask(principal, action.taskId);
+        writeMessage(principal, { taskId: task.taskId, museMessageId: receipt.outgoingId, role: 'requester',
+          position: 0, version: 1, content: task.instruction });
+        writeTaskCheckpoint(principal, task.taskId, checkpoint);
+        writeOutcome(principal, action.actionId, receipt.claimToken, 'confirmed', receipt.outgoingId);
+      });
+    }
+
+    function cancelUnsentPrompt(principal: Principal, actionId: string, claimToken: string) {
+      transaction(database, () => {
+        const action = actions.getAction(principal, actionId);
+        if (action.kind !== 'prompt' || action.status !== 'claimed' || tasks.getTask(principal, action.taskId).status !== 'queued') conflict();
+        writeOutcome(principal, actionId, claimToken, 'failed', 'muse-logout-before-send');
+        writeTaskOutcome(principal, action.taskId, 'cancelled');
+      });
+    }
 
     /** Reads the authorized recovery state in one snapshot that ends before returning. */
     function readTaskRecoverySnapshot(principal: Principal, taskId: string) {
@@ -50,7 +75,7 @@ export function openBridgeStore(path: string, access: AccountAccess) {
       }
     }
 
-    return { ...records, ...actions, readTaskRecoverySnapshot, close, [Symbol.dispose]: close };
+    return { ...records, ...actions, readTaskRecoverySnapshot, confirmPrompt, cancelUnsentPrompt, close, [Symbol.dispose]: close };
   } catch (error) {
     database.close();
     throw error;

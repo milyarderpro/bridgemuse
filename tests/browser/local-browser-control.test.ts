@@ -469,6 +469,11 @@ test('F01 first open: manual login resumes pending preparation without navigatin
 
   state.museReady = true;
   readiness = { login: 'logged-in', editorReady: true };
+  assert.deepEqual(await session.resumeAfterManualLogin('profile-a', { signal: new AbortController().signal }), {
+    status: 'blocked', reason: 'surface-unsafe',
+  });
+  assert.deepEqual(state.windows, ['0x1', '0x2']);
+  assert.deepEqual(calls, ['launch', 'open:profile-a', 'navigate:page-a:about:blank', 'prepare']);
   assert.deepEqual(await session.resumeAfterManualLogin('profile-a'), {
     status: 'ready', page: { profileId: 'profile-a', targetId: 'work', page: 'page-a' },
   });

@@ -2,7 +2,7 @@ import type { MessageIdentity } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import { REPLY_PROVENANCE_HELD, type PromptContext } from './prompt.ts';
 import { mirrorReplies } from './replies.ts';
-import { deliverPart, retryDeadline, type DeliverText } from './text-delivery.ts';
+import { deliverStoredReply, retryDeadline, type DeliverText } from './text-delivery.ts';
 
 function isMessageIdentity(value: unknown): value is MessageIdentity {
   return !!value && typeof value === 'object' && 'id' in value && typeof value.id === 'string' && !!value.id.trim() &&
@@ -28,39 +28,53 @@ export async function recoverStoredDelivery(context: PromptContext, send: Delive
   const { store, principal, signal } = context;
   const { taskId } = context.task;
 
-  function findRetry() {
+  function readSavedReplies() {
     const { task, route, actions } = store.readTaskRecoverySnapshot(principal, taskId);
     if (task.status !== 'running' || route.navigation.kind !== 'main' ||
         !actions.some(action => action.kind === 'prompt' && action.status === 'confirmed') ||
         actions.some(action => action.status === 'claimed' || action.status === 'uncertain')) return;
 
-    const latest = new Map(store.listMessages(principal, taskId).map(message => [message.museMessageId, message.version]));
-    for (const action of actions) {
+    const latest = new Map(store.listMessages(principal, taskId).filter(message => message.role === 'muse')
+      .map(message => [message.museMessageId, message]));
+    const retries = actions.flatMap(action => {
       const due = retryDeadline(action);
-      if (due === undefined || !action.deliveryId) continue;
+      const resumed = action.kind === 'delivery' && action.status === 'confirmed' && action.attempt > 1;
+      if ((!resumed && due === undefined) || !action.deliveryId) return [];
       const delivery = store.getDelivery(principal, action.deliveryId);
-      if (delivery.source.kind !== 'message' || !delivery.telegramTextPart ||
-          latest.get(delivery.source.museMessageId) !== delivery.version) continue;
-      return { due, delivery, operation: delivery.telegramTextPart };
-    }
+      if (delivery.source.kind !== 'message' || !delivery.telegramTextPart) return [];
+      const message = latest.get(delivery.source.museMessageId);
+      if (message?.version !== delivery.version) return [];
+      return [{ due, position: message.position }];
+    });
+    return { latest, retries };
   }
 
-  const original = findRetry();
-  if (!original || signal.aborted) return false;
+  if (signal.aborted) return false;
+  const saved = readSavedReplies();
+  if (!saved?.retries.length) return false;
+  // A receipt can outlive the worker that was sending this reply and the verified replies after it.
+  const firstPosition = Math.min(...saved.retries.map(retry => retry.position));
+  const replies = [...saved.latest.values()].filter(message => message.position >= firstPosition);
   const timerSignal = signal instanceof AbortSignal ? signal : undefined;
-  while (!signal.aborted) {
-    const remaining = original.due - BigInt(Date.now());
-    if (remaining <= 0n) break;
-    // Node clamps oversized timeouts to 1ms. Sleep in bounded chunks instead.
-    const waitMs = Math.min(Number(remaining), 2_147_483_647);
-    await waitForRetry(waitMs, timerSignal);
+  let handled = false;
+  for (const reply of replies) {
+    const current = readSavedReplies();
+    if (!current || signal.aborted) return true;
+    if (current.latest.get(reply.museMessageId)?.version !== reply.version) return true;
+    for (const { due, position } of current.retries) {
+      if (due === undefined || position !== reply.position) continue;
+      handled = true;
+      while (!signal.aborted) {
+        const remaining = due - BigInt(Date.now());
+        if (remaining <= 0n) break;
+        // Node clamps oversized timeouts to 1ms. Sleep in bounded chunks instead.
+        await waitForRetry(Math.min(Number(remaining), 2_147_483_647), timerSignal);
+      }
+    }
+    if (signal.aborted || readSavedReplies()?.latest.get(reply.museMessageId)?.version !== reply.version) return true;
+    if (await deliverStoredReply(context, reply, send)) handled = true;
   }
-  if (signal.aborted) return true;
-  const current = findRetry();
-  if (current?.delivery.deliveryId === original.delivery.deliveryId) {
-    await deliverPart(context, current.delivery, current.operation, send);
-  }
-  return true;
+  return handled;
 }
 
 export async function recoverGeneralTask(context: PromptContext, muse: ManagedChat, send: DeliverText) {

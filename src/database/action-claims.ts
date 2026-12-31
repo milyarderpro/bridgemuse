@@ -236,12 +236,14 @@ export function actionClaims(
 
   /** Record the effect observed by the winner, using its one-attempt token. */
   function recordOutcome(principal: Principal, actionId: string, claimToken: string, outcome: Outcome, evidence?: string): void {
+    transaction(database, () => writeOutcome(principal, actionId, claimToken, outcome, evidence));
+  }
+
+  function writeOutcome(principal: Principal, actionId: string, claimToken: string, outcome: Outcome, evidence?: string): void {
     requireId(claimToken);
-    transaction(database, () => {
-      const { row, task } = authorizedAction(principal, actionId);
-      if (row.claim_token !== claimToken) conflict();
-      saveOutcome(row, readAction(row, task), outcome, evidence);
-    });
+    const { row, task } = authorizedAction(principal, actionId);
+    if (row.claim_token !== claimToken) conflict();
+    saveOutcome(row, readAction(row, task), outcome, evidence);
   }
 
   /** After the old executor is stopped, record external evidence against the observed attempt. */
@@ -255,5 +257,5 @@ export function actionClaims(
     });
   }
 
-  return { claimAction, retryDelivery, getAction, listTaskActions, recordOutcome, reconcileAction };
+  return { claimAction, retryDelivery, getAction, listTaskActions, recordOutcome, reconcileAction, writeOutcome };
 }

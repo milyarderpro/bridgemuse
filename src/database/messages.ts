@@ -44,24 +44,26 @@ export function messageRecords(database: DatabaseSync, tasks: ReturnType<typeof 
   const selectMessages = `SELECT messages.*, version, content FROM messages JOIN message_versions USING (task_id, muse_message_id)`;
 
   function saveMessage(principal: Principal, input: Message): Message {
+    return transaction(database, () => writeMessage(principal, input));
+  }
+
+  function writeMessage(principal: Principal, input: Message): Message {
     const { taskId, museMessageId, role, position, version, content } = input;
     requireId(museMessageId);
     requireInteger(position, 0);
     requireInteger(version, 1);
     if ((role !== 'requester' && role !== 'muse') || typeof content !== 'string') conflict();
-    return transaction(database, () => {
-      const task = tasks.getTask(principal, taskId);
-      database.prepare(`INSERT INTO messages (task_id, conversation_id, muse_message_id, role, position)
-        VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(taskId, task.conversationId, museMessageId, role, position);
-      const message = database.prepare('SELECT role, position FROM messages WHERE task_id = ? AND muse_message_id = ?')
-        .get(taskId, museMessageId);
-      if (message?.role !== role || message.position !== position) conflict();
-      database.prepare(`INSERT INTO message_versions VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(taskId, museMessageId, version, content);
-      const row = database.prepare(`${selectMessages} WHERE task_id = ? AND muse_message_id = ? AND version = ?`)
-        .get(taskId, museMessageId, version);
-      if (!row || row.content !== content) conflict();
-      return readMessage(row);
-    });
+    const task = tasks.getTask(principal, taskId);
+    database.prepare(`INSERT INTO messages (task_id, conversation_id, muse_message_id, role, position)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(taskId, task.conversationId, museMessageId, role, position);
+    const message = database.prepare('SELECT role, position FROM messages WHERE task_id = ? AND muse_message_id = ?')
+      .get(taskId, museMessageId);
+    if (message?.role !== role || message.position !== position) conflict();
+    database.prepare(`INSERT INTO message_versions VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(taskId, museMessageId, version, content);
+    const row = database.prepare(`${selectMessages} WHERE task_id = ? AND muse_message_id = ? AND version = ?`)
+      .get(taskId, museMessageId, version);
+    if (!row || row.content !== content) conflict();
+    return readMessage(row);
   }
 
   function listMessages(principal: Principal, taskId: string): Message[] {
@@ -116,5 +118,5 @@ export function messageRecords(database: DatabaseSync, tasks: ReturnType<typeof 
     });
   }
 
-  return { saveMessage, listMessages, activateQuestion, getActiveQuestion };
+  return { saveMessage, writeMessage, listMessages, activateQuestion, getActiveQuestion };
 }

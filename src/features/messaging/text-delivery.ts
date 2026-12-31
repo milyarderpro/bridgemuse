@@ -139,18 +139,24 @@ export async function deliverStoredReply(context: PromptContext, message: SavedM
   const parts = splitText(message.content);
   if (!parts.length || parts.some(part => !part.trim())) throw new Error('Text part cannot be delivered');
   const tail = prior.get(prior.size - 1);
+  const currentTail = [...current.values()].filter(delivery => delivery.status === 'confirmed' &&
+    delivery.telegramTextPart?.kind === 'send').sort((a, b) => b.part - a.part)[0];
+  const confirmedTailId = currentTail && positiveMessageId(actions.get(currentTail.deliveryId)?.evidence ?? null);
+  if (currentTail && !confirmedTailId) throw new Error('Current message mapping unverified');
+  const appendAfter = tail?.id ?? confirmedTailId;
   if ([...prior.keys()].some(part => part >= prior.size)) throw new Error('Earlier message mapping has gaps');
-  if (tail && parts.length > prior.size && parts.slice(prior.size).some((_, index) =>
-    current.get(prior.size + index)?.status !== 'confirmed')) assertAppendOrder(context, message, tail.id);
+  if (appendAfter && parts.slice(prior.size).some((_, index) => current.get(prior.size + index)?.status !== 'confirmed')) {
+    assertAppendOrder(context, message, appendAfter);
+  }
   // Remove from the end so a partial deletion still leaves a contiguous confirmed prefix.
   const removedParts = [...prior.keys()].filter(part => part >= parts.length).sort((a, b) => b - a);
+  let delivered = false;
   for (const part of [...parts.keys(), ...removedParts]) {
-    if (signal.aborted) return;
+    if (signal.aborted) return delivered;
     const previous = prior.get(part);
     const text = parts[part];
     if (previous?.text === text) continue;
     const existing = current.get(part);
-    if (existing?.status === 'confirmed') continue;
     const operation = planPart(text, previous?.id);
     if (existing && !existing.telegramTextPart && (part !== 0 || parts.length !== 1 || operation.kind !== 'send')) {
       throw new Error('Legacy delivery mapping unverified');
@@ -161,8 +167,11 @@ export async function deliverStoredReply(context: PromptContext, message: SavedM
     if (delivery.telegramTextPart && JSON.stringify(delivery.telegramTextPart) !== JSON.stringify(operation)) {
       throw new Error('Stored text operation changed');
     }
+    if (delivery.status === 'confirmed') continue;
     await deliverPart(context, delivery, operation, send);
+    delivered = true;
   }
+  return delivered;
 }
 
 function planPart(text: string | undefined, messageId: string | undefined): TelegramTextPart {

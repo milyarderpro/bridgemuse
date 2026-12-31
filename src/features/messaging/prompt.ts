@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { TelegramPrincipal } from '../../database/conversation-routes.ts';
 import type { Task } from '../../database/tasks.ts';
-import type { ChatSnapshot, MessageIdentity } from '../../muse/main-chat.ts';
+import { PromptNotDispatched, WorkspaceBlocked, type ChatSnapshot, type MessageIdentity } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { BridgeStore } from './general.ts';
 
@@ -50,6 +50,15 @@ export async function submitPrompt(context: PromptContext, muse: ManagedChat) {
   const { action, claimToken } = claim;
   try {
     await chat.submit(instruction, signal);
+  } catch (error) {
+    if (error instanceof PromptNotDispatched) {
+      store.cancelUnsentPrompt(principal, action.actionId, claimToken);
+      throw error;
+    }
+    store.recordOutcome(principal, action.actionId, claimToken, 'uncertain');
+    throw new Error('Prompt outcome unknown');
+  }
+  try {
     for (let attempt = 0; attempt < 30 && !signal.aborted; attempt++) {
       const snapshot = await chat.read(history);
       const [outgoing, ...following] = appendedMessages(baseline, snapshot);
@@ -59,17 +68,16 @@ export async function submitPrompt(context: PromptContext, muse: ManagedChat) {
       }
       if (outgoing.role !== 'user' || !('text' in outgoing) || outgoing.text !== instruction ||
           priorTurns.has(outgoing.turn) || following.some(row => row.role !== 'assistant')) break;
-      store.saveMessage(principal, { taskId, museMessageId: outgoing.id, role: 'requester', position: 0,
-        version: 1, content: instruction });
-      store.recordTaskCheckpoint(principal, taskId, { expectedRevision: prepared.checkpointRevision,
+      store.confirmPrompt(principal, { actionId: action.actionId, claimToken, outgoingId: outgoing.id }, {
+        expectedRevision: prepared.checkpointRevision,
         checkpoint: JSON.stringify({ history, outgoingId: outgoing.id, turn: outgoing.turn }),
         problemCode: hasUnlinkedReply(priorTurns, outgoing.turn, following) ? REPLY_PROVENANCE_HELD : null });
-      store.recordOutcome(principal, action.actionId, claimToken, 'confirmed', outgoing.id);
       return { chat, baseline, snapshot, outgoing };
     }
-  } catch {
+  } catch (error) {
     // Neither a control error nor a lost click response rules out acceptance.
     store.recordOutcome(principal, action.actionId, claimToken, 'uncertain');
+    if (error instanceof WorkspaceBlocked && error.reason === 'muse-login-required') throw error;
     throw new Error('Prompt outcome unknown');
   }
   store.recordOutcome(principal, action.actionId, claimToken, 'uncertain');

@@ -269,10 +269,45 @@ test('manual pause discards an in-flight Muse check and leaves the other profile
   surfaces.delete(page.profileId);
   assert.deepEqual(await session.resumeAfterManualLogin(page.profileId), { status: 'blocked', reason: 'surface-unsafe' });
   state.process = { status: 'owned-dead', processId: 'generation-1', directory: 'free' };
-  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'control-unavailable' });
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'manual-login-paused' });
   assert.equal(calls.filter(call => call === 'open:profile-a').length, 1);
   assert.ok(!calls.some(call => call.startsWith('relaunch:')));
   assert.deepEqual(alerts, []);
+});
+
+test('manual login recheck stays pinned to the logout workspace and cannot publish a cancelled proof', async () => {
+  const { session, state, readiness, surfaces, alerts } = fixture();
+  assert.equal((await session.ensureReady(page.profileId)).status, 'ready');
+  const wasActive = session.captureManualLoginGuard(page.profileId);
+  readiness.set(page.profileId, { login: 'logged-out' });
+  assert.deepEqual(await session.recheckReadyPage(page), { status: 'blocked', reason: 'muse-login-required' });
+  assert.deepEqual(await session.resumeAfterManualLogin(page.profileId), { status: 'blocked', reason: 'muse-login-required' });
+  assert.equal(wasActive(), false);
+  assert.equal(alerts.length, 1);
+
+  readiness.set(page.profileId, { login: 'logged-in', editorReady: true });
+  state.process = { status: 'foreign' };
+  assert.deepEqual(await session.resumeAfterManualLogin(page.profileId), { status: 'blocked', reason: 'foreign-process' });
+  state.process = { status: 'owned-connected', processId: 'different-generation' };
+  assert.deepEqual(await session.resumeAfterManualLogin(page.profileId), { status: 'blocked', reason: 'surface-unsafe' });
+  state.process = { status: 'owned-connected', processId: 'generation-1' };
+  surfaces.set(page.profileId, { status: 'present', page: { ...page, targetId: 'another-tab' } });
+  assert.deepEqual(await session.resumeAfterManualLogin(page.profileId), { status: 'blocked', reason: 'surface-unsafe' });
+  surfaces.set(page.profileId, { status: 'present', page });
+
+  const probing = Promise.withResolvers<void>();
+  const finishProbe = Promise.withResolvers<void>();
+  state.afterMuseSnapshot = async () => {
+    probing.resolve();
+    await finishProbe.promise;
+  };
+  const stop = new AbortController();
+  const resuming = session.resumeAfterManualLogin(page.profileId, { signal: stop.signal });
+  await probing.promise;
+  stop.abort();
+  finishProbe.resolve();
+  assert.deepEqual(await resuming, { status: 'blocked', reason: 'manual-login-paused' });
+  assert.deepEqual(await session.ensureReady(page.profileId), { status: 'blocked', reason: 'manual-login-paused' });
 });
 
 test('a reconnected workspace must prove current Muse readiness before it is reused', async () => {

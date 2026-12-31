@@ -1,5 +1,6 @@
-import type { AccountAccess } from '../../config/account-access.ts';
+import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
+import type { AccountAccess } from '../../config/account-access.ts';
 import type { TelegramPrincipal } from '../../database/conversation-routes.ts';
 import { BusyChat, WorkspaceBlocked } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
@@ -12,6 +13,18 @@ import { recoverGeneralTask, recoverStoredDelivery } from './recover.ts';
 
 const BUSY = 'Muse masih sibuk. Pesan ini belum dikirim. Silakan kirim lagi nanti.';
 const HELD = 'BridgeMuse: status belum pasti. Perlu pemeriksaan.';
+const UNSENT = 'BridgeMuse: pesan belum dikirim. Periksa sesi dan editor Muse.';
+const RESUMED_UNSENT = 'BridgeMuse: sesi Muse siap. Pesan ini belum dikirim; silakan kirim ulang.';
+const MANUAL_LOGIN_WINDOW_MS = 120_000;
+const MANUAL_LOGIN_RECHECK_MS = 2_000;
+
+function needsManualLogin(error: unknown) {
+  return error instanceof WorkspaceBlocked && error.reason === 'muse-login-required';
+}
+
+function needsReconnect(error: unknown) {
+  return error instanceof WorkspaceBlocked && (error.reason === 'control-disconnected' || error.reason === 'control-unavailable');
+}
 
 export function createMessaging(options: {
   store: BridgeStore;
@@ -19,28 +32,73 @@ export function createMessaging(options: {
   muse: ManagedChat;
   send: DeliverText;
   notify(text: string): Promise<void>;
-  signal: PromptContext['signal'];
+  signal: AbortSignal;
   report(code: string): void;
 }) {
   const { store, access, muse, signal, notify, report } = options;
   const workers = new Set<Promise<void>>();
+  let manualLogin: { original?: PromptContext; checking: boolean } | undefined;
 
   function startWorker(work: Promise<void>) {
     const worker = work.catch(() => report('messaging: operation held')).finally(() => workers.delete(worker));
     workers.add(worker);
   }
 
-  async function recover(context: PromptContext) {
+  async function waitForManualLogin(once: boolean): Promise<boolean> {
+    if (!muse.recheckManualLogin || signal.aborted) return false;
+    const recheck = AbortSignal.any([signal, AbortSignal.timeout(MANUAL_LOGIN_WINDOW_MS)]);
+    const stopped = Promise.withResolvers<false>();
+    using listener = addAbortListener(recheck, () => stopped.resolve(false));
+    async function check() {
+      while (!recheck.aborted) {
+        const status = await muse.recheckManualLogin?.(recheck);
+        if (status === 'ready') return !recheck.aborted;
+        if (once || (status !== 'muse-login-required' && status !== 'editor-not-ready')) return false;
+        await delay(MANUAL_LOGIN_RECHECK_MS, undefined, { signal: recheck });
+      }
+      return false;
+    }
+    // An in-flight read may finish after expiry, but the session cannot publish its cancelled proof.
+    return Promise.race([check(), stopped.promise]).catch(() => false);
+  }
+
+  async function resumeManualLogin(original?: PromptContext, once = false): Promise<boolean> {
+    const pending = manualLogin ??= { original, checking: false };
+    if (pending.checking) return false;
+    pending.checking = true;
     try {
-      await recoverGeneralTask(context, muse, options.send);
-    } catch (error) {
-      if (!signal.aborted && error instanceof WorkspaceBlocked &&
-          (error.reason === 'control-disconnected' || error.reason === 'control-unavailable')) {
-        await delay(1_000);
+      const ready = await waitForManualLogin(once);
+      if (ready) manualLogin = undefined;
+      return ready;
+    } finally {
+      pending.checking = false;
+    }
+  }
+
+  async function recover(context: PromptContext, loginRequired = false) {
+    let canReconnect = true;
+    let canWaitForLogin = true;
+    while (!signal.aborted) {
+      if (loginRequired) {
+        if (!await resumeManualLogin(context)) throw new Error('Manual login held');
+        canWaitForLogin = false;
+        loginRequired = false;
+      }
+      try {
         await recoverGeneralTask(context, muse, options.send);
         return;
+      } catch (error) {
+        if (needsManualLogin(error)) {
+          if (canWaitForLogin) {
+            loginRequired = true;
+            continue;
+          }
+          manualLogin ??= { original: context, checking: false };
+        }
+        if (!canReconnect || !needsReconnect(error) || signal.aborted) throw error;
+        canReconnect = false;
+        await delay(1_000, undefined, { signal });
       }
-      throw error;
     }
   }
 
@@ -71,14 +129,16 @@ export function createMessaging(options: {
     } catch (error) {
       const snapshot = store.readTaskRecoverySnapshot(principal, task.taskId);
       const attempted = snapshot.actions.some(action => action.kind === 'prompt');
+      const loginRequired = needsManualLogin(error);
+      const confirmed = snapshot.actions.some(action => action.kind === 'prompt' && action.status === 'confirmed');
+      const cancelled = snapshot.task.status === 'cancelled';
+      if (loginRequired && !confirmed) await resumeManualLogin();
       if (!attempted) {
         store.finishTask(principal, task.taskId, 'cancelled');
-      } else {
-        if (!signal.aborted && error instanceof WorkspaceBlocked &&
-            (error.reason === 'control-disconnected' || error.reason === 'control-unavailable') &&
-            snapshot.actions.some(action => action.kind === 'prompt' && action.status === 'confirmed')) {
+      } else if (!cancelled) {
+        if (!signal.aborted && confirmed && (loginRequired || needsReconnect(error))) {
           try {
-            await recover(context);
+            await recover(context, loginRequired);
             return;
           } catch {
             report('messaging: recovery held');
@@ -94,13 +154,34 @@ export function createMessaging(options: {
       }
       if (signal.aborted) return;
       if (error instanceof BusyChat && !attempted) return notify(BUSY);
-      await notify(attempted ? HELD :
-        'BridgeMuse: pesan belum dikirim. Periksa sesi dan editor Muse.');
+      await notify(attempted && !cancelled ? HELD : UNSENT);
     }
   }
 
+  async function recheckOnOwnerMessage(original?: PromptContext) {
+    const ready = await resumeManualLogin(original, true);
+    if (signal.aborted) return;
+    if (!ready) return notify(HELD);
+    if (original) {
+      // Report the discarded update independently: a notice failure must not block original recovery.
+      await notify(RESUMED_UNSENT).catch(() => report('messaging: notice unavailable'));
+      try {
+        await recoverGeneralTask(original, muse, options.send);
+      } catch (error) {
+        if (needsManualLogin(error)) manualLogin ??= { original, checking: false };
+        hold(original);
+        if (!signal.aborted) await notify(HELD);
+      }
+    } else await notify(RESUMED_UNSENT);
+  }
+
   async function receive(input: GeneralText) {
-    const result = admitGeneralText(store, access, input);
+    const pending = manualLogin;
+    const result = admitGeneralText(store, access, input, !!pending);
+    if (pending && result?.decision === 'held' && !pending.checking) {
+      startWorker(recheckOnOwnerMessage(pending.original));
+      return;
+    }
     if (result?.decision === 'held') return notify(HELD);
     if (result?.decision === 'busy') return notify(BUSY);
     if (result?.decision !== 'accepted') return;

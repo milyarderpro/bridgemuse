@@ -18,6 +18,123 @@ const outgoing: ChatMessage = { id: 'out', turn: 'turn', role: 'user', text: see
 const answer: ChatMessage = { id: 'answer', turn: 'turn', role: 'assistant', text: `${'a'.repeat(4096)}tail` };
 const unlinked: MessageIdentity = { id: 'unlinked', turn: 'unlinked', role: 'assistant' };
 
+for (const restart of [false, true]) {
+  test(`stored retry continues later saved replies in order (restart: ${restart})`, async t => {
+    const directory = mkdtempSync(join(tmpdir(), 'bridge-recovery-'));
+    t.after(() => rmSync(directory, { recursive: true }));
+    const path = join(directory, 'bridge.sqlite');
+    const first = { ...answer, text: 'First reply' };
+    const correction = { ...first, text: 'Corrected first reply' };
+    const later = { ...answer, id: 'later', text: 'Later reply' };
+    const controller = new AbortController();
+    const calls: string[] = [];
+    let taskId: string;
+    const muse = {
+      async prepare() {
+        return { baseline: { messages: [], busy: false }, async submit() {},
+          async read() { return { messages: [outgoing, first, later], busy: true }; }, async waitForChange() {} };
+      },
+      async recover(): Promise<never> { return assert.fail('Stored delivery must not read Muse'); },
+      async disconnect() {},
+    };
+    {
+      using store = openBridgeStore(path, trustedAccess());
+      store.saveRoute(principal, { conversationId: 'main', profileId: 'profile-a', title: 'General' });
+      const admitted = store.admitGeneral(principal, seed);
+      assert.ok(admitted.decision === 'accepted');
+      const { task } = admitted;
+      taskId = task.taskId;
+      const context = { store, principal, task, signal: controller.signal };
+      const accepted = await submitPrompt(context, muse);
+      assert.ok(accepted);
+      let reads = 0;
+      await assert.rejects(mirrorReplies(context, { ...accepted, chat: {
+        async read() { return { messages: [outgoing, correction, later], busy: true }; },
+        async waitForChange() { if (++reads === 2) throw new Error('Observation interrupted'); },
+      } }, async (_, text) => {
+        calls.push(text);
+        if (text === first.text) return '10';
+        throw new TelegramRateLimited(1);
+      }), /Observation interrupted/);
+      assert.deepEqual(calls, [first.text, later.text, correction.text]);
+      const failed = store.listTaskActions(principal, taskId).filter(action => action.status === 'failed');
+      assert.equal(failed.length, 2);
+      t.mock.timers.enable({ apis: ['Date'], now: Math.max(...failed.map(action => Number(action.evidence?.split('.')[1]))) });
+      await recoverGeneralTask(context, muse, async (destination, text, change) => {
+        assert.deepEqual(destination, task.destination);
+        calls.push(text);
+        if (text === correction.text) {
+          assert.deepEqual(change, { kind: 'edit', messageId: '10' });
+          if (restart) controller.abort();
+          return '10';
+        }
+        assert.equal(change, undefined);
+        return '11';
+      });
+    }
+    using store = openBridgeStore(path, trustedAccess());
+    const task = store.getTask(principal, taskId);
+    if (restart) {
+      assert.deepEqual(calls, [first.text, later.text, correction.text, correction.text]);
+      await recoverGeneralTask({ store, principal, task, signal: { aborted: false } }, muse, async (destination, text, change) => {
+        assert.deepEqual(destination, task.destination);
+        assert.equal(change, undefined);
+        calls.push(text);
+        return '11';
+      });
+    }
+    assert.deepEqual(calls, [first.text, later.text, correction.text, correction.text, later.text]);
+    assert.deepEqual(store.listTaskActions(principal, taskId).filter(action => action.attempt === 2)
+      .map(action => [action.status, action.evidence]), [['confirmed', '11'], ['confirmed', '10']]);
+  });
+}
+
+for (const interrupted of [false, true]) {
+  test(`multipart retry continues saved suffix without resending its prefix (interrupted: ${interrupted})`, async t => {
+    using store = openBridgeStore(':memory:', trustedAccess());
+    store.saveRoute(principal, { conversationId: 'main', profileId: 'profile-a', title: 'General' });
+    const admitted = store.admitGeneral(principal, seed);
+    assert.ok(admitted.decision === 'accepted');
+    const { task } = admitted;
+    const controller = new AbortController();
+    const context = { store, principal, task, signal: controller.signal };
+    await submitPrompt(context, {
+      async prepare() { return { baseline: { busy: false, messages: [] }, async submit() {},
+        async read() { return { busy: false, messages: [outgoing] }; }, async waitForChange() {} }; },
+      async disconnect() {},
+    });
+    const prefix = 'a'.repeat(4096);
+    const middle = 'b'.repeat(4096);
+    const attempts: string[] = [];
+    await assert.rejects(mirrorMessage(context, { ...answer, text: prefix + middle + 'tail' }, 1, async (_, text) => {
+      attempts.push(text);
+      if (text === prefix) return '10';
+      throw new TelegramRateLimited(1);
+    }), /retry pending/);
+    const failed = store.listTaskActions(principal, task.taskId).find(action => action.status === 'failed');
+    assert.ok(failed);
+    t.mock.timers.enable({ apis: ['Date'], now: Number(failed.evidence?.split('.')[1]) });
+    assert.equal(await recoverStoredDelivery(context, async (destination, text) => {
+      assert.deepEqual(destination, task.destination);
+      attempts.push(text);
+      if (interrupted) controller.abort();
+      return text === middle ? '11' : '12';
+    }), true);
+    if (interrupted) {
+      assert.deepEqual(attempts, [prefix, middle, middle]);
+      assert.equal(await recoverStoredDelivery({ ...context, signal: { aborted: false } }, async (destination, text) => {
+        assert.deepEqual(destination, task.destination);
+        attempts.push(text);
+        return '12';
+      }), true);
+    }
+    assert.deepEqual(attempts, [prefix, middle, middle, 'tail']);
+    assert.equal(await recoverStoredDelivery({ ...context, signal: { aborted: false } }, async () => {
+      return assert.fail('Confirmed parts cannot be replayed');
+    }), false);
+  });
+}
+
 for (const mode of ['definite', 'superseded', 'ambiguous', 'question', 'foreign', 'held-retry'] as const) {
   test(`restart holds or resumes only the original General turn: ${mode}`, async t => {
     const directory = mkdtempSync(join(tmpdir(), 'bridge-recovery-'));

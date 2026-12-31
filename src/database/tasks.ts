@@ -137,7 +137,7 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
   /** A null task is a durable rejection, never a queue entry. Only the inserter can start work. */
   function admitGeneral(principal: TelegramPrincipal, input: {
     conversationId: string; updateId: number; messageId: number; text: string;
-  }): { decision: 'busy' | 'held' | 'duplicate' } | { decision: 'accepted'; task: Task } {
+  }, holdForLogin = false): { decision: 'busy' | 'held' | 'duplicate' } | { decision: 'accepted'; task: Task } {
     const { conversationId, updateId, messageId } = input;
     requireInteger(updateId, 1);
     requireInteger(messageId, 1);
@@ -152,53 +152,59 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
       const request: TaskInput = { taskId, conversationId, requestId: `message:${messageId}`,
         instruction: input.text, inputCount: 0, mode: 'manual' };
       validateTask(principal, request);
-      const task = active ? undefined : insertTask(principal, request);
+      const task = active || holdForLogin ? undefined : insertTask(principal, request);
       if (task && task.taskId !== taskId) conflict();
       database.prepare(`INSERT INTO telegram_updates (bot_id, update_id, conversation_id, message_id, task_id)
         VALUES (?, ?, ?, ?, ?)`).run(principal.botId, updateId, conversationId, messageId, task?.taskId ?? null);
-      if (!task) return { decision: active?.problem_code ? 'held' : 'busy' };
+      if (!task) return { decision: holdForLogin || active?.problem_code ? 'held' : 'busy' };
       return { decision: 'accepted', task };
     });
   }
 
   /** Record a terminal outcome only after it is supported by the Muse observation. */
   function finishTask(principal: Principal, taskId: string, outcome: 'completed' | 'failed' | 'cancelled'): Task {
+    return transaction(database, () => writeTaskOutcome(principal, taskId, outcome));
+  }
+
+  function writeTaskOutcome(principal: Principal, taskId: string, outcome: 'completed' | 'failed' | 'cancelled'): Task {
     if (outcome !== 'completed' && outcome !== 'failed' && outcome !== 'cancelled') conflict();
-    return transaction(database, () => {
-      const task = getTask(principal, taskId);
-      if (task.status === outcome) return task;
-      if (task.status !== 'running' && task.status !== 'queued' && task.status !== 'waiting-input') conflict();
-      if (outcome === 'completed') {
-        if (task.status !== 'running') conflict();
-        const result = database.prepare(`SELECT 1 FROM messages WHERE task_id = ? AND role = 'muse'
-          UNION ALL SELECT 1 FROM files WHERE task_id = ? AND direction = 'output' AND state = 'stored' LIMIT 1`).get(taskId, taskId);
-        const incomplete = database.prepare("SELECT 1 FROM files WHERE task_id = ? AND direction = 'output' AND state <> 'stored'").get(taskId);
-        if (!result || incomplete) conflict();
-      }
-      const unresolved = database.prepare(`SELECT 1 FROM action_claims
-        WHERE task_id = ? AND kind <> 'delivery' AND status IN ('claimed', 'uncertain')`).get(taskId);
-      if (unresolved) conflict();
-      if (task.status === 'waiting-input') database.prepare('UPDATE questions SET consumed = 1 WHERE task_id = ? AND consumed = 0').run(taskId);
-      database.prepare('UPDATE tasks SET status = ? WHERE task_id = ?').run(outcome, taskId);
-      return getTask(principal, taskId);
-    });
+    const task = getTask(principal, taskId);
+    if (task.status === outcome) return task;
+    if (task.status !== 'running' && task.status !== 'queued' && task.status !== 'waiting-input') conflict();
+    if (outcome === 'completed') {
+      if (task.status !== 'running') conflict();
+      const result = database.prepare(`SELECT 1 FROM messages WHERE task_id = ? AND role = 'muse'
+        UNION ALL SELECT 1 FROM files WHERE task_id = ? AND direction = 'output' AND state = 'stored' LIMIT 1`).get(taskId, taskId);
+      const incomplete = database.prepare("SELECT 1 FROM files WHERE task_id = ? AND direction = 'output' AND state <> 'stored'").get(taskId);
+      if (!result || incomplete) conflict();
+    }
+    const unresolved = database.prepare(`SELECT 1 FROM action_claims
+      WHERE task_id = ? AND kind <> 'delivery' AND status IN ('claimed', 'uncertain')`).get(taskId);
+    if (unresolved) conflict();
+    if (task.status === 'waiting-input') database.prepare('UPDATE questions SET consumed = 1 WHERE task_id = ? AND consumed = 0').run(taskId);
+    database.prepare('UPDATE tasks SET status = ? WHERE task_id = ?').run(outcome, taskId);
+    return getTask(principal, taskId);
   }
 
   /** Save recovery state only if it has not changed since the caller last read it. */
   function recordTaskCheckpoint(principal: Principal, taskId: string,
     update: Pick<Task, 'checkpoint' | 'problemCode'> & { expectedRevision: number }): Task {
+    return transaction(database, () => writeTaskCheckpoint(principal, taskId, update));
+  }
+
+  function writeTaskCheckpoint(principal: Principal, taskId: string,
+    update: Pick<Task, 'checkpoint' | 'problemCode'> & { expectedRevision: number }): Task {
     requireInteger(update.expectedRevision, 0);
     if (update.checkpoint !== null) requireId(update.checkpoint);
     if (update.problemCode !== null) requireId(update.problemCode);
-    return transaction(database, () => {
-      const task = getTask(principal, taskId);
-      if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') conflict();
-      const updated = database.prepare(`UPDATE tasks SET checkpoint = ?, problem_code = ?, checkpoint_revision = checkpoint_revision + 1
-        WHERE task_id = ? AND checkpoint_revision = ?`).run(update.checkpoint, update.problemCode, taskId, update.expectedRevision);
-      if (updated.changes !== 1) conflict();
-      return getTask(principal, taskId);
-    });
+    const task = getTask(principal, taskId);
+    if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') conflict();
+    const updated = database.prepare(`UPDATE tasks SET checkpoint = ?, problem_code = ?, checkpoint_revision = checkpoint_revision + 1
+      WHERE task_id = ? AND checkpoint_revision = ?`).run(update.checkpoint, update.problemCode, taskId, update.expectedRevision);
+    if (updated.changes !== 1) conflict();
+    return getTask(principal, taskId);
   }
 
-  return { admitGeneral, enqueueTask, getTask, listTasks, listQueue, listActiveGeneralTasks, finishTask, recordTaskCheckpoint };
+  return { admitGeneral, enqueueTask, getTask, listTasks, listQueue, listActiveGeneralTasks, finishTask, recordTaskCheckpoint,
+    writeTaskCheckpoint, writeTaskOutcome };
 }
