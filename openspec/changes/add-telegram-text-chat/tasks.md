@@ -8,7 +8,7 @@
 - [x] 1.4 Gunakan `BrowserSession` dan perluas adaptor Muse untuk memeriksa profil `01`, login, draf, editor dan main, mencatat baseline lalu mengirim sekali setelah klaim. Uji kontrol ambigu, draf, login tidak pasti dan konfirmasi hilang tanpa klik atau replay yang tidak sah.
 - [x] 1.5 Cocokkan pesan keluar, giliran serta balasan baru, simpan versi dan kirim ke General lewat klaim pengiriman. Uji lintas modul dengan riwayat lama, progres, hasil dan elemen nonpesan; pastikan hanya pesan Muse baru sampai sekali dan berurutan.
 - [x] 1.6 Periksa diff untuk duplikasi aturan akses, rute dan klaim; jalankan regresi pemakai bersama termasuk CLI, config, browser dan database. Minta review independen untuk akses, salah tujuan dan efek ganda; selesaikan temuan berisiko sebelum uji nyata.
-- [ ] 1.7 Dokumentasikan cara memulai dan menghentikan bot uji tanpa rahasia. Hanya Devo dengan izin eksplisit di nonproduksi: buktikan satu pesan Owner diterima Muse dan jawaban baru kembali tepat sekali ke General. Catat bukti dan batas VS1 di `docs/CONTEXT.md`; tanpa bukti biarkan belum lulus.
+- [x] 1.7 Dokumentasikan cara memulai dan menghentikan bot uji tanpa rahasia. Hanya Devo dengan izin eksplisit di nonproduksi: buktikan satu pesan Owner diterima Muse dan jawaban baru kembali tepat sekali ke General. Catat bukti dan batas VS1 di `docs/CONTEXT.md`; tanpa bukti biarkan belum lulus.
 
 ## 2. VS2 — Percakapan berlanjut
 
