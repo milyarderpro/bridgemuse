@@ -21,7 +21,7 @@ function incoming(id: number, text = 'Tolong buatkan ringkasan singkat.') {
     chat: { id: 456, type: 'private', first_name: 'Owner' }, text } } as const;
 }
 
-test('entry keeps polling while one claimed turn mirrors progress and result to General in order',
+test('entry keeps polling and mirrors General replies in order without typing on generic busy',
   { timeout: 5000 }, async () => {
     const stop = new AbortController();
     const config = parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile');
@@ -53,7 +53,8 @@ test('entry keeps polling while one claimed turn mirrors progress and result to 
         assert.deepEqual(prefix, history);
         assert.deepEqual(confirmed, reads === 0 ? undefined : { id: 'out', turn: 'new', role: 'user' });
         reads++;
-        const messages = [...history, outgoing, late, progress];
+        const messages = [...history, outgoing, late];
+        if (reads >= 2) messages.push(progress);
         if (reads >= 3) messages.push(answer);
         return { messages, busy: true };
       },
@@ -94,6 +95,10 @@ test('entry keeps polling while one claimed turn mirrors progress and result to 
           }
           await done.promise;
           return [];
+        },
+        async sendChatAction() {
+          calls.push('unexpected chat action');
+          return true;
         },
         async sendMessage(chatId, text) {
           assert.equal(chatId, '456');
