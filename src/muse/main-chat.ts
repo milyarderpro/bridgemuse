@@ -156,15 +156,15 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
     messages.push({ id, turn, role });
     rows.push(row);
   }
-  if (operation.kind === 'preflight') {
-    return Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set ? 'ready' : 'input-unavailable';
-  }
   // No native conversation ID is proven here. Require one direct row lane, not a shared page wrapper.
   // In a read with an outgoing anchor this also checks its parent, before reading any body.
   const lane = rows[0]?.parentElement;
   if (rows.length && (!lane || lane.matches('html, body, main, [role="main"]') ||
       lane.contains(editor) || lane.contains(chats[0]) || rows.some(row => row.parentElement !== lane))) {
     return blocked('chat-changed');
+  }
+  if (operation.kind === 'preflight') {
+    return Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set ? 'ready' : 'input-unavailable';
   }
   const snapshot = { messages, busy, ...(operation.kind === 'read' && operation.captureDocument &&
     Number.isFinite(documentEpoch) && documentEpoch > 0 ? { documentEpoch } : {}) };

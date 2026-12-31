@@ -583,7 +583,7 @@ test('restored interactive rows stay identity-only through preflight, insert, cl
 });
 
 test('preflight rejects broken identities; changes before either composer effect do not authorize a write or click', () => {
-  for (const issue of ['duplicate', 'missing id', 'missing turn', 'hidden', 'nested', 'unknown role']) {
+  for (const issue of ['duplicate', 'missing id', 'missing turn', 'hidden', 'nested', 'unknown role', 'foreign lane']) {
     const rows = restoredRows();
     const { execute, inspect, effects, editor, buttons, send } = composer(true, rows);
     const baseline = execute('read');
@@ -596,6 +596,7 @@ test('preflight rejects broken identities; changes before either composer effect
     if (issue === 'hidden') row.visible = false;
     if (issue === 'nested') row.nested = true;
     if (issue === 'unknown role') row.dataset.messageRole = 'unknown';
+    if (issue === 'foreign lane') row.container = new MessageElement('section');
     assert.equal(inspect({ kind: 'send', baseline, text: 'sample' }, draft), 'chat-changed', issue);
     assert.equal(editor.value, 'sample');
     editor.draft = '';
