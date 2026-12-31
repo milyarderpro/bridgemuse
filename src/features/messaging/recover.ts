@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import { excludeTurnsWithOldIds, readConfirmedCheckpoint, retainedHistory, sameIdentity } from '../../database/general-checkpoint.ts';
 import type { ChatMessage, MessageIdentity } from '../../muse/main-chat.ts';
+import { proveExternalContinuation } from '../../recovery/external-continuation.ts';
 import { appendedMessages, collectKnownExclusions, REPLY_PROVENANCE_HELD, type PromptContext } from './prompt.ts';
 import { mirrorReplies, READY_STABILITY_MS, sameIdleSnapshot, type IdleObserver } from './replies.ts';
 import { deliverStoredReply, isStoredReplyDelivered, retryDeadline, type DeliverText } from './text-delivery.ts';
@@ -99,6 +100,10 @@ export async function releaseHeldDeliverySlot(context: PromptContext, muse: Mana
   if (!held || !muse.recover || signal.aborted) return false;
   const { store, principal } = context;
   const { task } = held;
+  const external = store.readExternalContinuation(principal, task.taskId);
+  if (external) {
+    return external.targetId === await proveExternalContinuation(store, principal, task.taskId, muse, external, signal);
+  }
   const { history, outgoingId, turn, observation } = readConfirmedCheckpoint(JSON.parse(held.checkpoint), held.outgoingId);
   if (!observation?.following.length) return false;
   const outgoing: MessageIdentity = { id: outgoingId, turn, role: 'user' };

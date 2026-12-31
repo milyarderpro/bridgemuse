@@ -1,24 +1,26 @@
 import { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
 import type { AccountAccess } from '../config/account-access.ts';
 import { actionClaims } from './action-claims.ts';
-import { conversationRoutes, type Principal } from './conversation-routes.ts';
+import { conversationRoutes, type ConversationRoute, type Principal, type TelegramPrincipal } from './conversation-routes.ts';
 import { deliveryRecords } from './deliveries.ts';
 import { fileRecords } from './files.ts';
-import { excludeTurnsWithOldIds, hasHistory, readConfirmedCheckpoint, sameIdentity, type MessageIdentity } from './general-checkpoint.ts';
+import { excludeTurnsWithOldIds, hasHistory, readConfirmedCheckpoint, readExternalSuccessor, retainedHistory, sameIdentity,
+  type MessageBody, type MessageIdentity } from './general-checkpoint.ts';
 import { messageRecords } from './messages.ts';
 import { migrate } from './migrations.ts';
-import { conflict, transaction } from './sqlite.ts';
+import { conflict, integer, isIdentifier, text, transaction } from './sqlite.ts';
 import { GENERAL_DELIVERY_HELD, GENERAL_HELD_DELIVERY_RELEASED, GENERAL_SLOT_RELEASED, taskRecords, type Task } from './tasks.ts';
 
 /** Opens the local store in a private directory with the caller's current trusted authorization policy. */
-export function openBridgeStore(path: string, access: AccountAccess) {
+export function openBridgeStore(path: string, access: AccountAccess, { readOnly = false } = {}) {
   if (typeof access?.resolveTelegramBinding !== 'function' || typeof access.resolveAgentProfile !== 'function') {
     throw new Error('Trusted account access is required');
   }
-  const database = new DatabaseSync(path, { enableForeignKeyConstraints: true });
+  const database = new DatabaseSync(path, { enableForeignKeyConstraints: true, readOnly });
   try {
     database.exec('PRAGMA busy_timeout = 5000');
-    migrate(database);
+    if (!readOnly) migrate(database);
     const routes = conversationRoutes(database, access);
     let isClosed = false;
     function close(): void {
@@ -106,7 +108,8 @@ export function openBridgeStore(path: string, access: AccountAccess) {
       const ids = new Set<string>();
       const turns = new Set<string>();
       const checkpoints: { rows: MessageIdentity[]; history: MessageIdentity[]; released: boolean; confirmed: boolean }[] = [];
-      let heldHandoff: { taskId: string; targetId: string; outgoingId: string; turn: string } | undefined;
+      let heldHandoff: { taskId: string; targetId: string; outgoingId: string; turn: string;
+        externalBodies?: MessageBody[] } | undefined;
       const conversationTasks = tasks.listTasks(principal, task.conversationId);
       if (requireLatest && tasks.latestGeneralTurn(principal, task.conversationId)?.taskId !== taskId) conflict();
       for (const previous of conversationTasks) {
@@ -136,6 +139,17 @@ export function openBridgeStore(path: string, access: AccountAccess) {
           turns.add(row.turn);
         }
         if (rows.length) checkpoints.push({ rows, history: saved.history, released, confirmed: !!prompt });
+        const external = heldDelivery && readExternalContinuation(principal, previous.taskId);
+        if (external) {
+          if (!heldHandoff) conflict();
+          heldHandoff = { ...heldHandoff, targetId: external.targetId, externalBodies: external.bodies };
+          const externalRows = [...external.history, ...external.pair];
+          for (const row of externalRows) {
+            ids.add(row.id);
+            turns.add(row.turn);
+          }
+          checkpoints.push({ rows: externalRows, history: external.history, released: true, confirmed: true });
+        }
       }
       return { exclusions: { ids: [...ids], turns: [...turns] }, checkpoints, heldHandoff };
     }
@@ -174,6 +188,7 @@ export function openBridgeStore(path: string, access: AccountAccess) {
         const problemAllowed = proof.keepDeliveryHeld ? task.problemCode === 'observation-held' || tasks.isHeldDeliverySlotReleased(principal, taskId) :
           task.problemCode === null || task.problemCode === 'observation-held';
         if (task.status !== 'running' || !problemAllowed || task.checkpointRevision !== proof.expectedRevision ||
+            (proof.keepDeliveryHeld && readExternalRow(taskId)) ||
             tasks.isGeneralSlotReleased(principal, taskId) ||
             database.prepare(`SELECT 1 FROM tasks WHERE conversation_id = ? AND task_id <> ?
               AND status NOT IN ('completed', 'failed', 'cancelled') AND NOT (${GENERAL_SLOT_RELEASED})
@@ -216,12 +231,124 @@ export function openBridgeStore(path: string, access: AccountAccess) {
           JSON.stringify({ history, outgoingId, turn, observation: { ...observation, targetId: proof.targetId } });
         const checkpoint = writeTaskCheckpoint(principal, taskId, { expectedRevision: proof.expectedRevision,
           checkpoint: savedCheckpoint, problemCode: heldDeliveryId ? GENERAL_DELIVERY_HELD : null });
-        database.prepare(`INSERT INTO general_slot_releases VALUES (?, ?, ?, ?)
-          ON CONFLICT (task_id) DO UPDATE SET checkpoint_revision = excluded.checkpoint_revision,
-            message_versions = excluded.message_versions, deliveries = excluded.deliveries`)
-          .run(taskId, checkpoint.checkpointRevision, versions.length, taskDeliveries.length);
+        saveSlotRelease(checkpoint, versions.length, taskDeliveries.length);
         const released = heldDeliveryId ? tasks.isHeldDeliverySlotReleased(principal, taskId) : tasks.isGeneralSlotReleased(principal, taskId);
         if (!released) conflict();
+      });
+    }
+
+    function saveSlotRelease(task: Task, messageVersions: number, deliveryCount: number) {
+      database.prepare(`INSERT INTO general_slot_releases VALUES (?, ?, ?, ?)
+        ON CONFLICT (task_id) DO UPDATE SET checkpoint_revision = excluded.checkpoint_revision,
+          message_versions = excluded.message_versions, deliveries = excluded.deliveries`)
+        .run(task.taskId, task.checkpointRevision, messageVersions, deliveryCount);
+    }
+
+    function readOperatorTurn(principal: TelegramPrincipal, taskId: string, kind: 'held' | 'external' | 'released-hold'): OperatorTurn {
+      const task = tasks.getTask(principal, taskId);
+      const route = routes.getRoute(principal, task.conversationId);
+      expectGeneralText(principal, task);
+      const released = kind === 'external' ? tasks.isGeneralSlotReleased(principal, taskId) :
+        kind === 'released-hold' ? tasks.isHeldDeliverySlotReleased(principal, taskId) : task.problemCode === 'observation-held';
+      const held = kind !== 'external';
+      if (!released || task.status !== 'running' || route.navigation.kind !== 'main' ||
+          (kind !== 'released-hold' && (tasks.latestGeneralTurn(principal, task.conversationId)?.taskId !== taskId ||
+            tasks.listActiveGeneralTasks(principal, task.conversationId).some(active => active.taskId !== taskId))) ||
+          database.prepare(`SELECT 1 FROM files WHERE task_id = ? UNION ALL
+            SELECT 1 FROM questions WHERE task_id = ?`).get(taskId, taskId)) conflict();
+      const taskActions = actions.listTaskActions(principal, taskId);
+      const [prompt, deliveryAction] = taskActions;
+      const taskDeliveries = deliveries.listDeliveries(principal, taskId);
+      const [delivery] = taskDeliveries;
+      const versions = messages.listMessages(principal, taskId);
+      const [request, reply] = versions;
+      if (taskActions.length !== 2 || prompt.kind !== 'prompt' || prompt.status !== 'confirmed' ||
+          deliveryAction.kind !== 'delivery' || deliveryAction.status !== (held ? 'uncertain' : 'confirmed') ||
+          taskDeliveries.length !== 1 || deliveryAction.deliveryId !== delivery.deliveryId || delivery.part !== 0 || delivery.version !== 1 ||
+          versions.length !== 2 || request.role !== 'requester' || request.version !== 1 || request.position !== 0 ||
+          request.content !== task.instruction || reply.version !== 1 || reply.position !== 1) conflict();
+      const { history, outgoingId, turn, observation } = readConfirmedCheckpoint(JSON.parse(task.checkpoint ?? 'null'), prompt.evidence);
+      const following = observation?.following[0];
+      if (!observation || observation.following.length !== 1 || !following || outgoingId !== request.museMessageId ||
+          following.id !== reply.museMessageId || reply.role !== (following.turn === turn ? 'muse' : 'conversation') ||
+          (delivery.source.kind !== 'message' && delivery.source.kind !== 'conversation-message') ||
+          delivery.source.kind !== (reply.role === 'muse' ? 'message' : 'conversation-message') ||
+          delivery.source.museMessageId !== reply.museMessageId || delivery.telegramTextPart?.kind !== 'send' ||
+          delivery.telegramTextPart.text !== reply.content || delivery.status !== deliveryAction.status) conflict();
+      const pair: OperatorTurn['pair'] = [{ id: outgoingId, role: 'user', turn, text: request.content },
+        { ...following, text: reply.content }];
+      readExternalSuccessor({ history, pair });
+      if (!held) verifyConfirmedText(taskDeliveries, new Map([[reply.museMessageId, reply]]),
+        new Map([[delivery.deliveryId, deliveryAction.evidence]]));
+      const update = database.prepare('SELECT update_id, message_id FROM telegram_updates WHERE task_id = ?').get(taskId);
+      return { route, task, history, targetId: observation.targetId, pair,
+        promptActionId: prompt.actionId, deliveryActionId: deliveryAction.actionId, deliveryId: delivery.deliveryId,
+        receipt: deliveryAction.evidence, update: update && { updateId: integer(update, 'update_id'), messageId: integer(update, 'message_id') } };
+    }
+
+    function readReleasedExternalTurn(principal: TelegramPrincipal, taskId: string) {
+      return readSnapshot(() => readOperatorTurn(principal, taskId, 'external'));
+    }
+
+    function readExternalRow(taskId: string) {
+      if (readOnly && !database.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'general_external_successors'`).get()) return;
+      return database.prepare('SELECT target_id, proof FROM general_external_successors WHERE task_id = ?').get(taskId);
+    }
+
+    function readExternalContinuation(principal: Principal, taskId: string) {
+      if (principal.kind !== 'telegram') return;
+      tasks.getTask(principal, taskId);
+      const saved = readExternalRow(taskId);
+      if (!saved) return;
+      const original = readOperatorTurn(principal, taskId, 'released-hold');
+      const external = readExternalSuccessor(JSON.parse(text(saved, 'proof')));
+      const targetId = text(saved, 'target_id');
+      if (!isIdentifier(targetId) || targetId === original.targetId) conflict();
+      return { ...external, targetId, bodies: [...original.pair, ...external.pair] };
+    }
+
+    function inspectExternalContinuation(principal: TelegramPrincipal, taskId: string, external: OperatorTurn) {
+      const original = readOperatorTurn(principal, taskId, 'held');
+      if (readExternalRow(taskId) ||
+          !original.update || original.route.conversationId === external.route.conversationId ||
+          original.route.profileId !== external.route.profileId || original.route.museAccountId !== external.route.museAccountId ||
+          external.route.navigation.kind !== 'main' || original.targetId !== external.targetId ||
+          (external.update && (external.update.updateId <= original.update.updateId || external.update.messageId <= original.update.messageId ||
+            Number(external.receipt) <= external.update.messageId)) ||
+          Number(external.receipt) <= original.update.messageId || database.prepare(`SELECT 1 FROM tasks WHERE task_id = ?
+            UNION ALL SELECT 1 FROM conversations WHERE conversation_id = ?
+            UNION ALL SELECT 1 FROM action_claims WHERE action_id IN (?, ?) OR (kind = 'delivery' AND status = 'confirmed' AND evidence = ?)
+            UNION ALL SELECT 1 FROM deliveries WHERE delivery_id = ?
+            UNION ALL SELECT 1 FROM telegram_updates WHERE bot_id = ? AND (update_id = ? OR (conversation_id = ? AND message_id IN (?, ?)))`)
+            .get(external.task.taskId, external.route.conversationId, external.promptActionId, external.deliveryActionId,
+              external.receipt, external.deliveryId, principal.botId, external.update?.updateId ?? null, original.route.conversationId,
+              external.update?.messageId ?? null, Number(external.receipt))) conflict();
+      const { exclusions } = readEarlierGeneralHistory(principal, taskId, true);
+      const originalRows = [...original.history, ...original.pair];
+      const ids = new Set([...exclusions.ids, ...originalRows.map(row => row.id)]);
+      const turns = new Set([...exclusions.turns, ...originalRows.map(row => row.turn)]);
+      if (original.pair.some(row => exclusions.ids.includes(row.id) || exclusions.turns.includes(row.turn)) ||
+          external.pair.some(row => ids.has(row.id) || turns.has(row.turn))) conflict();
+      const { trim, length } = retainedHistory(external.history,
+        { history: original.history, rows: originalRows, released: true, confirmed: true }, original.targetId);
+      if (trim !== 2 || length !== 40 || external.history.length !== length) conflict();
+      return original;
+    }
+
+    function reconcileExternalContinuation(principal: TelegramPrincipal, original: OperatorTurn,
+      external: OperatorTurn, targetId: string) {
+      transaction(database, () => {
+        const fresh = inspectExternalContinuation(principal, original.task.taskId, external);
+        if (!isDeepStrictEqual(original, fresh) || !isIdentifier(targetId) || targetId === fresh.targetId) conflict();
+        const checkpoint = writeTaskCheckpoint(principal, fresh.task.taskId, { expectedRevision: fresh.task.checkpointRevision,
+          checkpoint: fresh.task.checkpoint, problemCode: GENERAL_DELIVERY_HELD });
+        saveSlotRelease(checkpoint, 2, 1);
+        database.prepare(`INSERT INTO general_external_successors (task_id, target_id, source_conversation_id, source_task_id,
+          source_prompt_action, source_delivery_action, source_update_id, source_message_id, proof) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(fresh.task.taskId, targetId, external.route.conversationId, external.task.taskId, external.promptActionId,
+            external.deliveryActionId, external.update?.updateId ?? null, external.update?.messageId ?? null,
+            JSON.stringify({ history: external.history, pair: external.pair }));
+        if (!tasks.isHeldDeliverySlotReleased(principal, fresh.task.taskId)) conflict();
       });
     }
 
@@ -247,25 +374,46 @@ export function openBridgeStore(path: string, access: AccountAccess) {
     }
 
     /** Reads the authorized recovery state in one snapshot that ends before returning. */
-    function readTaskRecoverySnapshot(principal: Principal, taskId: string) {
+    function readSnapshot<T>(read: () => T): T {
       database.exec('BEGIN DEFERRED');
       try {
-        const task = tasks.getTask(principal, taskId);
-        const route = routes.getRoute(principal, task.conversationId);
-        const taskActions = actions.listTaskActions(principal, taskId);
+        const snapshot = read();
         database.exec('COMMIT');
-        return { task, route, actions: taskActions };
+        return snapshot;
       } catch (error) {
         if (database.isTransaction) database.exec('ROLLBACK');
         throw error;
       }
     }
 
+    function readTaskRecoverySnapshot(principal: Principal, taskId: string) {
+      return readSnapshot(() => {
+        const task = tasks.getTask(principal, taskId);
+        return { task, route: routes.getRoute(principal, task.conversationId), actions: actions.listTaskActions(principal, taskId) };
+      });
+    }
+
     return { ...records, ...actions, readTaskRecoverySnapshot, readEarlierGeneralHistory, confirmPrompt, reconcileObservedPrompt,
       releaseGeneralSlot, resumeReleasedGeneralSlot, holdGeneralObservation, claimGeneralHoldNotice,
+      readExternalContinuation, readReleasedExternalTurn, reconcileExternalContinuation,
+      inspectExternalContinuation: (principal: TelegramPrincipal, taskId: string, external: OperatorTurn) =>
+        readSnapshot(() => inspectExternalContinuation(principal, taskId, external)),
       cancelUnsentPrompt, close, [Symbol.dispose]: close };
   } catch (error) {
     database.close();
     throw error;
   }
+}
+
+interface OperatorTurn {
+  task: Task;
+  route: ConversationRoute;
+  history: MessageIdentity[];
+  pair: [MessageBody, MessageBody];
+  targetId: string;
+  promptActionId: string;
+  deliveryActionId: string;
+  deliveryId: string;
+  receipt: string | null;
+  update?: { updateId: number; messageId: number };
 }

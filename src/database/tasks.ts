@@ -168,10 +168,12 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
     return transaction(database, () => insertTask(principal, input));
   }
 
-  function occupiedGeneralSlot(conversationId: string, allowHeldDelivery = false) {
+  function occupiedGeneralSlot(conversationId: string, allowHeldDelivery: 'none' | 'external' | 'all') {
     return database.prepare(`SELECT problem_code FROM tasks WHERE conversation_id = ?
       AND status NOT IN ('completed', 'failed', 'cancelled') AND NOT (${GENERAL_SLOT_RELEASED})
-      AND NOT (? AND (${GENERAL_HELD_DELIVERY_RELEASED})) LIMIT 1`).get(conversationId, Number(allowHeldDelivery));
+      AND NOT ((${GENERAL_HELD_DELIVERY_RELEASED}) AND (? = 'all' OR (? = 'external' AND EXISTS (
+        SELECT 1 FROM general_external_successors WHERE task_id = tasks.task_id)))) LIMIT 1`)
+      .get(conversationId, allowHeldDelivery, allowHeldDelivery);
   }
 
   /** Trusted local nonproduction caller only. Never creates an update or a destination. */
@@ -185,7 +187,7 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
       const id = `operator-probe:${randomUUID()}`;
       const request: TaskInput = { taskId: id, requestId: id, instruction: input.text, conversationId, inputCount: 0, mode: 'manual' };
       validateTask(principal, request);
-      const active = occupiedGeneralSlot(conversationId);
+      const active = occupiedGeneralSlot(conversationId, 'external');
       if (active) return { decision: active.problem_code ? 'held' : 'busy' };
       const task = insertTask(principal, request);
       database.prepare('INSERT INTO general_operator_probes (task_id) VALUES (?)').run(task.taskId);
@@ -223,9 +225,12 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
     if (principal.kind !== 'telegram' || routes.getRoute(principal, conversationId).navigation.kind !== 'main') denied();
     return transaction(database, () => {
       const previous = database.prepare(`SELECT 1 FROM telegram_updates WHERE (bot_id = ? AND update_id = ?)
-        OR (conversation_id = ? AND message_id = ?)`).get(principal.botId, updateId, conversationId, messageId);
+        OR (conversation_id = ? AND message_id = ?)
+        UNION ALL SELECT 1 FROM general_external_successors JOIN tasks USING (task_id)
+        WHERE conversation_id = ? AND (source_update_id = ? OR source_message_id = ?)`)
+        .get(principal.botId, updateId, conversationId, messageId, conversationId, updateId, messageId);
       if (previous) return { decision: 'duplicate' };
-      const active = occupiedGeneralSlot(conversationId, true);
+      const active = occupiedGeneralSlot(conversationId, 'all');
       const taskId = `telegram:${principal.botId}:${updateId}`;
       const request: TaskInput = { taskId, conversationId, requestId: `message:${messageId}`,
         instruction: input.text, inputCount: 0, mode: 'manual' };

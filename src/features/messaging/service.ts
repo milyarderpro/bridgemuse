@@ -174,12 +174,19 @@ export function createMessaging(options: {
 
   async function prepareToPoll(principal: TelegramPrincipal, preflight = false) {
     const restore = recoverAtStartup(principal, preflight ? 'preflight' : 'startup');
-    if (!restore) return;
+    if (!restore) return canAcceptInput(principal);
     // Recovery can run into a busy turn or need manual login. Never wait indefinitely before polling.
     const ready = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
     const stopped = Promise.withResolvers<void>();
     using listener = addAbortListener(ready, () => stopped.resolve());
     await Promise.race([restore, stopped.promise]);
+    return canAcceptInput(principal);
+  }
+
+  function canAcceptInput(principal: TelegramPrincipal) {
+    if (manualLogin || restoringRelease || needsReleaseProof || signal.aborted) return false;
+    const route = store.findTelegramRoute(principal);
+    return !route || store.listActiveGeneralTasks(principal, route.conversationId).length === 0;
   }
 
   function hold({ principal, task }: PromptContext) {

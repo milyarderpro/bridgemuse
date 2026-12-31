@@ -1,8 +1,13 @@
 import { spawnSync } from 'node:child_process';
 import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export class ControllerAlreadyRunning extends Error {}
+
+export function lockBridgeController() {
+  return lockLinuxController(fileURLToPath(new URL('../../storage/private/browser-controller.lock', import.meta.url)));
+}
 
 export function lockLinuxController(path: string): Disposable {
   const directory = dirname(path);

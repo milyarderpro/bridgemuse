@@ -6,6 +6,23 @@ export interface MessageIdentity {
   role: 'user' | 'assistant';
 }
 
+export interface MessageBody extends MessageIdentity {
+  text: string;
+}
+
+export function readExternalSuccessor(value: unknown) {
+  if (!hasHistory(value) || !('pair' in value) || !Array.isArray(value.pair) || value.pair.length !== 2) {
+    throw new KnownHistoryUnverified();
+  }
+  const [prompt, reply]: unknown[] = value.pair;
+  const hasBody = (row: unknown): row is MessageBody => isMessageIdentity(row) && 'text' in row && typeof row.text === 'string';
+  if (!hasBody(prompt) || !hasBody(reply) || prompt.role !== 'user' || reply.role !== 'assistant' || prompt.id === reply.id ||
+      value.history.some(row => row.id === prompt.id || row.id === reply.id || row.turn === prompt.turn || row.turn === reply.turn)) {
+    throw new KnownHistoryUnverified();
+  }
+  return { history: value.history, pair: [prompt, reply] };
+}
+
 export const KNOWN_HISTORY_UNVERIFIED = 'known-history-unverified';
 export class KnownHistoryUnverified extends Error {
   constructor(options?: ErrorOptions) { super(KNOWN_HISTORY_UNVERIFIED, options); }

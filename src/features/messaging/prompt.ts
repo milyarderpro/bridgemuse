@@ -83,6 +83,10 @@ async function verifyHeldTurn(context: PromptContext, muse: ManagedChat, chat: M
   if (resumed.targetId !== chat.targetId || resumed.baseline.documentEpoch !== chat.baseline.documentEpoch) {
     throw new KnownHistoryUnverified();
   }
+  if (handoff.externalBodies) {
+    if (!await resumed.proveHeldTranscript?.(history, handoff.externalBodies)) throw new KnownHistoryUnverified();
+    return handoff.externalBodies;
+  }
   const snapshot = await resumed.readReady?.(history.slice(0, index), history[index], history.slice(index + 1));
   if (!snapshot || snapshot.busy || snapshot.pendingOutgoing || appendedMessages({ messages: history }, snapshot).length) {
     throw new KnownHistoryUnverified();

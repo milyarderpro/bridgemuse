@@ -468,6 +468,40 @@ for (const editAt of ['never', 'insert', 'send'] as const) {
   });
 }
 
+test('the exact continuation read and final Send protect two consecutive transcript pairs', () => {
+  const bodies = [
+    { id: 'original', role: 'user', turn: 'first', text: 'First instruction' },
+    { id: 'original-reply', role: 'assistant', turn: 'different', text: 'First reply' },
+    { id: 'diagnostic', role: 'user', turn: 'second', text: 'Second instruction' },
+    { id: 'diagnostic-reply', role: 'assistant', turn: 'second', text: 'Second reply' },
+  ] as const;
+  const rows = bodies.map(({ id, role, turn, text }) => {
+    const row = message(id, role, turn, role === 'user' ? text : '');
+    if (role === 'assistant') {
+      row.additionalSelectors.push('[data-message-item]');
+      row.childNodes.push(new MessageElement('[data-hatch-plain-text]', text));
+    }
+    return row;
+  });
+  const { inspect, state, buttons, send, effects } = composer(true, rows);
+  const history = bodies.map(({ id, role, turn }) => ({ id, role, turn }));
+  const verify = { kind: 'read', history, checkReady: true, heldTranscript: { bodies, documentEpoch: state.timeOrigin } };
+  assert.ok(inspect(verify));
+  rows.push(message('unexpected', 'user', 'extra', 'Unknown input'));
+  assert.equal(inspect(verify), undefined);
+  rows.pop();
+  assert.ok(inspect(verify));
+  assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
+  const operation = { baseline: { messages: history, documentEpoch: state.timeOrigin, busy: false },
+    text: 'Next instruction', heldBodies: bodies };
+  const receipt = inspect({ ...operation, kind: 'insert' });
+  assert.equal(typeof receipt, 'object');
+  buttons.push(send);
+  rows[3].childNodes[0] = new MessageElement('[data-hatch-plain-text]', 'Same ID, changed text');
+  assert.equal(inspect({ ...operation, kind: 'send' }, receipt), 'chat-changed');
+  assert.equal(effects.clicks, 0);
+});
+
 test('a silent binding change inside DOM evaluation invalidates both baseline and composer snapshots', async () => {
   const { inspect } = composer(true);
   let stable = true;

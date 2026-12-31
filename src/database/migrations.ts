@@ -167,6 +167,19 @@ const migrations = [
     kind TEXT NOT NULL CHECK (kind IN ('observation', 'delivery')),
     claimed INTEGER NOT NULL DEFAULT 0 CHECK (claimed IN (0, 1))
   ) STRICT;`,
+  `CREATE TABLE general_external_successors (
+    task_id TEXT PRIMARY KEY REFERENCES tasks (task_id),
+    target_id TEXT NOT NULL,
+    source_conversation_id TEXT NOT NULL,
+    source_task_id TEXT NOT NULL UNIQUE,
+    source_prompt_action TEXT NOT NULL,
+    source_delivery_action TEXT NOT NULL,
+    source_update_id INTEGER,
+    source_message_id INTEGER,
+    proof TEXT NOT NULL CHECK (json_valid(proof)),
+    CHECK ((source_update_id IS NULL AND source_message_id IS NULL) OR
+      (source_update_id IS NOT NULL AND source_message_id IS NOT NULL AND source_update_id > 0 AND source_message_id > 0))
+  ) STRICT;`,
 ];
 
 export function migrate(database: DatabaseSync): void {

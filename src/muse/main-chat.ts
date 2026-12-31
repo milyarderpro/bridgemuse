@@ -31,7 +31,8 @@ export class BusyChat extends Error {}
 
 type ReadOperation = { kind: 'read'; history?: MessageIdentity[]; outgoing?: MessageIdentity;
   following?: MessageIdentity[]; exclusions?: MessageExclusions; captureDocument?: boolean;
-  anchor?: { documentEpoch: number; text: string }; checkReady?: true };
+  anchor?: { documentEpoch: number; text: string }; checkReady?: true;
+  heldTranscript?: { documentEpoch: number; bodies: readonly ChatMessage[] } };
 type WriteOperation = { kind: 'insert' | 'send'; baseline: ChatBaseline; text: string; heldBodies?: readonly ChatMessage[] };
 type UiProbe = { kind: 'preflight'; allowBusyObservation?: true };
 const UI_STATUSES = ['ready', 'not-main', 'page-obstructed', 'editor-unsafe', 'login-conflict', 'busy',
@@ -77,7 +78,7 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   if (scope.top !== scope || location.origin !== 'https://muse.ai' || location.pathname !== '/' ||
       !['', '?aymh_complete=1'].includes(location.search) || location.hash) return blocked('not-main');
   const documentEpoch = scope.performance?.timeOrigin;
-  const expectedEpoch = operation.kind === 'read' ? operation.anchor?.documentEpoch :
+  const expectedEpoch = operation.kind === 'read' ? operation.heldTranscript?.documentEpoch ?? operation.anchor?.documentEpoch :
     operation.kind === 'preflight' ? undefined : operation.baseline.documentEpoch;
   if (expectedEpoch !== undefined && expectedEpoch !== documentEpoch) return blocked('chat-changed');
   if (document.querySelector('[aria-label="Remove attachment"], [role="dialog"], input[type="password"]')) {
@@ -183,6 +184,9 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   })) return blocked('chat-changed');
 
   if (operation.kind === 'read') {
+    if (operation.heldTranscript) {
+      return messages.length === history.length && matchesHeldBodies(operation.heldTranscript.bodies) ? snapshot : undefined;
+    }
     const request = messages[history.length];
     if (!request) return operation.outgoing ? undefined : snapshot;
     const priorTurns = new Set(operation.exclusions?.turns);
@@ -222,19 +226,7 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
     return snapshot;
   }
   if (messages.length !== history.length || busy !== operation.baseline.busy) return blocked('chat-changed');
-  if (operation.heldBodies) {
-    if (!operation.heldBodies.length || operation.heldBodies[0].role !== 'user') return blocked('chat-changed');
-    for (const expected of operation.heldBodies) {
-      const index = messages.findIndex(({ id }) => id === expected.id);
-      const actual = messages[index];
-      const row = rows[index];
-      const unlinked = expected.role === 'assistant' && expected.turn !== operation.heldBodies[0].turn;
-      if (!actual || actual.role !== expected.role || actual.turn !== expected.turn ||
-          readMessageText(row, expected.role === 'assistant' && (unlinked || row.matches('[data-message-item]'))) !== expected.text) {
-        return blocked('chat-changed');
-      }
-    }
-  }
+  if (operation.heldBodies && !matchesHeldBodies(operation.heldBodies)) return blocked('chat-changed');
   if (operation.kind === 'insert') {
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
     if (!setter || !root) return blocked('input-unavailable');
@@ -246,6 +238,24 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   draft.used = true;
   send.click();
   return 'ready';
+
+  function matchesHeldBodies(bodies: readonly ChatMessage[]) {
+    if (bodies[0]?.role !== 'user') return false;
+    let userTurn: string | undefined;
+    let index = -1;
+    for (const expected of bodies) {
+      index = messages.findIndex(({ id }, position) => position > index && id === expected.id);
+      const actual = messages[index];
+      const row = rows[index];
+      if (expected.role === 'user') userTurn = expected.turn;
+      const unlinked = expected.role === 'assistant' && expected.turn !== userTurn;
+      if (!actual || actual.role !== expected.role || actual.turn !== expected.turn ||
+          readMessageText(row, expected.role === 'assistant' && (unlinked || row.matches('[data-message-item]'))) !== expected.text) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   function readMessageText(row: HTMLElement, requireMarkedItem = false): string | undefined {
     const boundary = '[data-hatch-plain-text], [data-hatch-markdown-streaming]';
@@ -350,6 +360,7 @@ export interface MainChat {
     exclusions?: MessageExclusions): Promise<ChatSnapshot>;
   readReady?(history: MessageIdentity[], outgoing: MessageIdentity, following: MessageIdentity[],
     exclusions?: MessageExclusions): Promise<ChatSnapshot | undefined>;
+  proveHeldTranscript?(history: MessageIdentity[], bodies: readonly ChatMessage[]): Promise<boolean>;
   waitForChange(timeoutMs?: number): Promise<void>;
 }
 
@@ -589,6 +600,13 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       }
       throw new Error('Muse idle');
     }
+    async function readReadySnapshot(operation: ReadOperation) {
+      const guard = await recheckTarget();
+      const snapshot = await inspectSnapshot(operation);
+      if (!guard) await recheckTarget();
+      if ((guard && !await guard()) || !current()) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
+      return snapshot;
+    }
     return { baseline, targetId, submit, wakeIfIdle, waitForChange,
       read(history, outgoing, following, exclusions) {
         return readSnapshot({ kind: 'read', history, outgoing, following, exclusions, anchor: submissionAnchor() });
@@ -596,18 +614,21 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       async readReady(history, outgoing, following, exclusions) {
         const anchor = submissionAnchor();
         if (!anchor) return;
-        const guard = await recheckTarget();
-        const snapshot = await inspectSnapshot({ kind: 'read', history, outgoing, following,
+        return readReadySnapshot({ kind: 'read', history, outgoing, following,
           exclusions, anchor, checkReady: true, captureDocument: true });
-        if (!guard) await recheckTarget();
-        if ((guard && !await guard()) || !current()) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
-        return snapshot;
+      },
+      async proveHeldTranscript(history, bodies) {
+        const { documentEpoch } = baseline;
+        if (!documentEpoch) return false;
+        const snapshot = await readReadySnapshot({ kind: 'read', history, checkReady: true,
+          heldTranscript: { documentEpoch, bodies } });
+        return !!snapshot && !snapshot.busy && !snapshot.pendingOutgoing;
       },
     };
   }
   return { preflight, prepare, read, waitForChange, targetId,
     async resume(text: string) {
-      const { baseline, read, readReady } = await prepare(text);
-      return { baseline, read, readReady, waitForChange, targetId };
+      const { baseline, read, readReady, proveHeldTranscript } = await prepare(text);
+      return { baseline, read, readReady, proveHeldTranscript, waitForChange, targetId };
     } };
 }

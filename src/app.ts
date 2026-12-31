@@ -3,7 +3,7 @@ import { Agent } from 'node:https';
 import { Api } from 'grammy';
 import { AbortController, type AbortSignal } from 'abort-controller';
 import type { WorkspaceStage } from './browser/local-browser-platform.ts';
-import { ControllerAlreadyRunning, lockLinuxController } from './browser/linux-controller-lock.ts';
+import { ControllerAlreadyRunning, lockBridgeController } from './browser/linux-controller-lock.ts';
 import { readTelegramConfig } from './config/telegram.ts';
 import { openBridgeStore } from './database/bridge-store.ts';
 import { createMessaging } from './features/messaging/service.ts';
@@ -24,8 +24,7 @@ export async function runApp(signal: AbortSignal, {
   report = console.error,
   timing = false,
   preflight = false,
-  acquireController = workspace === createManagedChat ? () =>
-    lockLinuxController(fileURLToPath(new URL('../storage/private/browser-controller.lock', import.meta.url))) : undefined,
+  acquireController = workspace === createManagedChat ? lockBridgeController : undefined,
 }: {
   readConfig?: typeof readTelegramConfig;
   transport?: (token: string) => TelegramApi;
@@ -129,10 +128,11 @@ export async function runApp(signal: AbortSignal, {
       const messaging = createMessaging({ store, access: config.access, muse, notify, send, signal: worker.signal, report,
         timing: timing ? (stage, start) => report(`BridgeMuse timing: ${stage} ${(performance.now() - start).toFixed(1)} ms`) : undefined });
       try {
-        await messaging.prepareToPoll({ kind: 'telegram', botId: String(bot.id), senderUserId: config.ownerTelegramUserId,
+        const accepting = await messaging.prepareToPoll({ kind: 'telegram', botId: String(bot.id), senderUserId: config.ownerTelegramUserId,
           chatId: config.ownerTelegramUserId, chatType: 'private', location: { kind: 'main' } }, preflight);
         if (signal.aborted) return 0;
-        if (preflight) report('BridgeMuse preflight: ready to poll.');
+        if (preflight) report(accepting ? 'BridgeMuse preflight: ready to poll.' :
+          'BridgeMuse preflight: recovery pending; do not send input.');
         await pollTelegram(api, signal, async update => {
           const input = readGeneralText(String(bot.id), update);
           if (input) await messaging.receive(input);
