@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { openBridgeStore } from '../../../src/database/bridge-store.ts';
 import { submitPrompt } from '../../../src/features/messaging/prompt.ts';
-import { WorkspaceBlocked } from '../../../src/muse/main-chat.ts';
+import { PromptRejectedBeforeInsert, WorkspaceBlocked, type ChatMessage, type MainChat, type MessageIdentity } from '../../../src/muse/main-chat.ts';
 import { owner, trustedAccess } from '../../database/fixtures.ts';
 
 test('an idle workspace that cannot wake stops before claiming or submitting the prompt', async () => {
@@ -12,13 +12,146 @@ test('an idle workspace that cannot wake stops before claiming or submitting the
   const admitted = store.admitGeneral(principal, { conversationId: 'general', updateId: 1, messageId: 1, text: 'sample' });
   assert.ok(admitted.decision === 'accepted');
   const { task } = admitted;
-  const chat = { baseline: { messages: [], busy: false, documentEpoch: 1 },
-    async wakeIfIdle() { throw new Error('Muse idle'); }, async submit() { assert.fail('Unexpected submission'); },
+  const stages: string[] = [];
+  const chat: MainChat = { baseline: { messages: [], busy: false, documentEpoch: 1 },
+    async wakeIfIdle(_signal, timing) {
+      timing?.('idle-wake', performance.now());
+      throw new Error('Muse idle');
+    }, async submit() { assert.fail('Unexpected submission'); },
     async read() { return assert.fail('No prompt to read'); }, async waitForChange() {} };
-  await assert.rejects(submitPrompt({ store, principal, task, signal: { aborted: false } },
+  await assert.rejects(submitPrompt({ store, principal, task, signal: { aborted: false }, timing: stage => stages.push(stage) },
     { async prepare() { return chat; }, async disconnect() {} }), /Muse idle/);
+  assert.deepEqual(stages, ['idle-wake']);
   assert.deepEqual(store.listTaskActions(principal, task.taskId), []);
   assert.equal(store.getTask(principal, task.taskId).checkpoint, null);
+});
+
+for (const mode of ['released', 'held delivery', 'changed turn', 'new row', 'unknown failure'] as const) {
+  test(`post-wake 44-to-40 rollover after a cancelled attempt (${mode})`, async () => {
+    using store = openBridgeStore(':memory:', trustedAccess());
+    const principal = owner('bot-a', { kind: 'main' });
+    const conversationId = 'general';
+    const targetId = 'original-target';
+    const signal = { aborted: false };
+    const held = mode === 'held delivery';
+    store.saveRoute(principal, { conversationId, profileId: 'profile-a', title: 'General' });
+    const original = store.admitGeneral(principal, { conversationId, updateId: 1, messageId: 1, text: 'Original' });
+    assert.equal(original.decision, 'accepted');
+    const { taskId } = original.task;
+    const history = Array.from({ length: 42 }, (_, index): MessageIdentity => ({
+      id: `prior-${index}`, turn: `turn-${index}`, role: index % 2 ? 'assistant' : 'user',
+    }));
+    const request: ChatMessage = { id: 'original', turn: 'original-turn', role: 'user', text: original.task.instruction };
+    const reply: ChatMessage = { id: 'reply', turn: request.turn, role: 'assistant', text: 'Original reply' };
+    const claim = store.claimAction(principal, { kind: 'prompt', taskId }, 'original-worker');
+    assert.ok(claim.won);
+    store.confirmPrompt(principal, { actionId: claim.action.actionId, claimToken: claim.claimToken, outgoingId: request.id }, {
+      expectedRevision: 0, problemCode: null, checkpoint: JSON.stringify({ history, outgoingId: request.id, turn: request.turn,
+        observation: { targetId, following: [{ id: reply.id, turn: reply.turn, role: reply.role }] } }),
+    });
+    store.saveMessage(principal, { taskId, museMessageId: reply.id, role: 'muse', position: 1, version: 1, content: reply.text });
+    const delivery = store.prepareDelivery(principal, { taskId, deliveryId: 'original-delivery',
+      source: { kind: 'message', museMessageId: reply.id }, version: 1, part: 0, telegramTextPart: { kind: 'send', text: reply.text } });
+    const deliveryClaim = store.claimAction(principal, { kind: 'delivery', deliveryId: delivery.deliveryId }, 'original-worker');
+    assert.ok(deliveryClaim.won);
+    store.recordOutcome(principal, deliveryClaim.action.actionId, deliveryClaim.claimToken, held ? 'uncertain' : 'confirmed', held ? 'lost-ack' : '2');
+    if (held) store.holdGeneralObservation(principal, taskId, 'observation-held');
+    store.releaseGeneralSlot(principal, taskId, { targetId, expectedRevision: store.getTask(principal, taskId).checkpointRevision,
+      replies: [reply], keepDeliveryHeld: held ? true : undefined });
+
+    const stale = [...history, request, reply];
+    const cancelled = held ? store.admitGeneral(principal, { conversationId, updateId: 3, messageId: 3, text: 'Abandoned' }) :
+      store.admitGeneralOperatorProbe(principal, { conversationId, text: 'Abandoned' });
+    assert.equal(cancelled.decision, 'accepted');
+    store.recordTaskCheckpoint(principal, cancelled.task.taskId, { expectedRevision: 0, checkpoint: JSON.stringify({ history: stale }), problemCode: null });
+    const failed = store.claimAction(principal, { kind: 'prompt', taskId: cancelled.task.taskId }, 'old-worker');
+    assert.ok(failed.won);
+    store.recordOutcome(principal, failed.action.actionId, failed.claimToken, 'uncertain');
+    store.reconcileAction(principal, failed.action.actionId, failed.action.attempt, 'failed',
+      mode === 'unknown failure' ? 'unverified-failure' : 'idle-rollover-before-insert');
+    store.finishTask(principal, cancelled.task.taskId, 'cancelled');
+    assert.equal(store.latestGeneralTurn(principal, conversationId)?.taskId, mode === 'unknown failure' ? cancelled.task.taskId : taskId);
+
+    const next = store.admitGeneral(principal, { conversationId, updateId: 4, messageId: 4, text: 'Next' });
+    assert.equal(next.decision, 'accepted');
+    const fresh = stale.slice(4);
+    if (mode === 'changed turn') fresh[0] = { ...fresh[0], turn: 'different' };
+    if (mode === 'new row') fresh[1] = { ...fresh[1], id: 'unexpected' };
+    const outgoing: ChatMessage = { id: 'next', turn: 'next-turn', role: 'user', text: next.task.instruction };
+    let submits = 0;
+    const refreshed: MainChat = {
+      targetId, baseline: { messages: fresh, documentEpoch: 1, busy: false },
+      async submit(_text, _signal, bodies) {
+        assert.deepEqual(bodies, held ? [request, reply] : undefined);
+        assert.deepEqual(JSON.parse(store.getTask(principal, next.task.taskId).checkpoint ?? 'null').history,
+          fresh.map(({ id, turn, role }) => ({ id, turn, role })));
+        submits++;
+      },
+      async read() { return { busy: true, messages: [...fresh, outgoing] }; },
+      async readReady() { return this.baseline; },
+      async waitForChange() { assert.fail('Unexpected wait'); },
+    };
+    const result = submitPrompt({ store, principal, task: next.task, signal }, {
+      async prepare() {
+        return { ...refreshed, baseline: { ...refreshed.baseline, messages: stale },
+          async wakeIfIdle() { return refreshed; }, async submit() { assert.fail('Stale submit closure'); } };
+      },
+      async recover() { return { ...refreshed, async resume() { return refreshed; } }; },
+      async disconnect() {},
+    });
+    if (mode === 'released' || held) {
+      assert.equal((await result)?.outgoing.id, outgoing.id);
+      assert.equal(submits, 1);
+    } else {
+      await assert.rejects(result, /known-history-unverified/);
+      assert.deepEqual(store.listTaskActions(principal, next.task.taskId), []);
+      assert.equal(store.getTask(principal, next.task.taskId).checkpoint, null);
+    }
+  });
+}
+
+test('a cancelled first insert still pins the next prompt to the original transcript', async () => {
+  using store = openBridgeStore(':memory:', trustedAccess());
+  const principal = owner('bot-a', { kind: 'main' });
+  const conversationId = 'general';
+  store.saveRoute(principal, { conversationId, profileId: 'profile-a', title: 'General' });
+  for (const id of [1, 2]) {
+    const input = store.admitGeneral(principal, { conversationId, updateId: id, messageId: id, text: 'sample' });
+    assert.equal(input.decision, 'accepted');
+    const result = submitPrompt({ store, principal, task: input.task, signal: { aborted: false } }, {
+      async prepare() {
+        return { baseline: { messages: [{ id: `row-${id}`, turn: 'turn', role: 'user' as const }], busy: false },
+          async submit() { assert.equal(id, 1); throw new PromptRejectedBeforeInsert(); },
+          async read() { return assert.fail('No prompt inserted'); }, async waitForChange() {} };
+      }, async disconnect() {},
+    });
+    if (id === 1) await assert.rejects(result, PromptRejectedBeforeInsert);
+    else {
+      await assert.rejects(result, /known-history-unverified/);
+      assert.deepEqual(store.listTaskActions(principal, input.task.taskId), []);
+    }
+  }
+});
+
+test('an explicit insert rejection cancels its claimed prompt with no uncertain action', async () => {
+  using store = openBridgeStore(':memory:', trustedAccess());
+  const principal = owner('bot-a', { kind: 'main' });
+  store.saveRoute(principal, { conversationId: 'general', profileId: 'profile-a', title: 'General' });
+  const admitted = store.admitGeneral(principal, { conversationId: 'general', updateId: 1, messageId: 1, text: 'sample' });
+  assert.equal(admitted.decision, 'accepted');
+  const { task } = admitted;
+  await assert.rejects(submitPrompt({ store, principal, task, signal: { aborted: false } }, {
+    async prepare() {
+      return { baseline: { messages: [], busy: false }, async submit() { throw new PromptRejectedBeforeInsert('Insert blocked: chat-changed'); },
+        async read() { return assert.fail('No prompt inserted'); }, async waitForChange() {} };
+    },
+    async disconnect() {},
+  }), PromptRejectedBeforeInsert);
+  const [action] = store.listTaskActions(principal, task.taskId);
+  assert.equal(action.status, 'failed');
+  assert.equal(action.evidence, 'muse-rejected-before-insert');
+  assert.equal(store.getTask(principal, task.taskId).status, 'cancelled');
+  assert.equal(store.latestGeneralTurn(principal, task.conversationId), undefined);
 });
 
 test('a provisional UUID is never bound as the delivered prompt when Muse replaces it', async () => {

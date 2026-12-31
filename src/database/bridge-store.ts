@@ -29,7 +29,7 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
       isClosed = true;
     }
     const taskStore = taskRecords(database, routes);
-    const { writeTaskCheckpoint, writeTaskOutcome, ...tasks } = taskStore;
+    const { writeTaskCheckpoint, writeTaskOutcome, isCancelledUnsentPrompt, ...tasks } = taskStore;
     const { writeMessage, ...messages } = messageRecords(database, taskStore);
     const files = fileRecords(database, taskStore);
     const { verifyConfirmedText, ...deliveries } = deliveryRecords(database, { ...taskStore, ...files });
@@ -127,6 +127,10 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
         if (!previous.checkpoint && !prompt && !durableIds.length) continue;
         const saved: unknown = JSON.parse(previous.checkpoint ?? 'null');
         if (!hasHistory(saved)) conflict();
+        // Only discard a redundant baseline. A failed first prompt may still be our only transcript anchor.
+        const prior = checkpoints.at(-1);
+        if (previous.status === 'cancelled' && prior?.released && isCancelledUnsentPrompt(principal, previous.taskId) &&
+            prior.rows.length === saved.history.length && prior.rows.every((row, i) => sameIdentity(row, saved.history[i]))) continue;
         const rows = [...saved.history];
         if (prompt) {
           const { outgoingId, turn, observation } = readConfirmedCheckpoint(saved, prompt.evidence);
@@ -364,7 +368,7 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
     }
 
     function cancelUnsentPrompt(principal: Principal, actionId: string, claimToken: string,
-      reason: 'muse-logout-before-send' | 'held-transcript-changed-before-send' = 'muse-logout-before-send') {
+      reason: 'muse-logout-before-send' | 'held-transcript-changed-before-send' | 'muse-rejected-before-insert' = 'muse-logout-before-send') {
       transaction(database, () => {
         const action = actions.getAction(principal, actionId);
         if (action.kind !== 'prompt' || action.status !== 'claimed' || tasks.getTask(principal, action.taskId).status !== 'queued') conflict();

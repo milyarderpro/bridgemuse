@@ -14,7 +14,7 @@ import type { OwnerAlert } from '../../src/browser/session-control.ts';
 import { parseTelegramConfig } from '../../src/config/telegram.ts';
 import { openBridgeStore } from '../../src/database/bridge-store.ts';
 import { bindManagedChat } from '../../src/muse/managed-chat.ts';
-import { bindMainChat, HeldTranscriptChanged, inspectMainChat, prepareMainChat, PromptNotDispatched, type ChatPage } from '../../src/muse/main-chat.ts';
+import { bindMainChat, HeldTranscriptChanged, inspectMainChat, inspectMuseConnection, prepareMainChat, PromptNotDispatched, PromptRejectedBeforeInsert, type ChatPage } from '../../src/muse/main-chat.ts';
 import { readGeneralText } from '../../src/telegram/general.ts';
 
 class MessageElement {
@@ -570,16 +570,113 @@ test('managed preparation rechecks the same target and runs only the read-only p
   assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
 });
 
+test('wake requires the live Connected label on the same focused Muse document', () => {
+  const label = { title: 'Connected', textContent: 'Connected', closest: () => null, checkVisibility: () => true,
+    getBoundingClientRect: () => ({ top: 0, right: 50, bottom: 10, left: 0 }) };
+  let focused = true;
+  const scope = { document: { visibilityState: 'visible', hasFocus: () => focused, querySelectorAll: () => [label] },
+    location: { origin: 'https://muse.ai', pathname: '/', search: '', hash: '' },
+    performance: { timeOrigin: 1000 }, innerWidth: 200, innerHeight: 200 };
+  Object.assign(scope, { window: scope, top: scope });
+  const status = () => runInNewContext(`(${inspectMuseConnection.toString()})(1000)?.status`, scope);
+  assert.equal(status(), 'connected');
+  label.textContent = 'Connecting';
+  assert.equal(status(), undefined);
+  focused = false;
+  assert.equal(status(), 'unfocused');
+  scope.performance.timeOrigin++;
+  assert.equal(status(), 'workspace-changed');
+});
+
+for (const [mode, duration] of [['delayed', 7_000], ['move only', 7_000], ['already connected', 0],
+  ['timeout', 25_000], ['late sample', 25_001], ['abort', 7_000], ['document changed', 7_000],
+  ['focus lost', 7_000], ['target changed', 7_000], ['surface changed', 0], ['draft after wake', 7_000],
+  ['new document after wake', 7_000]] as const) {
+  test(`idle wake waits for verified Connected (${mode})`, async context => {
+    let clock = 0;
+    context.mock.method(performance, 'now', () => clock);
+    const stop = new globalThis.AbortController();
+    const rows = Array.from({ length: 44 }, (_, index) => message(`row-${index}`, 'assistant', `turn-${index}`));
+    const { inspect, effects, editor, state } = composer(true, rows);
+    const wheel = { x: 20, y: 40, deltaY: 112 };
+    let moves = 0, scrolls = 0;
+    let baselineReads = 0;
+    const timings: { stage: string; elapsed: number }[] = [];
+    const page: ChatPage = {
+      mouse: {
+        async move(x, y) { assert.deepEqual([x, y], [wheel.x, wheel.y]); moves++; },
+        async wheel(options) { assert.deepEqual(options, { deltaY: wheel.deltaY }); scrolls++; },
+      },
+      async evaluate(probe: unknown, operation?: unknown) {
+        if (probe === inspectMainChat) {
+          assert.deepEqual(operation, baselineReads++ === 0 ? { kind: 'read', captureDocument: true } :
+            { kind: 'read', checkReady: true, captureDocument: true });
+          assert.ok(operation && typeof operation === 'object' && 'kind' in operation && operation.kind === 'read');
+          return inspect({ ...operation, kind: operation.kind });
+        }
+        if (probe !== inspectMuseConnection) {
+          assert.equal(typeof operation, 'number');
+          assert.ok(typeof operation === 'number' && operation > 0 && operation <= 250);
+          clock += operation;
+          return;
+        }
+        assert.equal(operation, 1000);
+        if (mode === 'already connected') return { status: 'connected' };
+        if (!moves) return { status: 'idle', wheel };
+        if (mode === 'surface changed') return { status: 'idle', wheel: { ...wheel, x: 30 } };
+        if (!scrolls && mode !== 'move only') return { status: 'idle', wheel };
+        if (mode === 'timeout') return;
+        if (mode === 'late sample') {
+          clock = 25_001;
+          return { status: 'connected' };
+        }
+        if (clock < 7_000) return;
+        if (mode === 'abort') stop.abort();
+        if (mode === 'document changed') return { status: 'workspace-changed' };
+        if (mode === 'focus lost') return { status: 'unfocused' };
+        rows.splice(0, 4);
+        if (mode === 'draft after wake') editor.draft = 'Owner draft';
+        if (mode === 'new document after wake') state.timeOrigin++;
+        return { status: 'connected' };
+      },
+      async evaluateHandle(): Promise<never> { return assert.fail('Wake cannot insert'); },
+    };
+    const workspace = { page, profileId: 'profile', targetId: 'target' };
+    const chat = await bindMainChat({
+      async recheckReadyPage() {
+        return { status: 'ready', page: workspace, isCurrent: async () => mode !== 'target changed' || clock < 7_000 };
+      },
+      async recheckDraftPage() { return assert.fail('Wake cannot check a draft'); },
+    }, workspace, () => true).prepare();
+    const wake = chat.wakeIfIdle?.(stop.signal, (stage, start) => timings.push({ stage, elapsed: clock - start }));
+    assert.ok(wake);
+    if (mode === 'already connected') assert.equal(await wake, undefined);
+    else if (mode === 'delayed' || mode === 'move only') {
+      const refreshed = await wake;
+      assert.ok(refreshed);
+      assert.equal(refreshed.baseline.messages.length, 40);
+      assert.equal(refreshed.baseline.messages[0].id, 'row-4');
+      assert.equal(chat.baseline.messages.length, 44);
+    }
+    else await assert.rejects(wake, /wake timed out|Stopping|Workspace changed|wake surface changed/);
+    assert.equal(moves, Number(mode !== 'already connected'));
+    assert.equal(scrolls, Number(!['already connected', 'move only', 'surface changed'].includes(mode)));
+    assert.deepEqual(timings, mode === 'already connected' ? [] : [{ stage: 'idle-wake', elapsed: duration }]);
+    assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
+  });
+}
+
 for (const [change, reason] of [
   ['hydrated Send', ''], ['foreign Send', 'send-unbound'], ['new root', 'composer-changed'], ['new editor', 'composer-changed'],
   ['unknown editor', 'editor-unsafe'], ['no Send', 'send-missing'], ['disabled Send', 'send-disabled'],
   ['duplicate Send', 'send-ambiguous'], ['draft changed', 'draft-mismatch'], ['wrong route', 'not-main'],
   ['live logout', 'login-conflict'], ['logged out', 'muse-login-required'], ['logout before draft', 'muse-login-required'],
   ['unknown login', 'muse-login-unknown'],
-  ['target after insertion', 'surface-unsafe'], ['target before insertion', 'Workspace changed'],
+  ['target after insertion', 'surface-unsafe'], ['target before insertion', 'Workspace changed'], ['history before insert', 'chat-changed'],
 ]) {
   test(`marked composer submission: ${change}`, async () => {
-    const { inspect, links, Control, Editor, effects, editor, editors, buttons, send, replaceRoot, location } = composer(true);
+    const rows: object[] = [];
+    const { inspect, links, Control, Editor, effects, editor, editors, buttons, send, replaceRoot, location } = composer(true, rows);
     const text = '  sample 🌉\nline two  ';
     let receipt: ReturnType<typeof inspectMainChat>;
     let disposals = 0;
@@ -655,16 +752,24 @@ for (const [change, reason] of [
     const chat = await checked.prepare();
     logoutBeforeDraft = change === 'logout before draft';
     if (change === 'target before insertion') workspace.targetId = 'replaced';
+    if (change === 'history before insert') rows.push(message('new-row', 'user', 'new-turn'));
     if (reason) {
       const expected = reason === 'muse-login-required' ? PromptNotDispatched :
+        change === 'history before insert' ? PromptRejectedBeforeInsert :
         { message: change === 'target before insertion' ? reason : `Send blocked: ${reason}` };
       await assert.rejects(chat.submit(text, { aborted: false }), expected);
     } else {
-      await chat.submit(text, { aborted: false });
+      const stages: string[] = [];
+      await chat.submit(text, { aborted: false }, undefined, (stage, start) => {
+        assert.ok(start <= performance.now());
+        stages.push(stage);
+      });
+      assert.deepEqual(stages, ['insert-guard', 'draft-ready', 'send-guard', 'click']);
       await assert.rejects(chat.submit(text, { aborted: false }), /Workspace changed|Editor changed/);
     }
-    const inserted = Number(change !== 'target before insertion' && !logoutBeforeDraft);
-    assert.equal(disposals, inserted);
+    const reachedInsert = Number(change !== 'target before insertion' && !logoutBeforeDraft);
+    const inserted = change === 'history before insert' ? 0 : reachedInsert;
+    assert.equal(disposals, reachedInsert);
     assert.deepEqual(reports, inserted && reason ? [reason] : []);
     assert.deepEqual(alerts, reason === 'muse-login-required' ? [{ profileId: profile.profileId, reason }] : []);
     if (change === 'logged out') {

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { TelegramPrincipal } from '../../database/conversation-routes.ts';
 import { excludeTurnsWithOldIds, hasHistory, isMessageIdentity, sameIdentity, retainedHistory, KnownHistoryUnverified } from '../../database/general-checkpoint.ts';
 import type { Task } from '../../database/tasks.ts';
-import { HeldTranscriptChanged, PromptNotDispatched, WorkspaceBlocked, type ChatMessage, type ChatSnapshot, type MainChat, type MessageExclusions, type MessageIdentity } from '../../muse/main-chat.ts';
+import { HeldTranscriptChanged, PromptNotDispatched, PromptRejectedBeforeInsert, WorkspaceBlocked, type ChatMessage, type ChatSnapshot, type ChatTiming, type MainChat, type MessageExclusions, type MessageIdentity } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { BridgeStore } from './general.ts';
 
@@ -11,7 +11,7 @@ export interface PromptContext {
   store: BridgeStore;
   task: Task;
   signal: Pick<AbortSignal, 'aborted'>;
-  timing?: (stage: 'prepared' | 'submitted' | 'visible' | 'confirmed' | 'observed' | 'dispatch' | 'ack', start: number) => void;
+  timing?: (stage: Parameters<ChatTiming>[0] | 'prepared' | 'submitted' | 'visible' | 'confirmed' | 'observed' | 'dispatch' | 'ack', start: number) => void;
   report?: (code: string) => void;
   receivedAt?: number;
   observedAt?: number;
@@ -105,16 +105,34 @@ export async function submitPrompt(context: PromptContext, muse: ManagedChat) {
   const { principal, task, store, signal } = context;
   const { taskId, instruction } = task;
   if (task.problemCode === REPLY_PROVENANCE_HELD) return;
-  const chat = await muse.prepare();
+  const preparedChat = await muse.prepare();
   if (context.receivedAt !== undefined) context.timing?.('prepared', context.receivedAt);
   if (signal.aborted) throw new Error('Stopping');
+  const initial = preparedChat.baseline;
+  let known = verifyKnownHistory(context, initial.messages, initial.documentEpoch !== undefined ? preparedChat.targetId : undefined);
+  const refreshed = await preparedChat.wakeIfIdle?.(signal, context.timing);
+  if (signal.aborted) throw new Error('Stopping');
+  if (refreshed) {
+    const { baseline, targetId } = refreshed;
+    if (!targetId || targetId !== preparedChat.targetId || initial.documentEpoch === undefined ||
+        baseline.documentEpoch !== initial.documentEpoch || baseline.busy) throw new KnownHistoryUnverified();
+    // Wake may clip the leading history, but must never add or change a retained row.
+    if (initial.messages.length || baseline.messages.length) {
+      const { trim } = retainedHistory(baseline.messages,
+        { rows: initial.messages, history: initial.messages, confirmed: false, released: true }, targetId);
+      if (!initial.messages.slice(trim).every((row, index) => sameIdentity(row, baseline.messages[index]))) {
+        throw new KnownHistoryUnverified();
+      }
+    }
+    known = verifyKnownHistory(context, baseline.messages, targetId);
+  }
+  const chat = refreshed ?? preparedChat;
   const { baseline } = chat;
   const history = baseline.messages.map(({ id, turn, role }) => ({ id, turn, role }));
   const targetId = baseline.documentEpoch !== undefined ? chat.targetId : undefined;
-  const { exclusions, heldHandoff } = verifyKnownHistory(context, history, targetId);
+  const { exclusions, heldHandoff } = known;
   const priorTurns = new Set([...exclusions.turns, ...history.map(row => row.turn)]);
   const priorIds = new Set(exclusions.ids);
-  await chat.wakeIfIdle?.(signal);
   const heldBodies = heldHandoff && !signal.aborted ? await verifyHeldTurn(context, muse, chat, history, heldHandoff) : undefined;
   if (signal.aborted) throw new Error('Stopping');
   const prepared = store.recordTaskCheckpoint(principal, taskId, {
@@ -124,12 +142,13 @@ export async function submitPrompt(context: PromptContext, muse: ManagedChat) {
   if (!claim.won) return;
   const { action, claimToken } = claim;
   try {
-    await chat.submit(instruction, signal, heldBodies);
+    await chat.submit(instruction, signal, heldBodies, context.timing);
     if (context.receivedAt !== undefined) context.timing?.('submitted', context.receivedAt);
   } catch (error) {
-    if (error instanceof PromptNotDispatched || error instanceof HeldTranscriptChanged) {
-      store.cancelUnsentPrompt(principal, action.actionId, claimToken,
-        error instanceof HeldTranscriptChanged ? 'held-transcript-changed-before-send' : 'muse-logout-before-send');
+    if (error instanceof PromptNotDispatched || error instanceof HeldTranscriptChanged || error instanceof PromptRejectedBeforeInsert) {
+      const reason = error instanceof PromptRejectedBeforeInsert ? 'muse-rejected-before-insert' :
+        error instanceof HeldTranscriptChanged ? 'held-transcript-changed-before-send' : 'muse-logout-before-send';
+      store.cancelUnsentPrompt(principal, action.actionId, claimToken, reason);
       throw error;
     }
     store.recordOutcome(principal, action.actionId, claimToken, 'uncertain');

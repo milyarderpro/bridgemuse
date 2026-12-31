@@ -29,6 +29,9 @@ export interface ChatSnapshot extends ChatBaseline {
 
 export class BusyChat extends Error {}
 
+const IDLE_WAKE_BUDGET_MS = 25_000;
+const IDLE_WAKE_POLL_MS = 250;
+
 type ReadOperation = { kind: 'read'; history?: MessageIdentity[]; outgoing?: MessageIdentity;
   following?: MessageIdentity[]; exclusions?: MessageExclusions; captureDocument?: boolean;
   anchor?: { documentEpoch: number; text: string }; checkReady?: true;
@@ -50,7 +53,7 @@ interface InsertedDraft {
 }
 type ChatInspection = ChatSnapshot | UiStatus | InsertedDraft | undefined;
 interface DraftHandle {
-  evaluate(inspect: (result: ChatInspection) => UiStatus | Promise<UiStatus>): Promise<UiStatus>;
+  evaluate(inspect: (result: ChatInspection) => UiStatus | undefined | Promise<UiStatus | undefined>): Promise<UiStatus | undefined>;
   dispose(): Promise<void>;
 }
 
@@ -69,6 +72,7 @@ export class PromptNotDispatched extends WorkspaceBlocked {
 }
 
 export class HeldTranscriptChanged extends Error {}
+export class PromptRejectedBeforeInsert extends Error {}
 
 /** Runs entirely inside the managed page. Never navigate, clear a draft or guess a control. */
 export function inspectMainChat(operation: ReadOperation | WriteOperation | UiProbe, draft?: ChatInspection,
@@ -307,10 +311,13 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
 }
 
 export function inspectMuseConnection(epoch: number): { status: 'connected' } |
-  { status: 'idle'; wheel?: { x: number; y: number; deltaY: number } } | undefined {
+  { status: 'idle'; wheel?: { x: number; y: number; deltaY: number } } |
+  { status: 'workspace-changed' | 'unfocused' } | undefined {
   if (window.top !== window || location.origin !== 'https://muse.ai' || location.pathname !== '/' ||
-      !['', '?aymh_complete=1'].includes(location.search) || location.hash || performance.timeOrigin !== epoch ||
-      document.visibilityState !== 'visible' || !document.hasFocus()) return;
+      !['', '?aymh_complete=1'].includes(location.search) || location.hash || performance.timeOrigin !== epoch) {
+    return { status: 'workspace-changed' };
+  }
+  if (document.visibilityState !== 'visible' || !document.hasFocus()) return { status: 'unfocused' };
   const labels = Array.from(document.querySelectorAll<HTMLElement>('[data-pel-impression="status_limit_reached_impression"] span[title]'))
     .filter(label => {
       if (label.closest('[data-message-id]') || !label.checkVisibility({ opacityProperty: true, visibilityProperty: true }) ||
@@ -351,11 +358,13 @@ export interface ChatPage extends MuseEvaluationPage {
   evaluate(...args: Parameters<MuseEvaluationPage['evaluate']>): ReturnType<MuseEvaluationPage['evaluate']>;
 }
 
+export type ChatTiming = (stage: 'idle-wake' | 'insert-guard' | 'draft-ready' | 'send-guard' | 'click', start: number) => void;
+
 export interface MainChat {
   baseline: ChatBaseline;
   targetId?: string;
-  wakeIfIdle?(signal: Pick<AbortSignal, 'aborted'>): Promise<void>;
-  submit(text: string, signal: Pick<AbortSignal, 'aborted'>, heldBodies?: readonly ChatMessage[]): Promise<void>;
+  wakeIfIdle?(signal: Pick<AbortSignal, 'aborted'>, timing?: ChatTiming): Promise<MainChat | void>;
+  submit(text: string, signal: Pick<AbortSignal, 'aborted'>, heldBodies?: readonly ChatMessage[], timing?: ChatTiming): Promise<void>;
   read(history: MessageIdentity[], outgoing?: MessageIdentity, following?: MessageIdentity[],
     exclusions?: MessageExclusions): Promise<ChatSnapshot>;
   readReady?(history: MessageIdentity[], outgoing: MessageIdentity, following: MessageIdentity[],
@@ -494,6 +503,10 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
 
   async function prepare(confirmedText?: string): Promise<MainChat> {
     const baseline = await readSnapshot({ kind: 'read', captureDocument: true });
+    return bindBaseline(baseline, confirmedText);
+  }
+
+  function bindBaseline(baseline: ChatBaseline, confirmedText?: string): MainChat {
     if (baseline.busy && confirmedText === undefined) throw new BusyChat('Chat locked');
     let attempted = confirmedText !== undefined;
     let submittedText = confirmedText;
@@ -513,11 +526,14 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         throw sendFailure(error instanceof WorkspaceBlocked ? error.reason : 'workspace-unverified');
       }
     }
-    async function submit(text: string, signal: Pick<AbortSignal, 'aborted'>, heldBodies?: readonly ChatMessage[]) {
+    async function submit(text: string, signal: Pick<AbortSignal, 'aborted'>, heldBodies?: readonly ChatMessage[], timing?: ChatTiming) {
+      let stageStarted = timing ? performance.now() : 0;
       const canInsert = await recheckBeforeSend();
       if ((canInsert && !await canInsert()) || signal.aborted || !current() || attempted || !text.trim()) throw new Error('Editor changed');
       // Textareas normalize CR and CRLF; do not write text the editor cannot retain exactly.
       if (text.includes('\r')) throw new Error('Insert blocked: input-unavailable');
+      timing?.('insert-guard', stageStarted);
+      if (timing) stageStarted = performance.now();
       attempted = true;
       // Keep the actual DOM identities in the page, without mutating the composer to mark it.
       const draft = await page.evaluateHandle(inspectMainChat, { kind: 'insert', baseline, text, heldBodies }).catch(() => {
@@ -526,7 +542,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       let provedNoDispatch = false;
       try {
         const inserted = await draft.evaluate(async result => {
-          if (typeof result !== 'object' || !('root' in result)) return typeof result === 'string' ? result : 'input-unavailable';
+          if (!result || typeof result !== 'object' || !('root' in result)) return typeof result === 'string' ? result : undefined;
           const { root } = result;
           const enabled = () => root.querySelector('button[aria-label="Send"]:enabled:not([aria-disabled="true"])');
           if (typeof MutationObserver !== 'undefined' && !enabled()) {
@@ -544,10 +560,18 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
           return 'ready';
         }).catch(() => { throw sendFailure('draft-unverified'); });
         if (heldBodies && inserted === 'chat-changed') throw new HeldTranscriptChanged();
-        if (inserted !== 'ready') throw new Error(`Insert blocked: ${UI_STATUSES.includes(inserted) ? inserted : 'input-unavailable'}`);
+        if (inserted !== 'ready') {
+          // A recognized status returned by inspectMainChat's insert path precedes the textarea setter.
+          if (inserted && UI_STATUSES.includes(inserted)) throw new PromptRejectedBeforeInsert(`Insert blocked: ${inserted}`);
+          throw sendFailure('draft-unverified');
+        }
         if (signal.aborted || !current()) throw sendFailure('workspace-changed');
+        timing?.('draft-ready', stageStarted);
+        if (timing) stageStarted = performance.now();
         const canSend = await recheckBeforeSend(true);
         if ((canSend && !await canSend()) || signal.aborted || !current()) throw sendFailure('workspace-changed');
+        timing?.('send-guard', stageStarted);
+        if (timing) stageStarted = performance.now();
         let status: UiStatus;
         try {
           status = await page.evaluate(inspectMainChat, { kind: 'send', baseline, text, heldBodies }, draft);
@@ -557,8 +581,10 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         if (heldBodies && status === 'chat-changed') throw new HeldTranscriptChanged();
         if (status !== 'ready') throw sendFailure(UI_STATUSES.includes(status) ? status : 'send-unverified');
         submittedText = text;
+        timing?.('click', stageStarted);
       } catch (error) {
-        provedNoDispatch = error instanceof PromptNotDispatched || error instanceof HeldTranscriptChanged;
+        provedNoDispatch = error instanceof PromptNotDispatched || error instanceof HeldTranscriptChanged ||
+          error instanceof PromptRejectedBeforeInsert;
         throw error;
       } finally {
         await draft.dispose().catch(error => {
@@ -572,33 +598,74 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       return submittedText !== undefined && baseline.documentEpoch !== undefined ?
         { text: submittedText, documentEpoch: baseline.documentEpoch } : undefined;
     }
-    async function wakeIfIdle(signal: Pick<AbortSignal, 'aborted'>) {
+    async function wakeIfIdle(signal: Pick<AbortSignal, 'aborted'>, timing?: ChatTiming) {
       const { documentEpoch } = baseline;
       const mouse = page.mouse;
-      if (!mouse || documentEpoch === undefined || signal.aborted || !current()) return;
-      const idle = await page.evaluate(inspectMuseConnection, documentEpoch);
+      function verifyWorkspace() {
+        if (signal.aborted) throw new Error('Stopping');
+        if (!current()) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
+      }
+      verifyWorkspace();
+      if (!mouse || documentEpoch === undefined) return;
+      async function readConnection(epoch: number) {
+        const connection = await page.evaluate(inspectMuseConnection, epoch);
+        verifyWorkspace();
+        if (connection?.status === 'workspace-changed') throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
+        return connection;
+      }
+      const idle = await readConnection(documentEpoch);
       if (idle?.status !== 'idle') return;
-      const guard = await recheckTarget('insert');
-      if (!idle.wheel || signal.aborted || !current() || (guard && !await guard())) throw new Error('Muse idle');
-      const { x, y, deltaY } = idle.wheel;
-      await mouse.move(x, y);
-      if (!current() || signal.aborted) throw new Error('Muse idle');
-      const positioned = await page.evaluate(inspectMuseConnection, documentEpoch);
-      if (!current() || signal.aborted) throw new Error('Muse idle');
-      if (positioned?.status === 'connected') return;
-      if (positioned?.status === 'idle') {
-        if (positioned.wheel?.x !== x || positioned.wheel.y !== y || positioned.wheel.deltaY !== deltaY) {
-          throw new Error('Muse idle');
+      const started = performance.now();
+      const deadline = started + IDLE_WAKE_BUDGET_MS;
+      function remainingWakeMs() {
+        verifyWorkspace();
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) throw new Error('Muse idle: wake timed out');
+        return remaining;
+      }
+      try {
+        if (!idle.wheel) throw new Error('Muse idle: wake surface unverified');
+        const guard = await recheckTarget('insert');
+        async function verifyTarget() {
+          if (!guard) await recheckTarget('insert');
+          else if (!await guard()) {
+            throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
+          }
+          remainingWakeMs();
         }
-        await mouse.wheel({ deltaY });
+        await verifyTarget();
+        const { x, y, deltaY } = idle.wheel;
+        await mouse.move(x, y);
+        await verifyTarget();
+        let connection = await readConnection(documentEpoch);
+        remainingWakeMs();
+        // Moving the mouse can start reconnecting and temporarily remove the label.
+        if (connection?.status === 'idle') {
+          if (connection.wheel?.x !== x || connection.wheel.y !== y || connection.wheel.deltaY !== deltaY) {
+            throw new Error('Muse idle: wake surface changed');
+          }
+          await mouse.wheel({ deltaY });
+          remainingWakeMs();
+          connection = await readConnection(documentEpoch);
+          remainingWakeMs();
+        }
+        while (connection?.status !== 'connected') {
+          if (connection?.status === 'unfocused') throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
+          await waitForChange(Math.min(IDLE_WAKE_POLL_MS, remainingWakeMs()));
+          remainingWakeMs();
+          connection = await readConnection(documentEpoch);
+          remainingWakeMs();
+        }
+        await verifyTarget();
+      } finally {
+        timing?.('idle-wake', started);
       }
-      // Moving the mouse can already start reconnecting, briefly removing the status label.
-      const deadline = performance.now() + 6_000;
-      while (!signal.aborted && current() && performance.now() < deadline) {
-        if ((await page.evaluate(inspectMuseConnection, documentEpoch))?.status === 'connected') return;
-        await waitForChange(250);
+      const refreshed = await readReadySnapshot({ kind: 'read', checkReady: true, captureDocument: true });
+      verifyWorkspace();
+      if (!refreshed || refreshed.busy || refreshed.documentEpoch !== documentEpoch) {
+        throw new WorkspaceBlocked('control-unavailable', 'Workspace changed after wake');
       }
-      throw new Error('Muse idle');
+      return bindBaseline(refreshed);
     }
     async function readReadySnapshot(operation: ReadOperation) {
       const guard = await recheckTarget();

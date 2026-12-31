@@ -46,6 +46,15 @@ export const GENERAL_HELD_DELIVERY_RELEASED = `${GENERAL_RELEASE_SNAPSHOT} AND p
 const GENERAL_TEXT_ORIGIN = `(EXISTS (SELECT 1 FROM telegram_updates WHERE task_id = tasks.task_id
   AND conversation_id = tasks.conversation_id) OR EXISTS (SELECT 1 FROM general_operator_probes WHERE task_id = tasks.task_id))`;
 
+const CANCELLED_WITHOUT_PROMPT_EFFECT = `status = 'cancelled' AND NOT EXISTS (
+  SELECT 1 FROM action_claims WHERE task_id = tasks.task_id AND NOT (kind = 'prompt' AND status = 'failed'
+    AND (evidence IS 'muse-logout-before-send' OR evidence IS 'held-transcript-changed-before-send'
+      OR evidence IS 'muse-rejected-before-insert' OR evidence IS 'idle-rollover-before-insert')))
+  AND NOT EXISTS (SELECT 1 FROM message_versions WHERE task_id = tasks.task_id)
+  AND NOT EXISTS (SELECT 1 FROM deliveries WHERE task_id = tasks.task_id)
+  AND NOT EXISTS (SELECT 1 FROM files WHERE task_id = tasks.task_id)
+  AND NOT EXISTS (SELECT 1 FROM questions WHERE task_id = tasks.task_id)`;
+
 export interface Task extends Omit<TaskInput, 'agentOrigin'> {
   destination: Destination;
   queuePosition: number;
@@ -134,13 +143,16 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
   /** A rejected handoff with no effects never supersedes the last actual turn. */
   function latestGeneralTurn(principal: Principal, conversationId: string): Task | undefined {
     if (routes.getRoute(principal, conversationId).navigation.kind !== 'main') denied();
-    const row = database.prepare(`${selectTask} WHERE conversation_id = ? AND NOT (
-      status = 'cancelled' AND NOT EXISTS (SELECT 1 FROM action_claims WHERE task_id = tasks.task_id
-        AND NOT (kind = 'prompt' AND status = 'failed' AND (evidence IS 'muse-logout-before-send' OR
-          evidence IS 'held-transcript-changed-before-send')))
-      AND NOT EXISTS (SELECT 1 FROM message_versions WHERE task_id = tasks.task_id))
+    const row = database.prepare(`${selectTask} WHERE conversation_id = ? AND NOT (${CANCELLED_WITHOUT_PROMPT_EFFECT})
       ORDER BY queue_position DESC LIMIT 1`).get(conversationId);
     return row && readTask(row);
+  }
+
+  /** Ignore a stored pre-submit baseline only when the failed prompt proves it never became a turn. */
+  function isCancelledUnsentPrompt(principal: Principal, taskId: string) {
+    const task = getTask(principal, taskId);
+    return task.status === 'cancelled' && !!database.prepare(`SELECT 1 FROM tasks WHERE task_id = ?
+      AND (${CANCELLED_WITHOUT_PROMPT_EFFECT}) AND EXISTS (SELECT 1 FROM action_claims WHERE task_id = tasks.task_id)`).get(taskId);
   }
 
   function isGeneralTextTask(principal: Principal, taskId: string): boolean {
@@ -288,7 +300,7 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
     return getTask(principal, taskId);
   }
 
-  return { admitGeneral, admitGeneralOperatorProbe, enqueueTask, getTask, listTasks, listQueue, listActiveGeneralTasks,
+  return { admitGeneral, admitGeneralOperatorProbe, enqueueTask, getTask, listTasks, listQueue, listActiveGeneralTasks, isCancelledUnsentPrompt,
     isGeneralTextTask, isGeneralSlotReleased, isHeldDeliverySlotReleased, latestGeneralTurn, finishTask, recordTaskCheckpoint,
     writeTaskCheckpoint, writeTaskOutcome };
 }
