@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { TelegramPrincipal } from '../../database/conversation-routes.ts';
 import type { Task } from '../../database/tasks.ts';
-import type { ChatMessage, ChatSnapshot } from '../../muse/main-chat.ts';
+import type { ChatMessage, ChatSnapshot, MessageIdentity } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { BridgeStore } from './general.ts';
 
@@ -14,7 +14,7 @@ export interface PromptContext {
 }
 
 /** Require an append to the observed history, never just a matching last line. */
-export function newMessages(baseline: { messages: Pick<ChatMessage, 'id' | 'turn' | 'role'>[] }, snapshot: ChatSnapshot): ChatMessage[] {
+export function newMessages(baseline: { messages: MessageIdentity[] }, snapshot: ChatSnapshot): ChatMessage[] {
   if (baseline.messages.some((previous, index) => {
     const current = snapshot.messages[index];
     return current?.id !== previous.id || current.turn !== previous.turn || current.role !== previous.role;
@@ -24,7 +24,17 @@ export function newMessages(baseline: { messages: Pick<ChatMessage, 'id' | 'turn
     if (!message.id.trim() || !message.turn.trim() || ids.has(message.id)) throw new Error('Ambiguous message');
     ids.add(message.id);
   }
-  return snapshot.messages.slice(baseline.messages.length);
+  const previousTurns = new Set(baseline.messages.map(row => row.turn));
+  const added: ChatMessage[] = [];
+  for (const row of snapshot.messages.slice(baseline.messages.length)) {
+    if (row.role === 'assistant' && previousTurns.has(row.turn)) {
+      if (!added.length) throw new Error('Unexpected append before prompt');
+      continue;
+    }
+    if (!('text' in row) || typeof row.text !== 'string') throw new Error('Unverified message text');
+    added.push(row);
+  }
+  return added;
 }
 
 export async function submitPrompt(context: PromptContext, muse: ManagedChat) {
@@ -43,7 +53,7 @@ export async function submitPrompt(context: PromptContext, muse: ManagedChat) {
   try {
     await chat.submit(instruction, signal);
     for (let attempt = 0; attempt < 30 && !signal.aborted; attempt++) {
-      const snapshot = await chat.read();
+      const snapshot = await chat.read(history);
       const added = newMessages(baseline, snapshot);
       if (!added.length) {
         await delay(500);

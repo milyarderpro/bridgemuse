@@ -23,15 +23,13 @@ export async function mirrorReplies(context: PromptContext, accepted: {
   const { chat, outgoing } = accepted;
   const baseline = accepted.baseline;
   let snapshot = accepted.snapshot;
-  const knownTurns = new Set(baseline.messages.map(row => row.turn));
   const mirrored = new Map<string, string | undefined>(context.store.listMessages(context.principal, context.task.taskId)
     .filter(row => row.role === 'muse').map(row => [row.museMessageId, undefined]));
   while (!context.signal.aborted) {
-    const [request, ...following] = newMessages(baseline, snapshot);
+    const [request, ...replies] = newMessages(baseline, snapshot);
     if (request?.id !== outgoing.id || request.role !== 'user' || request.turn !== outgoing.turn ||
-        request.text !== outgoing.text || following.some(row => row.role !== 'assistant' ||
-          (row.turn !== request.turn && !knownTurns.has(row.turn)))) throw new Error('Turn changed');
-    const replies = following.filter(row => row.turn === request.turn);
+        request.text !== outgoing.text || replies.some(row => row.role !== 'assistant' ||
+          row.turn !== request.turn)) throw new Error('Turn changed');
     if ([...mirrored.keys()].some((id, index) => replies[index]?.id !== id)) throw new Error('Reply order changed');
     for (const [index, reply] of replies.entries()) {
       if (context.signal.aborted || (!reply.text.trim() && !mirrored.has(reply.id))) break;
@@ -49,6 +47,6 @@ export async function mirrorReplies(context: PromptContext, accepted: {
     // VS1 has no proven completion signal. A DOM mutation only triggers another authorized read.
     if (context.signal.aborted) return;
     await chat.waitForChange();
-    if (!context.signal.aborted) snapshot = await chat.read();
+    if (!context.signal.aborted) snapshot = await chat.read(baseline.messages, { id: outgoing.id, turn: outgoing.turn, role: 'user' });
   }
 }

@@ -1,10 +1,8 @@
-import type { ChatMessage } from '../../muse/main-chat.ts';
+import type { MessageIdentity } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { PromptContext } from './prompt.ts';
 import { mirrorReplies } from './replies.ts';
 import { deliverPart, retryDeadline, type DeliverText } from './text-delivery.ts';
-
-type MessageIdentity = Pick<ChatMessage, 'id' | 'turn' | 'role'>;
 
 function isMessageIdentity(value: unknown): value is MessageIdentity {
   return !!value && typeof value === 'object' && 'id' in value && typeof value.id === 'string' && !!value.id.trim() &&
@@ -86,14 +84,15 @@ export async function recoverGeneralTask(context: PromptContext, muse: ManagedCh
       !('turn' in checkpoint) || typeof checkpoint.turn !== 'string' || !checkpoint.turn.trim()) {
     throw new Error('Checkpoint unverified');
   }
-  const { history, outgoingId, turn } = checkpoint;
+  const { outgoingId, turn } = checkpoint;
+  const history = checkpoint.history.map(({ id, turn, role }) => ({ id, turn, role }));
   const request = store.listMessages(principal, task.taskId).find(row => row.role === 'requester');
   if (history.some(row => row.turn === turn) || request?.museMessageId !== outgoingId || request.position !== 0 ||
       request.version !== 1 || request.content !== task.instruction) throw new Error('Prompt mapping unverified');
 
   const chat = await muse.recover(store, principal, task.taskId);
   if (signal.aborted) return;
-  const snapshot = await chat.read();
+  const snapshot = await chat.read(history, { id: outgoingId, turn, role: 'user' });
   await mirrorReplies(context, { chat, snapshot, baseline: { messages: history },
     outgoing: { id: outgoingId, turn, role: 'user', text: request.content } }, send);
 }

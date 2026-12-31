@@ -7,13 +7,13 @@ import { openBridgeStore } from '../../../src/database/bridge-store.ts';
 import { submitPrompt } from '../../../src/features/messaging/prompt.ts';
 import { recoverGeneralTask, recoverStoredDelivery } from '../../../src/features/messaging/recover.ts';
 import { mirrorMessage } from '../../../src/features/messaging/replies.ts';
-import type { ChatMessage } from '../../../src/muse/main-chat.ts';
+import type { ChatMessage, MessageIdentity } from '../../../src/muse/main-chat.ts';
 import { TelegramRateLimited } from '../../../src/telegram/delivery.ts';
 import { owner, trustedAccess } from '../../database/fixtures.ts';
 
 const principal = owner('bot-a', { kind: 'main' });
 const seed = { conversationId: 'main', messageId: 1, updateId: 1, text: 'synthetic\n質問' };
-const old: ChatMessage = { id: 'old', turn: 'old-turn', role: 'assistant', text: 'synthetic history' };
+const old: MessageIdentity = { id: 'old', turn: 'old-turn', role: 'assistant' };
 const outgoing: ChatMessage = { id: 'out', turn: 'turn', role: 'user', text: seed.text };
 const answer: ChatMessage = { id: 'answer', turn: 'turn', role: 'assistant', text: `${'a'.repeat(4096)}tail` };
 
@@ -35,8 +35,14 @@ for (const mode of ['definite', 'superseded', 'ambiguous', 'question', 'foreign'
       },
       async recover() {
         observations++;
-        return { async read() { return { busy: true, messages: afterRestart }; },
-          async waitForChange() { signal.aborted = true; } };
+        return {
+          async read(history: MessageIdentity[], confirmed?: MessageIdentity) {
+            assert.deepEqual(history, [old]);
+            assert.deepEqual(confirmed, { id: outgoing.id, turn: outgoing.turn, role: 'user' });
+            return { busy: true, messages: afterRestart };
+          },
+          async waitForChange() { signal.aborted = true; },
+        };
       },
       async disconnect() {},
     };
@@ -51,6 +57,8 @@ for (const mode of ['definite', 'superseded', 'ambiguous', 'question', 'foreign'
       taskId = admitted.task.taskId;
       const context = { store, principal, task: admitted.task, signal };
       assert.ok(await submitPrompt(context, muse));
+      assert.deepEqual(JSON.parse(store.getTask(principal, taskId).checkpoint ?? 'null'),
+        { history: [old], outgoingId: outgoing.id, turn: outgoing.turn });
       if (mode === 'question') {
         store.saveMessage(principal, { taskId, museMessageId: answer.id, position: 1, version: 1, role: 'muse', content: 'Continue?' });
         store.activateQuestion(principal, { taskId, museMessageId: answer.id, version: 1, options: [] });

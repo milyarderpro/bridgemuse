@@ -28,11 +28,11 @@ test('entry keeps polling while one claimed turn mirrors progress and result to 
     const submitted = Promise.withResolvers<void>();
     const secondPoll = Promise.withResolvers<void>();
     const done = Promise.withResolvers<void>();
-    const history: ChatMessage[] = [{ id: 'old', turn: 'prior', role: 'assistant', text: 'history' }];
+    const history = [{ id: 'old', turn: 'prior', role: 'assistant' }] satisfies MainChat['baseline']['messages'];
     const outgoing: ChatMessage = { id: 'out', turn: 'new', role: 'user', text: input.text };
     const progress: ChatMessage = { id: 'a', turn: 'new', role: 'assistant', text: 'progress' };
     const answer: ChatMessage = { id: 'b', turn: 'new', role: 'assistant', text: 'answer\nline' };
-    const late: ChatMessage = { id: 'late', turn: 'prior', role: 'assistant', text: 'older result' };
+    const late = { id: 'late', turn: 'prior', role: 'assistant' } as const;
     let reads = 0;
     const chat: MainChat = {
       baseline: { busy: false, messages: history },
@@ -42,7 +42,9 @@ test('entry keeps polling while one claimed turn mirrors progress and result to 
         submitted.resolve();
         await secondPoll.promise;
       },
-      async read() {
+      async read(prefix, confirmed) {
+        assert.deepEqual(prefix, history);
+        assert.deepEqual(confirmed, reads === 0 ? undefined : { id: 'out', turn: 'new', role: 'user' });
         reads++;
         const messages = [...history, outgoing, late, progress];
         if (reads >= 3) messages.push(answer);

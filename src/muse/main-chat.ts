@@ -4,22 +4,30 @@ import type { BlockReason, ProfilePage } from '../browser/session-control.ts';
 import type { AgentProfile } from '../config/account-access.ts';
 import type { MuseEvaluationPage } from './muse-session.ts';
 
-export interface ChatMessage {
+export interface MessageIdentity {
   id: string;
   turn: string;
   role: 'user' | 'assistant';
+}
+
+export interface ChatMessage extends MessageIdentity {
   text: string;
 }
 
+export interface ChatBaseline {
+  messages: MessageIdentity[];
+  busy: boolean;
+}
+
 export interface ChatSnapshot {
-  messages: ChatMessage[];
+  messages: (MessageIdentity | ChatMessage)[];
   busy: boolean;
 }
 
 export class BusyChat extends Error {}
 
-type ReadOperation = { kind: 'read' };
-type WriteOperation = { kind: 'insert' | 'send'; baseline: ChatSnapshot; text: string };
+type ReadOperation = { kind: 'read'; history?: MessageIdentity[]; outgoing?: MessageIdentity };
+type WriteOperation = { kind: 'insert' | 'send'; baseline: ChatBaseline; text: string };
 type UiProbe = { kind: 'preflight' };
 const UI_STATUSES = ['ready', 'not-main', 'page-obstructed', 'editor-unsafe', 'login-conflict', 'busy',
   'composer-unverified', 'composer-changed', 'draft-mismatch', 'chat-changed', 'chats-unverified',
@@ -68,9 +76,11 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   if (operation.kind === 'send' ? editor.value !== operation.text : editor.value !== '') {
     return blocked(operation.kind === 'send' ? 'draft-mismatch' : 'editor-unsafe');
   }
+  // Never inspect labels inside a restored message, or a control wrapping the transcript.
+  const messageSelector = '[data-message-id], [data-message-role="user"], [data-message-role="assistant"]';
   const allControls = Array.from(document.querySelectorAll<HTMLElement>(
     'button, [role="button"], a, [role="link"], input[type="submit"], input[type="button"], input[type="image"], [aria-label="Send" i]',
-  ));
+  )).filter(control => !control.closest(messageSelector) && !control.querySelector(messageSelector));
   const controls = allControls.filter(visible);
   const labels = (control: HTMLElement) => [control.innerText?.trim(), control.title, control.getAttribute('aria-label'),
     control.matches('input[type="submit"], input[type="button"]') ? control.getAttribute('value') : null];
@@ -119,25 +129,52 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
           (markedRoot && send.closest(composerSelector) !== root) || send.form !== form ||
           (form && (!form.contains(editor) || !form.contains(send)))) return blocked('send-unbound');
     }
-    if (operation.kind === 'preflight') {
-      return Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set ? 'ready' : 'input-unavailable';
-    }
   }
-  const messages: ChatMessage[] = [];
+
+  // Prove the complete ordered identity prefix before touching any message body.
+  const messages: ChatSnapshot['messages'] = [];
+  const rows: HTMLElement[] = [];
   const ids = new Set<string>();
-  for (const row of document.querySelectorAll<HTMLElement>('[data-message-id]')) {
-    if (row.closest('aside, nav, [role="menu"], [role="navigation"], [role="complementary"]')) continue;
+  for (const row of document.querySelectorAll<HTMLElement>(messageSelector)) {
+    if (row.closest('aside, nav, [role="menu"], [role="navigation"], [role="complementary"], [role="status"]')) continue;
     const { messageId: id, messageRole: role, messageTurnId: turn } = row.dataset;
-    if (role !== 'user' && role !== 'assistant') continue;
-    if (!id?.trim() || !turn?.trim() || ids.has(id) || row.parentElement?.closest('[data-message-id]')) return blocked('chat-changed');
+    if (role === 'status') continue;
+    if ((role !== 'user' && role !== 'assistant') || !id?.trim() || id !== id.trim() ||
+        !turn?.trim() || turn !== turn.trim() || ids.has(id) ||
+        row.parentElement?.closest('[data-message-id]') || !visible(row)) return blocked('chat-changed');
     ids.add(id);
-    // A message with embedded controls has no proven plain-text boundary in VS1.
-    if (!visible(row) || row.querySelector('button, [role="button"], [role="menu"], [role="status"], nav, aside')) return blocked('chat-changed');
-    messages.push({ id, turn, role, text: row.innerText });
+    messages.push({ id, turn, role });
+    rows.push(row);
+  }
+  if (operation.kind === 'preflight') {
+    return Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set ? 'ready' : 'input-unavailable';
   }
   const snapshot = { messages, busy };
-  if (operation.kind === 'read') return snapshot;
-  if (JSON.stringify(snapshot) !== JSON.stringify(operation.baseline)) return blocked('chat-changed');
+  const history = operation.kind === 'read' ? operation.history : operation.baseline.messages;
+  if (!history) return snapshot;
+  if (history.some((previous, index) => {
+    const current = messages[index];
+    return current?.id !== previous.id || current.turn !== previous.turn || current.role !== previous.role;
+  })) return blocked('chat-changed');
+
+  if (operation.kind === 'read') {
+    const request = messages[history.length];
+    if (!request) return operation.outgoing ? undefined : snapshot;
+    const priorTurns = new Set(history.map(message => message.turn));
+    if (request.role !== 'user' || priorTurns.has(request.turn) || (operation.outgoing &&
+        (request.id !== operation.outgoing.id || request.turn !== operation.outgoing.turn))) return;
+    if (messages.slice(history.length + 1).some(message => message.role !== 'assistant' ||
+        (message.turn !== request.turn && !priorTurns.has(message.turn)))) return;
+    for (let index = history.length; index < messages.length; index++) {
+      const identity = messages[index];
+      if (identity.turn !== request.turn) continue; // A late result from an older turn stays metadata-only.
+      const text = readMessageText(rows[index]);
+      if (text === undefined) return;
+      messages[index] = { ...identity, text };
+    }
+    return snapshot;
+  }
+  if (messages.length !== history.length || busy !== operation.baseline.busy) return blocked('chat-changed');
   if (operation.kind === 'insert') {
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
     if (!setter || !root) return blocked('input-unavailable');
@@ -149,6 +186,38 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   draft.used = true;
   send.click();
   return 'ready';
+
+  function readMessageText(row: HTMLElement): string | undefined {
+    const boundary = '[data-hatch-plain-text], [data-hatch-markdown-streaming]';
+    const candidates = row.querySelectorAll<HTMLElement>(boundary);
+    if (candidates.length > 1 || (row.matches(boundary) && candidates.length)) return;
+    const content = candidates[0] ?? row;
+    const unsafe = 'button, a, input, textarea, select, form, [role], [contenteditable], [tabindex], [onclick], [data-message-id], ' +
+      'nav, aside, menu, details, summary, img, svg, canvas, audio, video, iframe, object, embed, script, style, template, ' +
+      '[hidden], [aria-hidden="true"], [data-activity-id], [data-hatch-activity], [data-hatch-surrogate]';
+    if (!visible(content) || content.querySelector(unsafe) || row.matches(
+      '[hidden], [aria-hidden="true"], [data-hatch-surrogate], [data-hatch-activity], [data-activity-id], [role="button"], [role="menuitem"]',
+    )) return;
+    if (content !== row) {
+      // Walk only the path to the text. A single textless action may sit beside it, never inside it.
+      let hasOptions = false;
+      function isolated(parent: Element): boolean {
+        for (const child of parent.childNodes) {
+          if (child === content || child.nodeType === 8) continue;
+          if (child.nodeType === 3 && !child.textContent?.trim()) continue;
+          if (!(child instanceof HTMLElement)) return false;
+          if (child.matches('button[aria-label="More options"]')) {
+            if (hasOptions || child.textContent?.trim() || child.contains(content) ||
+                child.querySelector('button, a, input, [role="button"], [role="menu"]')) return false;
+            hasOptions = true;
+          } else if (!child.matches('div, span, section') || child.matches(unsafe) || !isolated(child)) return false;
+        }
+        return true;
+      }
+      if (content.matches(unsafe) || !isolated(row)) return;
+    }
+    return content.innerText;
+  }
 }
 
 export interface ChatPage extends MuseEvaluationPage {
@@ -161,9 +230,9 @@ export interface ChatPage extends MuseEvaluationPage {
 }
 
 export interface MainChat {
-  baseline: ChatSnapshot;
+  baseline: ChatBaseline;
   submit(text: string, signal: Pick<AbortSignal, 'aborted'>): Promise<void>;
-  read(): Promise<ChatSnapshot>;
+  read(history: MessageIdentity[], outgoing?: MessageIdentity): Promise<ChatSnapshot>;
   waitForChange(): Promise<void>;
 }
 
@@ -224,9 +293,9 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
     return status;
   }
 
-  async function read(): Promise<ChatSnapshot> {
+  async function read(history?: MessageIdentity[], outgoing?: MessageIdentity): Promise<ChatSnapshot> {
     await recheckTarget();
-    const snapshot = await page.evaluate(inspectMainChat, { kind: 'read' });
+    const snapshot = await page.evaluate(inspectMainChat, { kind: 'read', history, outgoing });
     if (!snapshot || !current()) throw new Error('Main chat unavailable');
     return snapshot;
   }

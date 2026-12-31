@@ -7,7 +7,8 @@ import { owner, trustedAccess } from '../../database/fixtures.ts';
 test('identical history, ambiguous new turns and duplicate outgoing IDs never confirm the prompt', async () => {
   const old = { id: 'old', turn: 'first', role: 'user', text: 'sample' } as const;
   const current = { ...old, id: 'new', turn: 'second' };
-  for (const messages of [[old, { ...current, turn: 'first' }], [old, current, current], [old, current,
+  const unrelated = { id: 'late', turn: 'first', role: 'assistant' } as const;
+  for (const messages of [[old, unrelated, current], [old, { ...current, turn: 'first' }], [old, current, current], [old, current,
     { ...current, id: 'other', turn: 'third' }], [current], [old, { ...current, text: 'different' }]]) {
     using store = openBridgeStore(':memory:', trustedAccess());
     const principal = owner('bot-a', { kind: 'main' });

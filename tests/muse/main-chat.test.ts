@@ -4,7 +4,52 @@ import { runInNewContext } from 'node:vm';
 import { BrowserSession } from '../../src/browser/browser-session.ts';
 import { inspectMainChat, prepareMainChat, type ChatPage } from '../../src/muse/main-chat.ts';
 
-function composer(marked = false) {
+class MessageElement {
+  nodeType = 1;
+  dataset: { messageId?: string; messageRole?: string; messageTurnId?: string } = {};
+  childNodes: MessageElement[] = [];
+  visible = true;
+  nested = false;
+  readonly selector: string;
+  readonly textContent: string;
+  constructor(selector: string, text = '') {
+    this.selector = selector;
+    this.textContent = text;
+  }
+  get innerText(): string {
+    if (this.dataset.messageTurnId === 'old') assert.fail('read historical content');
+    return this.textContent;
+  }
+  checkVisibility() { return this.visible; }
+  getClientRects() { return [1]; }
+  get parentElement(): MessageElement | null { return this.nested ? this : null; }
+  closest(selector: string) { return selector === '[data-message-id]' && this.nested ? this : null; }
+  matches(selector: string) { return selector.split(', ').includes(this.selector); }
+  contains(element: MessageElement): boolean { return this === element || this.childNodes.some(child => child.contains(element)); }
+  querySelectorAll(selector: string): MessageElement[] {
+    return this.childNodes.flatMap(child => {
+      const descendants = child.querySelectorAll(selector);
+      return child.matches(selector) ? [child, ...descendants] : descendants;
+    });
+  }
+  querySelector(selector: string) { return this.querySelectorAll(selector)[0]; }
+}
+
+function message(id: string, role: string, turn: string, text = '') {
+  const row = new MessageElement('[data-message-id]', text);
+  row.dataset = { messageId: id, messageRole: role, messageTurnId: turn };
+  return row;
+}
+
+function restoredRows() {
+  const user = message('a', 'user', 'old');
+  const assistant = message('b', 'assistant', 'old');
+  user.childNodes.push(new MessageElement('button[aria-label="More options"]'));
+  assistant.childNodes.push(new MessageElement('button'), new MessageElement('button'));
+  return [user, assistant];
+}
+
+function composer(marked = false, rows: object[] = []) {
   const effects = { writes: 0, inputs: 0, clicks: 0 };
   const form = {
     contains: (element: Control) => element.form === form,
@@ -31,6 +76,7 @@ function composer(marked = false) {
     getClientRects() { return [1]; }
     matches(selector: string) { return !selector.includes('[type=') && this.enabled; }
     closest(selector: string) { return selector.includes('data-hatch-composer-') ? this.root : null; }
+    querySelector() { return null; }
     getAttribute(name: string) { return name === 'aria-label' ? this.label : null; }
     click() { effects.clicks++; }
     label: string;
@@ -56,18 +102,16 @@ function composer(marked = false) {
       if (selector === 'textarea') return editors;
       if (selector.startsWith('div[data-hatch-composer-chrome]')) return root ? [root] : [];
       if (selector.startsWith('button')) return selector.includes('a,') ? [...buttons, ...links] : buttons;
-      if (selector === '[data-message-id]' && !allowHistory) assert.fail('preflight inspected history');
+      if (selector.startsWith('[data-message-id]')) return rows;
       return [];
     },
   };
   const scope = { location, document };
   Object.assign(scope, { top: scope });
-  let allowHistory = true;
   let draft: unknown;
-  const inspect = (operation: { kind: string }, receipt?: unknown) => {
-    allowHistory = operation.kind !== 'preflight';
+  const inspect = (operation: { kind: string; [key: string]: unknown }, receipt?: unknown) => {
     return runInNewContext(`(${inspectMainChat.toString()})(operation, receipt)`, {
-      window: scope, HTMLButtonElement: Control, HTMLTextAreaElement: Editor, Event,
+      window: scope, HTMLButtonElement: Control, HTMLTextAreaElement: Editor, HTMLElement: MessageElement, Event,
       operation, receipt,
     });
   };
@@ -101,7 +145,7 @@ test('page probe rejects side chats, foreign drafts and disabled or duplicated e
   editors.pop();
 });
 
-test('preflight reports the same Send guards as insertion and click, without reading history or changing the page', () => {
+test('preflight reports the same Send guards as insertion and click without reading message text or changing the page', () => {
   for (const [issue, expected] of [['missing', 'send-missing'], ['hidden', 'send-missing'], ['disabled', 'send-disabled'],
     ['duplicate', 'send-ambiguous'], ['unrelated', 'send-unbound'], ['unowned', 'composer-unverified']]) {
     const { execute, editor, effects, send, buttons, Control } = composer();
@@ -281,6 +325,109 @@ for (const [change, reason] of [
   });
 }
 
+test('restored interactive rows stay identity-only through preflight, insert, click and subsequent reads', () => {
+  const rows = restoredRows();
+  const { inspect, execute, buttons, Control, effects, send, editor } = composer(true, rows);
+  const task = new Control('Send');
+  Object.assign(task, { closest: () => rows[1] });
+  Object.defineProperty(task, 'innerText', { get() { assert.fail('old control label'); } });
+  buttons.push(task);
+  assert.equal(execute('preflight'), 'ready');
+  const baseline = execute('read');
+  assert.deepEqual(JSON.parse(JSON.stringify(baseline)), { busy: false, messages: [
+    { id: 'a', turn: 'old', role: 'user' }, { id: 'b', turn: 'old', role: 'assistant' },
+  ] });
+  const draft = inspect({ kind: 'insert', baseline, text: 'sample' });
+  buttons.push(send);
+  assert.equal(inspect({ kind: 'send', baseline, text: 'sample' }, draft), 'ready');
+  assert.deepEqual(effects, { writes: 1, inputs: 1, clicks: 1 });
+  editor.draft = ''; // The app consumed the submitted draft.
+  const user = message('c', 'user', 'fresh');
+  const answer = message('d', 'assistant', 'fresh');
+  const plain = new MessageElement('[data-hatch-plain-text]', 'sample');
+  const stream = new MessageElement('[data-hatch-markdown-streaming]', 'result\nline');
+  user.childNodes.push(plain, new MessageElement('button[aria-label="More options"]'));
+  answer.childNodes.push(stream, new MessageElement('button[aria-label="More options"]'));
+  rows.push(user, answer, message('e', 'assistant', 'old'));
+  const outgoing = { id: 'c', turn: 'fresh', role: 'user' };
+  const read = () => inspect({ kind: 'read', history: baseline.messages, outgoing });
+  const expected = [...baseline.messages, { ...outgoing, text: 'sample' },
+    { id: 'd', turn: 'fresh', role: 'assistant', text: 'result\nline' }, { id: 'e', turn: 'old', role: 'assistant' }];
+  assert.deepEqual(structuredClone(read().messages), structuredClone(expected));
+  rows.reverse();
+  assert.equal(read(), undefined);
+  rows.reverse();
+  rows[0].dataset.messageRole = 'assistant';
+  assert.equal(read(), undefined);
+  rows[0].dataset.messageRole = 'user';
+  rows[1].dataset.messageTurnId = 'changed';
+  assert.equal(read(), undefined);
+  rows[1].dataset.messageTurnId = 'old';
+  rows.shift();
+  assert.equal(read(), undefined);
+});
+
+test('preflight rejects broken identities; changes before either composer effect do not authorize a write or click', () => {
+  for (const issue of ['duplicate', 'missing id', 'missing turn', 'hidden', 'nested', 'unknown role']) {
+    const rows = restoredRows();
+    const { execute, inspect, effects, editor, buttons, send } = composer(true, rows);
+    const baseline = execute('read');
+    const draft = inspect({ kind: 'insert', baseline, text: 'sample' });
+    buttons.push(send);
+    const row = rows[1];
+    if (issue === 'duplicate') row.dataset.messageId = 'a';
+    if (issue === 'missing id') delete row.dataset.messageId;
+    if (issue === 'missing turn') delete row.dataset.messageTurnId;
+    if (issue === 'hidden') row.visible = false;
+    if (issue === 'nested') row.nested = true;
+    if (issue === 'unknown role') row.dataset.messageRole = 'unknown';
+    assert.equal(inspect({ kind: 'send', baseline, text: 'sample' }, draft), 'chat-changed', issue);
+    assert.equal(editor.value, 'sample');
+    editor.draft = '';
+    assert.equal(execute('preflight'), 'chat-changed', issue);
+    assert.equal(inspect({ kind: 'insert', baseline, text: 'sample' }), 'chat-changed', issue);
+    assert.deepEqual(effects, { writes: 1, inputs: 1, clicks: 0 });
+  }
+});
+
+test('new rows need an unambiguous task turn and plain text, never a mixed row or action label', () => {
+  const rows = restoredRows();
+  const { inspect, execute } = composer(true, rows);
+  const history = execute('read').messages;
+  const user = message('c', 'user', 'fresh', 'sample');
+  const reply = message('d', 'assistant', 'fresh', 'clean');
+  rows.push(user, reply);
+  const read = () => inspect({ kind: 'read', history });
+  assert.equal(read().messages[3].text, 'clean');
+  user.dataset.messageTurnId = 'old';
+  assert.equal(read(), undefined);
+  user.dataset.messageTurnId = 'fresh';
+  reply.dataset.messageRole = 'user';
+  assert.equal(read(), undefined);
+  reply.dataset.messageRole = 'assistant';
+  reply.dataset.messageTurnId = 'foreign';
+  assert.equal(read(), undefined);
+  reply.dataset.messageTurnId = 'fresh';
+  assert.equal(inspect({ kind: 'read', history, outgoing: { id: 'other', turn: 'fresh', role: 'user' } }), undefined);
+  const body = new MessageElement('[data-hatch-plain-text]', 'only body');
+  for (const unsafe of ['button', '[role]', 'aside', 'img', 'a', '[data-hatch-surrogate]']) {
+    reply.childNodes = [new MessageElement(unsafe)];
+    assert.equal(read(), undefined, unsafe);
+    body.childNodes = [new MessageElement(unsafe)];
+    reply.childNodes = [body];
+    assert.equal(read(), undefined, unsafe);
+    body.childNodes = [];
+    reply.childNodes.push(new MessageElement(unsafe));
+    assert.equal(read(), undefined, unsafe);
+  }
+  reply.childNodes = [body, new MessageElement('[data-hatch-markdown-streaming]')];
+  assert.equal(read(), undefined);
+  reply.childNodes = [body, new MessageElement('button[aria-label="More options"]', 'extra')];
+  assert.equal(read(), undefined);
+  reply.childNodes = [body, Object.assign(new MessageElement('text', 'extra'), { nodeType: 3 })];
+  assert.equal(read(), undefined);
+});
+
 test('DOM reader ignores sidebar, menu and activity while requiring unique message and turn identities', () => {
   const row = (id: string, role: string, turn = 'turn') => ({
     dataset: { messageId: id, messageRole: role, messageTurnId: turn }, innerText: id,
@@ -292,7 +439,7 @@ test('DOM reader ignores sidebar, menu and activity while requiring unique messa
     querySelectorAll(selector: string) {
       if (selector === 'textarea') return [{ value: '', matches: () => true, closest: () => null,
         checkVisibility: () => true, getClientRects: () => [1] }];
-      if (selector === '[data-message-id]') return rows;
+      if (selector.startsWith('[data-message-id]')) return rows;
       return [];
     },
   };
