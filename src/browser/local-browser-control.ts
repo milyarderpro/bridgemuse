@@ -60,6 +60,14 @@ export class LocalBrowserControl<Page> implements BrowserProcessControl<Page> {
       generation.sdk === expected.sdk && generation.isCurrent(profileId, expected.surface);
   }
 
+  async checkBoundTarget(location: LocalBrowserLocation, profileId: string, expected: ExpectedProfile<Page>, writing: boolean) {
+    const generation = this.generation;
+    if (!isLocalDesktop(location) || this.launchUnresolved || generation?.id !== expected.processId ||
+        generation.sdk !== expected.sdk) return;
+    const current = await generation.checkBoundTarget(profileId, expected.surface, writing);
+    if (current) return async () => await current() && this.generation === generation && !this.launchUnresolved;
+  }
+
   async relaunchIfStillDead(location: LocalBrowserLocation, processId: string): Promise<void> {
     if (!isLocalDesktop(location) || this.generation?.id !== processId || this.generation.status !== 'dead') {
       throw new Error('No confirmed dead owned generation');

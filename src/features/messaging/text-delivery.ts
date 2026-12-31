@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { TelegramTextPart } from '../../database/deliveries.ts';
 import type { Task } from '../../database/tasks.ts';
-import { TelegramRateLimited, type TextPartChange } from '../../telegram/delivery.ts';
+import { TelegramDeliveryFailure, TelegramRateLimited, type TextPartChange } from '../../telegram/delivery.ts';
 import type { PromptContext } from './prompt.ts';
 
 export type DeliverText = (destination: Task['destination'], text: string, change?: TextPartChange) => Promise<string>;
@@ -91,21 +91,37 @@ export async function deliverPart(context: PromptContext, delivery: Delivery, op
   const change = operation.kind === 'send' ? undefined : { kind: operation.kind, messageId: operation.messageId };
   const content = operation.kind === 'delete' ? '' : operation.text;
   let telegramId: string;
+  if (context.observedAt !== undefined) context.timing?.('dispatch', context.observedAt);
   try {
     const receipt = positiveMessageId(await send(action.destination, content, change));
-    if (!receipt || (change && receipt !== change.messageId)) throw new Error('Delivery receipt mismatch');
+    if (!receipt || (change && receipt !== change.messageId)) throw new TelegramDeliveryFailure('receipt-invalid');
     telegramId = receipt;
   } catch (error) {
     if (error instanceof TelegramRateLimited) {
       const retryAt = BigInt(Date.now()) + BigInt(error.retryAfterSeconds) * 1_000n;
       store.recordOutcome(principal, action.actionId, claimToken, 'failed', `telegram-rate-limited.${retryAt}`);
+      context.report?.('messaging: Telegram delivery rate-limited');
       if (action.attempt < MAX_DELIVERY_ATTEMPTS) throw new DeliveryCoolingDown();
       throw new Error('Delivery rejected');
     }
-    store.recordOutcome(principal, action.actionId, claimToken, 'uncertain');
-    throw new Error('Delivery unconfirmed');
+    const failure = error instanceof TelegramDeliveryFailure ? error : new TelegramDeliveryFailure('unexpected');
+    const { code, apiCode } = failure;
+    const diagnostic = apiCode === undefined ? code : `${code}.${apiCode}`;
+    // Only an explicit rejection of a new message rules out delivery here. An edit can
+    // be rejected even when the destination already contains the desired text.
+    const rejected = code === 'destination-mismatch' || code === 'mapping-invalid' ||
+      (operation.kind === 'send' && code === 'api-rejected' && (apiCode === 400 || apiCode === 403));
+    store.recordOutcome(principal, action.actionId, claimToken, rejected ? 'failed' : 'uncertain', `telegram-${diagnostic}`);
+    context.report?.(`messaging: Telegram delivery ${diagnostic}`);
+    throw new Error(rejected ? 'Delivery rejected' : 'Delivery unconfirmed');
   }
-  store.recordOutcome(principal, action.actionId, claimToken, 'confirmed', change?.kind === 'delete' ? DELETED : telegramId);
+  try {
+    store.recordOutcome(principal, action.actionId, claimToken, 'confirmed', change?.kind === 'delete' ? DELETED : telegramId);
+  } catch (error) {
+    context.report?.('messaging: Telegram receipt persistence failed');
+    throw error;
+  }
+  if (context.observedAt !== undefined) context.timing?.('ack', context.observedAt);
 }
 
 /** Rebuild the same per-part operations from immutable message versions and confirmed claims. */

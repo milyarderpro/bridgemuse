@@ -62,6 +62,39 @@ test('legacy recovery accepts its exact saved prefix with an intervening row and
     [[outgoing.id, 'requester'], [answer.id, 'muse']]);
 });
 
+test('retrying a rejected reply restores the original chat without another prompt or delivery', async t => {
+  using store = openBridgeStore(':memory:', trustedAccess());
+  store.saveRoute(principal, { conversationId: 'main', profileId: 'profile-a', title: 'General' });
+  const admission = store.admitGeneral(principal, seed);
+  assert.ok(admission.decision === 'accepted');
+  const { task } = admission;
+  const context = { store, principal, task, signal: new AbortController().signal };
+  const reply = { ...answer, text: 'One stored reply' };
+  const baseline = { messages: [old], busy: false, documentEpoch: 1 };
+  const full = { ...baseline, messages: [old, outgoing, reply] };
+  const reader = { targetId: 'original-target', async read() { return full; }, async readReady() { return full; },
+    async waitForChange() { assert.fail('Expected a stable observation'); } };
+  let submissions = 0;
+  const accepted = await submitPrompt(context, { async prepare() { return { ...reader, baseline,
+    async submit() { submissions++; } }; }, async disconnect() {} });
+  assert.ok(accepted);
+  await assert.rejects(mirrorMessage(context, reply, 1, async () => { throw new TelegramRateLimited(1); }), /retry pending/);
+  const failed = store.listTaskActions(principal, task.taskId).find(a => a.status === 'failed');
+  assert.ok(failed?.evidence);
+  t.mock.timers.enable({ apis: ['Date'], now: Number(failed.evidence.split('.')[1]) });
+  let retries = 0;
+  let observers = 0;
+  await recoverGeneralTask(context, {
+    async prepare(): Promise<never> { return assert.fail('No prompt replay'); },
+    async recover() { return { ...reader, async resume() { return { ...reader, baseline: full }; } }; },
+    async disconnect() {},
+  }, async (_destination, text) => { assert.equal(text, reply.text); retries++; return '17'; }, () => { observers++; });
+  assert.deepEqual([submissions, retries, observers], [1, 1, 1]);
+  assert.ok(store.isGeneralSlotReleased(principal, task.taskId));
+  assert.deepEqual(store.listTaskActions(principal, task.taskId).map(a => [a.kind, a.status, a.attempt]),
+    [['prompt', 'confirmed', 1], ['delivery', 'confirmed', 2]]);
+});
+
 for (const restart of [false, true]) {
   test(`stored retry continues later saved replies in order (restart: ${restart})`, async t => {
     const directory = mkdtempSync(join(tmpdir(), 'bridge-recovery-'));

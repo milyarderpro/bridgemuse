@@ -5,12 +5,15 @@ import type { BlockReason, BrowserProcessControl, BrowserSessionOptions, Profile
 import { createLinuxBrowserControl } from '../browser/linux-browser-control.ts';
 import type { WorkspaceStage } from '../browser/local-browser-platform.ts';
 import type { Principal } from '../database/conversation-routes.ts';
+import type { openBridgeStore } from '../database/bridge-store.ts';
 import { planTaskRecovery } from '../recovery/task-recovery.ts';
 import { observeMuse } from './muse-session.ts';
 import { bindMainChat, prepareMainChat, WorkspaceBlocked, type ChatPage, type MainChat, type SendProblem, type UiStatus } from './main-chat.ts';
 
-type RecoveryStore = Parameters<typeof planTaskRecovery>[0]['store'];
-export type ChatObserver = Pick<MainChat, 'read' | 'readReady' | 'waitForChange' | 'targetId'>;
+type RecoveryStore = Parameters<typeof planTaskRecovery>[0]['store'] & Pick<ReturnType<typeof openBridgeStore>, 'isGeneralSlotReleased'>;
+export type ChatObserver = Pick<MainChat, 'read' | 'readReady' | 'waitForChange' | 'targetId'> & {
+  resume?(text: string): Promise<ChatObserver & Pick<MainChat, 'baseline'>>;
+};
 
 export interface ManagedChat {
   prepare(): Promise<MainChat>;
@@ -65,12 +68,22 @@ export function bindManagedChat(binding: Readonly<AccountBinding>, control: Brow
     return checked.status;
   }
   async function recover(store: RecoveryStore, principal: Principal, taskId: string): Promise<ChatObserver> {
-    // A disconnected or restarted app has no proof that it owns a running browser.
-    if (!startup) throw new Error('Recovery workspace not initialized');
-    await startup;
+    // Cold observation is safe after a confirmed round trip. It never resubmits the prompt.
+    const cold = !startup;
+    if (cold && !store.isGeneralSlotReleased(principal, taskId)) {
+      const { actions } = store.readTaskRecoverySnapshot(principal, taskId);
+      if (!actions.some(a => a.kind === 'delivery') || !actions.some(a => a.kind === 'prompt') ||
+          actions.some(a => a.status !== 'confirmed')) throw new Error('Recovery workspace not initialized');
+    }
+    if (startup) await startup;
     const browser = {
       hasBinding: session.hasBinding.bind(session),
-      ensureReady: session.ensureExistingReady.bind(session),
+      async ensureReady(id: string) {
+        if (!cold) return session.ensureExistingReady(id);
+        startup ??= control.start();
+        await startup;
+        return session.ensureReady(id);
+      },
       recheckReadyPage: session.recheckReadyPage.bind(session),
       captureManualLoginGuard: session.captureManualLoginGuard.bind(session),
     };

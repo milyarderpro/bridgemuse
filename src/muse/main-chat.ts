@@ -1,9 +1,8 @@
-import { setTimeout as delay } from 'node:timers/promises';
 import type { BrowserSession } from '../browser/browser-session.ts';
 import type { WorkspaceStage } from '../browser/local-browser-platform.ts';
 import type { BlockReason, ProfilePage } from '../browser/session-control.ts';
 import type { AgentProfile } from '../config/account-access.ts';
-import type { MessageIdentity } from '../database/general-checkpoint.ts';
+import { retainedHistory, type MessageIdentity } from '../database/general-checkpoint.ts';
 import type { MuseEvaluationPage } from './muse-session.ts';
 
 export type { MessageIdentity } from '../database/general-checkpoint.ts';
@@ -50,7 +49,7 @@ interface InsertedDraft {
 }
 type ChatInspection = ChatSnapshot | UiStatus | InsertedDraft | undefined;
 interface DraftHandle {
-  evaluate(inspect: (result: ChatInspection) => UiStatus): Promise<UiStatus>;
+  evaluate(inspect: (result: ChatInspection) => UiStatus | Promise<UiStatus>): Promise<UiStatus>;
   dispose(): Promise<void>;
 }
 
@@ -281,8 +280,44 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   }
 }
 
+export function inspectMuseConnection(epoch: number): { status: 'connected' } |
+  { status: 'idle'; wheel?: { x: number; y: number; deltaY: number } } | undefined {
+  if (window.top !== window || location.origin !== 'https://muse.ai' || location.pathname !== '/' ||
+      !['', '?aymh_complete=1'].includes(location.search) || location.hash || performance.timeOrigin !== epoch ||
+      document.visibilityState !== 'visible' || !document.hasFocus()) return;
+  const labels = Array.from(document.querySelectorAll<HTMLElement>('[data-pel-impression="status_limit_reached_impression"] span[title]'))
+    .filter(label => {
+      if (label.closest('[data-message-id]') || !label.checkVisibility({ opacityProperty: true, visibilityProperty: true }) ||
+          !/^(idle|connected)$/iu.test(label.title) || label.title.toLowerCase() !== label.textContent?.trim().toLowerCase()) return false;
+      const rect = label.getBoundingClientRect();
+      return rect.right > 0 && rect.bottom > 0 && rect.left < innerWidth && rect.top < innerHeight;
+    });
+  if (labels.length !== 1) return;
+  if (labels[0].title.toLowerCase() === 'connected') return { status: 'connected' };
+  const rows = Array.from(document.querySelectorAll<HTMLElement>('[data-message-id][data-message-role="user"], [data-message-id][data-message-role="assistant"]'));
+  const lane = rows.at(-1)?.parentElement;
+  if (!lane || rows.some(row => row.parentElement !== lane)) return { status: 'idle' };
+  for (let element: HTMLElement | null = lane; element; element = element.parentElement) {
+    const style = getComputedStyle(element);
+    const overflow = element.scrollHeight - element.clientHeight;
+    if (overflow < 8 || !/^(auto|scroll)$/u.test(style.overflowY)) continue;
+    const rect = element.getBoundingClientRect();
+    const left = Math.max(rect.left, 0), right = Math.min(rect.right, innerWidth);
+    const top = Math.max(rect.top, 0), bottom = Math.min(rect.bottom, innerHeight);
+    if (left >= right || top >= bottom) return;
+    const x = Math.round((left + right) / 2), y = Math.round((top + bottom) / 2);
+    const hit = document.elementFromPoint(x, y);
+    if (!hit || !element.contains(hit) || hit.closest('textarea, input, [role="dialog"]')) return;
+    const canScrollUp = style.flexDirection === 'column-reverse' ? element.scrollTop > -overflow + 8 : element.scrollTop > 8;
+    return { status: 'idle', wheel: { x, y, deltaY: canScrollUp ? -112 : 112 } };
+  }
+  return { status: 'idle' };
+}
+
 export interface ChatPage extends MuseEvaluationPage {
-  evaluate(inspect: typeof waitForChatMutation): Promise<void>;
+  mouse?: { move(x: number, y: number): Promise<void>; wheel(options: { deltaY: number }): Promise<void> };
+  evaluate(inspect: typeof inspectMuseConnection, epoch: number): Promise<ReturnType<typeof inspectMuseConnection>>;
+  evaluate(inspect: typeof waitForChatMutation, timeoutMs?: number): Promise<void>;
   evaluate(inspect: typeof inspectMainChat, operation: ReadOperation): Promise<ChatSnapshot | undefined>;
   evaluate(inspect: typeof inspectMainChat, operation: UiProbe): Promise<UiStatus>;
   evaluate(inspect: typeof inspectMainChat, operation: WriteOperation, draft: DraftHandle): Promise<UiStatus>;
@@ -293,18 +328,19 @@ export interface ChatPage extends MuseEvaluationPage {
 export interface MainChat {
   baseline: ChatBaseline;
   targetId?: string;
+  wakeIfIdle?(signal: Pick<AbortSignal, 'aborted'>): Promise<void>;
   submit(text: string, signal: Pick<AbortSignal, 'aborted'>): Promise<void>;
   read(history: MessageIdentity[], outgoing?: MessageIdentity, following?: MessageIdentity[],
     exclusions?: MessageExclusions): Promise<ChatSnapshot>;
   readReady?(history: MessageIdentity[], outgoing: MessageIdentity, following: MessageIdentity[],
     exclusions?: MessageExclusions): Promise<ChatSnapshot | undefined>;
-  waitForChange(): Promise<void>;
+  waitForChange(timeoutMs?: number): Promise<void>;
 }
 
-function waitForChatMutation(): Promise<void> {
+function waitForChatMutation(timeoutMs = 350): Promise<void> {
   return new Promise(resolve => {
     const observer = new MutationObserver(wake);
-    const timer = setTimeout(wake, 2_000);
+    const timer = setTimeout(wake, timeoutMs);
     function wake() {
       clearTimeout(timer);
       observer.disconnect();
@@ -316,7 +352,7 @@ function waitForChatMutation(): Promise<void> {
 }
 
 type Session = Pick<BrowserSession<ChatPage>, 'hasBinding' | 'captureManualLoginGuard' | 'ensureReady' |
-  'recheckReadyPage' | 'recheckDraftPage'>;
+  'recheckReadyPage' | 'recheckDraftPage'> & Partial<Pick<BrowserSession<ChatPage>, 'ensureChatReady'>>;
 type PreflightTarget = { recheck: () => ReturnType<Session['recheckReadyPage']>; isCurrent: () => boolean };
 type ChatPreflight = { status: Exclude<UiStatus, 'ready'> } | {
   status: 'ready'; prepare(): Promise<MainChat>; verifyClose(page: ProfilePage<ChatPage>): Promise<boolean>;
@@ -332,7 +368,8 @@ export async function prepareMainChat(session: Session, profile: AgentProfile, p
   const active = session.captureManualLoginGuard(profileId);
   let target: PreflightTarget | undefined;
   if (preflight) reportStage?.('preflight-browser-readiness');
-  const ready = await session.ensureReady(profileId, preflight ? (recheck, isCurrent) => { target = { recheck, isCurrent }; } : undefined);
+  const ready = !preflight && session.ensureChatReady ? await session.ensureChatReady(profileId) :
+    await session.ensureReady(profileId, preflight ? (recheck, isCurrent) => { target = { recheck, isCurrent }; } : undefined);
   if (ready.status === 'blocked') {
     reportStage?.(`preflight-browser-${ready.reason}`);
     throw new WorkspaceBlocked(ready.reason, 'Muse unavailable');
@@ -359,19 +396,20 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
   const current = () => active() && !!targetId && workspace.targetId === targetId &&
     workspace.page === page && workspace.profileId === profileId;
 
-  async function recheckTarget(hasInsertedDraft = false, preflightTarget?: PreflightTarget) {
+  async function recheckTarget(phase: 'read' | 'insert' | 'send' = 'read', preflightTarget?: PreflightTarget) {
     const checked = await (preflightTarget ? preflightTarget.recheck() :
-      hasInsertedDraft ? session.recheckDraftPage(workspace) : session.recheckReadyPage(workspace));
+      phase === 'send' ? session.recheckDraftPage(workspace, phase) : session.recheckReadyPage(workspace, phase));
     if (checked.status === 'blocked') throw new WorkspaceBlocked(checked.reason, 'Workspace changed');
     if (checked.page.page !== page || checked.page.targetId !== targetId || checked.page.profileId !== profileId || !current()) {
       throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
     }
+    return checked.isCurrent;
   }
 
   async function preflight(target?: PreflightTarget, reportStage?: (stage: WorkspaceStage) => void): Promise<UiStatus> {
     reportStage?.('preflight-dom-target-check');
     try {
-      await recheckTarget(false, target);
+      await recheckTarget('read', target);
       reportStage?.('preflight-dom-target-verified');
       const status = await page.evaluate(inspectMainChat, { kind: 'preflight' });
       if (!current() || (target && !target.isCurrent())) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
@@ -383,11 +421,29 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
     }
   }
 
-  async function readSnapshot(operation: ReadOperation): Promise<ChatSnapshot> {
-    await recheckTarget();
+  async function inspectSnapshot(operation: ReadOperation) {
     const snapshot = await page.evaluate(inspectMainChat, operation);
-    if (operation.anchor) await recheckTarget();
-    if (!snapshot || !current()) throw new Error('Main chat unavailable');
+    const { history, anchor, outgoing, following } = operation;
+    if (snapshot || !history || !anchor || !outgoing || !following?.length) return snapshot;
+    // Muse can drop the oldest rows while idle. Prove the whole retained turn before reading bodies.
+    const currentRows = await page.evaluate(inspectMainChat, { kind: 'read', captureDocument: true });
+    if (!currentRows || currentRows.documentEpoch !== anchor.documentEpoch) return;
+    const rows = [...history, outgoing, ...following];
+    const { trim } = retainedHistory(currentRows.messages, { rows, history, confirmed: true, released: true }, targetId, true);
+    const visible = currentRows.messages.slice(0, history.length - trim);
+    const checked = await page.evaluate(inspectMainChat, { ...operation, history: visible, exclusions: {
+      ids: [...(operation.exclusions?.ids ?? []), ...history.map(row => row.id)],
+      turns: [...(operation.exclusions?.turns ?? []), ...history.map(row => row.turn)],
+    } });
+    // Keep the caller's original identity-only prefix, never synthesize a body or receipt.
+    if (checked) return { ...checked, messages: [...history, ...checked.messages.slice(visible.length)] };
+  }
+
+  async function readSnapshot(operation: ReadOperation): Promise<ChatSnapshot> {
+    const guard = await recheckTarget();
+    const snapshot = await inspectSnapshot(operation);
+    if (operation.anchor && !guard) await recheckTarget();
+    if (!snapshot || (guard && !await guard()) || !current()) throw new Error('Main chat unavailable');
     return snapshot;
   }
 
@@ -395,27 +451,28 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
     return readSnapshot({ kind: 'read', history, outgoing, following, exclusions });
   }
 
-  async function waitForChange() {
+  async function waitForChange(timeoutMs?: number) {
     try {
-      await page.evaluate(waitForChatMutation);
+      if (timeoutMs === undefined) await page.evaluate(waitForChatMutation);
+      else await page.evaluate(waitForChatMutation, timeoutMs);
     } catch {
       await recheckTarget();
       throw new Error('Chat observation unavailable');
     }
   }
 
-  async function prepare(): Promise<MainChat> {
+  async function prepare(confirmedText?: string): Promise<MainChat> {
     const baseline = await readSnapshot({ kind: 'read', captureDocument: true });
-    if (baseline.busy) throw new BusyChat('Chat locked');
-    let attempted = false;
-    let submittedText: string | undefined;
+    if (baseline.busy && confirmedText === undefined) throw new BusyChat('Chat locked');
+    let attempted = confirmedText !== undefined;
+    let submittedText = confirmedText;
     function sendFailure(reason: SendProblem) {
       reportSendProblem?.(reason);
       return new Error(`Send ${reason === 'page-evaluation' ? 'unconfirmed' : 'blocked'}: ${reason}`);
     }
     async function recheckBeforeSend(hasInsertedDraft = false) {
       try {
-        await recheckTarget(hasInsertedDraft);
+        return await recheckTarget(hasInsertedDraft ? 'send' : 'insert');
       } catch (error) {
         if (error instanceof WorkspaceBlocked && error.reason === 'muse-login-required') {
           if (hasInsertedDraft) reportSendProblem?.(error.reason);
@@ -426,8 +483,8 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       }
     }
     async function submit(text: string, signal: Pick<AbortSignal, 'aborted'>) {
-      await recheckBeforeSend();
-      if (signal.aborted || !current() || attempted || !text.trim()) throw new Error('Editor changed');
+      const canInsert = await recheckBeforeSend();
+      if ((canInsert && !await canInsert()) || signal.aborted || !current() || attempted || !text.trim()) throw new Error('Editor changed');
       // Textareas normalize CR and CRLF; do not write text the editor cannot retain exactly.
       if (text.includes('\r')) throw new Error('Insert blocked: input-unavailable');
       attempted = true;
@@ -437,15 +494,28 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       });
       let loggedOutBeforeSend = false;
       try {
-        const inserted = await draft.evaluate(result => {
-          if (typeof result === 'object' && 'root' in result) return 'ready';
-          return typeof result === 'string' ? result : 'input-unavailable';
+        const inserted = await draft.evaluate(async result => {
+          if (typeof result !== 'object' || !('root' in result)) return typeof result === 'string' ? result : 'input-unavailable';
+          const { root } = result;
+          const enabled = () => root.querySelector('button[aria-label="Send"]:enabled:not([aria-disabled="true"])');
+          if (typeof MutationObserver !== 'undefined' && !enabled()) {
+            await new Promise<void>(resolve => {
+              function finish() {
+                observer.disconnect();
+                clearTimeout(timer);
+                resolve();
+              }
+              const observer = new MutationObserver(() => { if (enabled()) finish(); });
+              const timer = setTimeout(finish, 450);
+              observer.observe(root, { childList: true, subtree: true, attributes: true });
+            });
+          }
+          return 'ready';
         }).catch(() => { throw sendFailure('draft-unverified'); });
         if (inserted !== 'ready') throw new Error(`Insert blocked: ${UI_STATUSES.includes(inserted) ? inserted : 'input-unavailable'}`);
-        await delay(450);
         if (signal.aborted || !current()) throw sendFailure('workspace-changed');
-        await recheckBeforeSend(true);
-        if (signal.aborted || !current()) throw sendFailure('workspace-changed');
+        const canSend = await recheckBeforeSend(true);
+        if ((canSend && !await canSend()) || signal.aborted || !current()) throw sendFailure('workspace-changed');
         let status: UiStatus;
         try {
           status = await page.evaluate(inspectMainChat, { kind: 'send', baseline, text }, draft);
@@ -469,21 +539,53 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       return submittedText !== undefined && baseline.documentEpoch !== undefined ?
         { text: submittedText, documentEpoch: baseline.documentEpoch } : undefined;
     }
-    return { baseline, targetId, submit, waitForChange,
+    async function wakeIfIdle(signal: Pick<AbortSignal, 'aborted'>) {
+      const { documentEpoch } = baseline;
+      const mouse = page.mouse;
+      if (!mouse || documentEpoch === undefined || signal.aborted || !current()) return;
+      const idle = await page.evaluate(inspectMuseConnection, documentEpoch);
+      if (idle?.status !== 'idle') return;
+      const guard = await recheckTarget('insert');
+      if (!idle.wheel || signal.aborted || !current() || (guard && !await guard())) throw new Error('Muse idle');
+      const { x, y, deltaY } = idle.wheel;
+      await mouse.move(x, y);
+      if (!current() || signal.aborted) throw new Error('Muse idle');
+      const positioned = await page.evaluate(inspectMuseConnection, documentEpoch);
+      if (!current() || signal.aborted) throw new Error('Muse idle');
+      if (positioned?.status === 'connected') return;
+      if (positioned?.status === 'idle') {
+        if (positioned.wheel?.x !== x || positioned.wheel.y !== y || positioned.wheel.deltaY !== deltaY) {
+          throw new Error('Muse idle');
+        }
+        await mouse.wheel({ deltaY });
+      }
+      // Moving the mouse can already start reconnecting, briefly removing the status label.
+      const deadline = performance.now() + 6_000;
+      while (!signal.aborted && current() && performance.now() < deadline) {
+        if ((await page.evaluate(inspectMuseConnection, documentEpoch))?.status === 'connected') return;
+        await waitForChange(250);
+      }
+      throw new Error('Muse idle');
+    }
+    return { baseline, targetId, submit, wakeIfIdle, waitForChange,
       read(history, outgoing, following, exclusions) {
         return readSnapshot({ kind: 'read', history, outgoing, following, exclusions, anchor: submissionAnchor() });
       },
       async readReady(history, outgoing, following, exclusions) {
         const anchor = submissionAnchor();
         if (!anchor) return;
-        await recheckTarget();
-        const snapshot = await page.evaluate(inspectMainChat, { kind: 'read', history, outgoing, following,
+        const guard = await recheckTarget();
+        const snapshot = await inspectSnapshot({ kind: 'read', history, outgoing, following,
           exclusions, anchor, checkReady: true });
-        await recheckTarget();
-        if (!current()) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
+        if (!guard) await recheckTarget();
+        if ((guard && !await guard()) || !current()) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
         return snapshot;
       },
     };
   }
-  return { preflight, prepare, read, waitForChange, targetId };
+  return { preflight, prepare, read, waitForChange, targetId,
+    async resume(text: string) {
+      const { baseline, read, readReady } = await prepare(text);
+      return { baseline, read, readReady, waitForChange, targetId };
+    } };
 }

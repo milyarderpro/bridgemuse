@@ -5,7 +5,7 @@ import { openBridgeStore } from '../../../src/database/bridge-store.ts';
 import { mirrorReplies } from '../../../src/features/messaging/replies.ts';
 import { submitPrompt } from '../../../src/features/messaging/prompt.ts';
 import type { ChatMessage } from '../../../src/muse/main-chat.ts';
-import { generalSender, TelegramRateLimited } from '../../../src/telegram/delivery.ts';
+import { generalSender, TelegramDeliveryFailure, TelegramRateLimited } from '../../../src/telegram/delivery.ts';
 import { owner, trustedAccess } from '../../database/fixtures.ts';
 
 test('uncertain Telegram delivery stops later parts and cannot be repeated by another observer', async () => {
@@ -57,7 +57,7 @@ test('wrong delivery destination never reaches the API and wrong receipt is not 
   await assert.rejects(send({ ...target, chatId: '999' }, 'sample'));
   await assert.rejects(send({ ...target, location: { kind: 'topic', telegramTopicId: '2' } }, 'sample'));
   assert.equal(calls, 0);
-  await assert.rejects(send(target, 'sample'), /unconfirmed/);
+  await assert.rejects(send(target, 'sample'), error => error instanceof TelegramDeliveryFailure && error.code === 'receipt-invalid');
   assert.equal(calls, 1);
 });
 
@@ -73,7 +73,8 @@ test('only an explicit rate-limit response supplies definite retry evidence', as
   const destination = { kind: 'telegram', botId: '123', chatId: '456', location: { kind: 'main' } } as const;
   await assert.rejects(send(destination, 'sample'), error => error instanceof TelegramRateLimited && error.retryAfterSeconds === 10);
   failure = new Error('Sample connection lost');
-  await assert.rejects(send(destination, 'sample'), error => error === failure);
+  await assert.rejects(send(destination, 'sample'), error =>
+    error instanceof TelegramDeliveryFailure && error.code === 'unexpected' && !error.message.includes(failure.message));
 });
 
 test('a live snapshot correction edits the first reply without re-sending the second or attributing an older turn', async () => {

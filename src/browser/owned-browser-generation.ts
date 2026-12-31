@@ -142,6 +142,29 @@ export class OwnedBrowserGeneration<Page> {
       (expected.status !== 'present' || expected.url === undefined || (current.status === 'present' && current.url === expected.url));
   }
 
+  /** Reuse only the fully prepared binding. WindowID and raw targets can drift without a target event. */
+  async checkBoundTarget(profileId: string, expected: ExpectedProfile<Page>['surface'], writing: boolean) {
+    const snapshot = this.snapshot;
+    const record = this.pages.get(profileId);
+    if (!snapshot || snapshot.picker || expected.status !== 'present' || !expected.url ||
+        !record || record.page !== expected.page || record.pendingPreparation || record.pickerCloseUnconfirmed ||
+        this.uncertainOpens.has(profileId) || !this.hasKnownTargets(snapshot)) return;
+    const { targetId, page } = record.page;
+    const current = () => !this.busy && this.snapshot === snapshot && this.isConnected() &&
+      this.pages.get(profileId) === record && record.page.targetId === targetId && record.page.page === page &&
+      record.page.profileId === profileId && this.browser.isLivePage(record.page) &&
+      this.browser.pageUrl(page) === expected.url && this.getPageTarget(snapshot, targetId)?.url === expected.url &&
+      this.inventory.sameTargets(snapshot);
+    if (!current() || (writing && !this.inventory.isCurrent(snapshot))) return;
+    return async () => {
+      if (!current()) return false;
+      const [targetsMatch, windowId] = await Promise.all([
+        this.browser.verifyTargets(snapshot.observedTargets), this.browser.windowId(targetId),
+      ]);
+      return targetsMatch && windowId === record.windowId && current();
+    };
+  }
+
   private surface(profileId: string, snapshot: WindowInventory): ProfileSurface<Page> {
     if (!this.profiles.has(profileId)) return { status: 'unsafe' };
     const record = this.pages.get(profileId);

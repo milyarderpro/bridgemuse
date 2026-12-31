@@ -5,6 +5,43 @@ import { submitPrompt } from '../../../src/features/messaging/prompt.ts';
 import { WorkspaceBlocked } from '../../../src/muse/main-chat.ts';
 import { owner, trustedAccess } from '../../database/fixtures.ts';
 
+test('an idle workspace that cannot wake stops before claiming or submitting the prompt', async () => {
+  using store = openBridgeStore(':memory:', trustedAccess());
+  const principal = owner('bot-a', { kind: 'main' });
+  store.saveRoute(principal, { conversationId: 'general', profileId: 'profile-a', title: 'General' });
+  const admitted = store.admitGeneral(principal, { conversationId: 'general', updateId: 1, messageId: 1, text: 'sample' });
+  assert.ok(admitted.decision === 'accepted');
+  const { task } = admitted;
+  const chat = { baseline: { messages: [], busy: false, documentEpoch: 1 },
+    async wakeIfIdle() { throw new Error('Muse idle'); }, async submit() { assert.fail('Unexpected submission'); },
+    async read() { return assert.fail('No prompt to read'); }, async waitForChange() {} };
+  await assert.rejects(submitPrompt({ store, principal, task, signal: { aborted: false } },
+    { async prepare() { return chat; }, async disconnect() {} }), /Muse idle/);
+  assert.deepEqual(store.listTaskActions(principal, task.taskId), []);
+  assert.equal(store.getTask(principal, task.taskId).checkpoint, null);
+});
+
+test('a provisional UUID is never bound as the delivered prompt when Muse replaces it', async () => {
+  using store = openBridgeStore(':memory:', trustedAccess());
+  const principal = owner('bot-a', { kind: 'main' });
+  store.saveRoute(principal, { conversationId: 'general', profileId: 'profile-a', title: 'General' });
+  const admitted = store.admitGeneral(principal, { conversationId: 'general', updateId: 1, messageId: 1, text: 'sample' });
+  assert.ok(admitted.decision === 'accepted');
+  const { task } = admitted;
+  let submits = 0;
+  let reads = 0;
+  const chat = { targetId: 'test', baseline: { messages: [], busy: false, documentEpoch: 1 },
+    async submit() { submits++; }, async waitForChange() {}, async read() {
+      const id = ++reads < 3 ? 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' : 'bbbbbbbb-bbbb-4bbb-9bbb-bbbbbbbbbbbb';
+      return { busy: true, messages: [{ id, turn: id, role: 'user' as const, text: task.instruction }] };
+    } };
+  const result = await submitPrompt({ store, principal, task, signal: { aborted: false } },
+    { async prepare() { return chat; }, async disconnect() {} });
+  assert.equal(submits, 1);
+  assert.equal(result?.outgoing.id, 'bbbbbbbb-bbbb-4bbb-9bbb-bbbbbbbbbbbb');
+  assert.equal(store.listTaskActions(principal, task.taskId)[0].evidence, result?.outgoing.id);
+});
+
 for (const mode of ['hydrates', 'different identity', 'control lost'] as const) {
   test(`outgoing hydration re-observes one dispatched prompt (${mode})`, async () => {
     using store = openBridgeStore(':memory:', trustedAccess());

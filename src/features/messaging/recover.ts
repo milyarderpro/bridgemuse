@@ -1,7 +1,8 @@
 import type { ManagedChat } from '../../muse/managed-chat.ts';
-import { readConfirmedCheckpoint } from '../../database/general-checkpoint.ts';
+import { readConfirmedCheckpoint, retainedHistory } from '../../database/general-checkpoint.ts';
+import type { ChatMessage, MessageIdentity } from '../../muse/main-chat.ts';
 import { collectKnownExclusions, REPLY_PROVENANCE_HELD, type PromptContext } from './prompt.ts';
-import { mirrorReplies } from './replies.ts';
+import { mirrorReplies, type IdleObserver } from './replies.ts';
 import { deliverStoredReply, isStoredReplyDelivered, retryDeadline, type DeliverText } from './text-delivery.ts';
 
 function waitForRetry(waitMs: number, signal: AbortSignal | undefined): Promise<void> {
@@ -78,23 +79,32 @@ export async function recoverStoredDelivery(context: PromptContext, send: Delive
   return handled;
 }
 
-export async function recoverGeneralTask(context: PromptContext, muse: ManagedChat, send: DeliverText) {
+export async function recoverGeneralTask(context: PromptContext, muse: ManagedChat, send: DeliverText, onIdle?: IdleObserver) {
   const { store, principal, signal } = context;
-  const { task, route, actions } = store.readTaskRecoverySnapshot(principal, context.task.taskId);
-  if (signal.aborted || store.isGeneralSlotReleased(principal, task.taskId)) return;
+  const initial = store.readTaskRecoverySnapshot(principal, context.task.taskId);
+  const { route } = initial;
+  let { task, actions } = initial;
+  if (signal.aborted) return;
+  const released = store.isGeneralSlotReleased(principal, task.taskId);
+  if (released && !onIdle) return;
   if (route.navigation.kind !== 'main') throw new Error('Recovery route unverified');
   if (task.status === 'queued' && !actions.length) {
     // Admission was persisted, but nothing was attempted. Never replay the old update.
     store.finishTask(principal, task.taskId, 'cancelled');
     return;
   }
-  if (await recoverStoredDelivery(context, send)) {
-    // The retry proves only Telegram delivery. A later operator can verify the original ready workspace.
-    const saved = store.getTask(principal, task.taskId);
-    if (saved.problemCode === null) store.recordTaskCheckpoint(principal, task.taskId, {
-      expectedRevision: saved.checkpointRevision, checkpoint: saved.checkpoint, problemCode: 'observation-held',
-    });
-    return;
+  if (!released && await recoverStoredDelivery(context, send)) {
+    if (signal.aborted) return;
+    // A receipt does not prove the chat is ready. Restore observation before releasing it.
+    ({ task, actions } = store.readTaskRecoverySnapshot(principal, context.task.taskId));
+    const confirmed = actions.find(action => action.kind === 'prompt' && action.status === 'confirmed');
+    const checkpoint = confirmed && task.checkpoint && readConfirmedCheckpoint(JSON.parse(task.checkpoint), confirmed.evidence);
+    if (!checkpoint || !checkpoint.observation || !muse.recover) {
+      if (task.problemCode === null) store.recordTaskCheckpoint(principal, task.taskId, {
+        expectedRevision: task.checkpointRevision, checkpoint: task.checkpoint, problemCode: 'observation-held',
+      });
+      return;
+    }
   }
   if (task.problemCode === REPLY_PROVENANCE_HELD) throw new Error('Reply provenance held');
   const prompt = actions.find(action => action.kind === 'prompt');
@@ -110,8 +120,33 @@ export async function recoverGeneralTask(context: PromptContext, muse: ManagedCh
 
   const chat = await muse.recover(store, principal, task.taskId);
   if (signal.aborted) return;
+  const outgoing: ChatMessage = { id: outgoingId, turn, role: 'user', text: request.content };
+  const identity: MessageIdentity = { id: outgoingId, turn, role: 'user' };
+  if (observation && chat.resume && actions.some(action => action.kind === 'delivery') &&
+      actions.every(action => action.status === 'confirmed')) {
+    // Read-only recovery: a different CDP target is acceptable only after proving the whole retained turn.
+    const resumed = await chat.resume(request.content);
+    const { baseline, targetId, readReady } = resumed;
+    if (!targetId || targetId !== chat.targetId || !baseline.documentEpoch || !readReady) {
+      throw new Error('Recovery composer unverified');
+    }
+    const known = [...history, identity, ...observation.following];
+    const { trim } = retainedHistory(baseline.messages, { rows: known, history, confirmed: true, released: true }, targetId, true);
+    const visible = baseline.messages.slice(0, history.length - trim).map(({ id, role, turn }) => ({ id, role, turn }));
+    const priorTurns = new Set([...exclusions.turns, ...history.map(row => row.turn)]);
+    const priorIds = new Set([...exclusions.ids, ...history.map(row => row.id)]);
+    // Preserve even rows outside the visible window for late-reply exclusions.
+    const retainedExclusions = { turns: [...priorTurns], ids: [...priorIds] };
+    const snapshot = await resumed.read(visible, identity, observation.following, retainedExclusions);
+    if (signal.aborted) return;
+    await mirrorReplies(context, { chat: resumed, snapshot, baseline: { messages: visible }, outgoing,
+      observation: { ...observation, targetId }, exclusions: retainedExclusions, live: true,
+      restored: { history, targetId: observation.targetId, released } }, send, onIdle);
+    return;
+  }
+  if (released) throw new Error('Released transcript unverified');
   if (observation && observation.targetId !== chat.targetId) throw new Error('Observation target changed');
-  const snapshot = await chat.read(history, { id: outgoingId, turn, role: 'user' }, observation?.following, exclusions);
+  const snapshot = await chat.read(history, identity, observation?.following, exclusions);
   await mirrorReplies(context, { chat, snapshot, baseline: { messages: history }, observation, exclusions,
-    outgoing: { id: outgoingId, turn, role: 'user', text: request.content } }, send);
+    outgoing }, send);
 }

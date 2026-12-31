@@ -31,6 +31,7 @@ interface LoginWorkspace<Page> {
 type ProfileCheck<Page> = ReadyResult<Page> | { status: 'notify-owner'; alert: OwnerAlert; workspace?: LoginWorkspace<Page> };
 type LoginEpoch<Page> = { mode: 'active' } | { mode: 'paused'; logout?: { workspace?: LoginWorkspace<Page> } };
 interface ExistingWorkspace<Page> {
+  chatCheck?: 'read' | 'insert' | 'send';
   page?: ProfilePage<Page>;
   allowDraftSurface?: true;
   resume?: { workspace?: LoginWorkspace<Page>; readOnly?: { signal: AbortSignal } };
@@ -49,6 +50,7 @@ export class BrowserSession<Page> {
   private readonly accountIds = new Map<string, string>();
   private readonly loginEpochs = new Map<string, LoginEpoch<Page>>();
   private readonly pending = new Map<string, Promise<ReadyResult<Page>>>();
+  private readonly bound = new Map<string, ReadyWorkspace<Page>>();
   private readonly uncertainOpens = new Map<string, Set<string>>();
   private readonly attemptedRelaunches = new Set<string>();
   private queue = Promise.resolve();
@@ -69,6 +71,7 @@ export class BrowserSession<Page> {
     if (!epoch) throw new Error('Profile is not bound');
     // Replace the epoch synchronously so queued and in-flight checks cannot publish their old proof.
     this.loginEpochs.set(profileId, { mode: 'paused', logout: epoch.mode === 'paused' ? epoch.logout : undefined });
+    this.bound.delete(profileId);
     this.pending.delete(profileId);
     return this.queue;
   }
@@ -105,14 +108,20 @@ export class BrowserSession<Page> {
     return this.requestReadiness(profileId, {});
   }
 
+  /** Normal service startup can also bind on the first prompt instead of running preflight. */
+  ensureChatReady(profileId: string): Promise<ReadyResult<Page>> {
+    const workspace = this.bound.get(profileId);
+    return workspace ? this.recheckReadyPage(workspace.surface.page, 'read') : this.ensureReady(profileId);
+  }
+
   /** Recovery must recheck the same page without reopening or switching workspaces. */
-  recheckReadyPage(page: ProfilePage<Page>): Promise<ReadyResult<Page>> {
-    return this.requestReadiness(page.profileId, { page });
+  recheckReadyPage(page: ProfilePage<Page>, chatCheck?: 'read' | 'insert'): Promise<ReadyResult<Page>> {
+    return this.requestReadiness(page.profileId, { page, chatCheck });
   }
 
   /** Recheck ownership and login after insertion. The caller must still prove its exact draft in the DOM. */
-  recheckDraftPage(page: ProfilePage<Page>): Promise<ReadyResult<Page>> {
-    return this.requestReadiness(page.profileId, { page, allowDraftSurface: true });
+  recheckDraftPage(page: ProfilePage<Page>, chatCheck?: 'send'): Promise<ReadyResult<Page>> {
+    return this.requestReadiness(page.profileId, { page, allowDraftSurface: true, chatCheck });
   }
 
   private requestReadiness(profileId: string, existingOnly?: ExistingWorkspace<Page>,
@@ -130,6 +139,11 @@ export class BrowserSession<Page> {
       .then(() => {
         if (!isCurrentEpoch()) return { status: 'blocked', reason: 'manual-login-paused' } satisfies BlockedProfile;
         if (existingOnly?.preflight) return this.revalidatePreflight(existingOnly.preflight, epoch);
+        const bound = this.bound.get(profileId);
+        if (existingOnly?.chatCheck && bound && bound.surface.page === existingOnly.page) {
+          return this.checkBoundPage(bound, epoch, existingOnly.chatCheck);
+        }
+        this.bound.delete(profileId);
         return this.prepareProfile(profileId, epoch, existingOnly, capturePreflight);
       })
       .catch((): BlockedProfile => {
@@ -137,6 +151,7 @@ export class BrowserSession<Page> {
         return { status: 'blocked', reason: 'control-unavailable' };
       });
     const request = check.then((result): ReadyResult<Page> | Promise<BlockedProfile> => {
+      if (result.status !== 'ready' || !isCurrentEpoch()) this.bound.delete(profileId);
       if (!isCurrentEpoch()) return { status: 'blocked', reason: 'manual-login-paused' };
       if (result.status === 'notify-owner') {
         if (resume) return { status: 'blocked', reason: result.alert.reason };
@@ -248,14 +263,25 @@ export class BrowserSession<Page> {
       if (login === 'logged-out') return { status: 'notify-owner', alert: { profileId, reason: 'muse-login-required' },
         workspace: { processId, page } };
       if (login !== 'logged-in') return { status: 'blocked', reason: 'muse-login-unknown' };
+      if (existingOnly?.chatCheck && this.options.processControl.checkBoundTarget) {
+        // A lost warm binding cannot authorize a click with a draft-only surface.
+        return { status: 'blocked', reason: 'surface-unsafe' };
+      }
       return { status: 'ready', page };
     }
     const readiness = await this.checkMuseReadiness(page, epoch, canProbeLogout && !existingOnly?.resume ? 'logout-only' : undefined);
     if (!this.isCurrent(profileId, expected)) return { status: 'blocked', reason: 'control-unavailable' };
     if (!canProbeLogout) this.uncertainOpens.get(processId)?.delete(profileId);
     if (canProbeLogout && readiness.status === 'ready') return { status: 'blocked', reason: 'surface-unsafe' };
-    if (capturePreflight && readiness.status === 'ready' && surface.status === 'present') {
-      this.captureReadyProof(capturePreflight, { processId, sdk, surface }, epoch);
+    if (readiness.status === 'ready' && surface.status === 'present') {
+      const binding = { processId, sdk, surface };
+      if (this.options.processControl.checkBoundTarget) this.bound.set(profileId, binding);
+      if (capturePreflight) this.captureReadyProof(capturePreflight, binding, epoch);
+      if (existingOnly?.chatCheck && this.options.processControl.checkBoundTarget) {
+        const guard = await this.options.processControl.checkBoundTarget(BRIDGE_BROWSER_LOCATION, profileId, binding,
+          existingOnly.chatCheck !== 'read');
+        return this.verifyBinding(binding, epoch, guard);
+      }
     }
     return readiness.status === 'notify-owner' ? { ...readiness, workspace: { processId, page } } : readiness;
   }
@@ -275,7 +301,7 @@ export class BrowserSession<Page> {
         return false;
       }
       const readiness = await this.checkMuseReadiness(page, epoch);
-      if (capturePreflight) probe.url = url;
+      probe.url = url;
       probe.result = readiness.status === 'notify-owner' ? {
         ...readiness, workspace: { processId, page, preparationPending: true },
       } : readiness;
@@ -292,8 +318,43 @@ export class BrowserSession<Page> {
     }
     this.recordOccupancy(occupancy);
     this.uncertainOpens.get(processId)?.delete(profileId);
+    if (this.options.processControl.checkBoundTarget) this.bound.set(profileId, { processId, sdk, surface });
     if (capturePreflight) this.captureReadyProof(capturePreflight, { processId, sdk, surface }, epoch);
     return result;
+  }
+
+  private async checkBoundPage(expected: ReadyWorkspace<Page>, epoch: LoginEpoch<Page>,
+    check: 'read' | 'insert' | 'send'): Promise<ProfileCheck<Page>> {
+    const { page } = expected.surface;
+    const { profileId } = page;
+    const guard = await this.options.processControl.checkBoundTarget?.(BRIDGE_BROWSER_LOCATION, profileId, expected, check !== 'read');
+    if (!guard || !await guard()) return { status: 'blocked', reason: 'control-unavailable' };
+    // The send operation proves the inserted draft and composer identities in the click evaluation.
+    const readiness = await this.checkMuseReadiness(page, epoch, undefined, check === 'send');
+    const verified = await this.verifyBinding(expected, epoch, guard);
+    if (verified.status !== 'ready') return verified;
+    if (readiness.status === 'notify-owner') return { ...readiness, workspace: { processId: expected.processId, page } };
+    if (readiness.status === 'blocked') return readiness;
+    return verified;
+  }
+
+  private async verifyBinding(expected: ReadyWorkspace<Page>, epoch: LoginEpoch<Page>,
+    guard: (() => Promise<boolean>) | undefined): Promise<ReadyResult<Page>> {
+    const { page } = expected.surface;
+    const { profileId } = page;
+    if (!guard) return { status: 'blocked', reason: 'control-unavailable' };
+    const isCurrent = async () => {
+      let valid = false;
+      try {
+        valid = await guard() && this.loginEpochs.get(profileId) === epoch && this.bound.get(profileId) === expected;
+        return valid;
+      } finally {
+        // A post-DOM check runs outside the readiness queue. Discard only the binding it checked.
+        if (!valid && this.bound.get(profileId) === expected) this.bound.delete(profileId);
+      }
+    };
+    if (!await isCurrent()) return { status: 'blocked', reason: 'control-unavailable' };
+    return { status: 'ready', page, isCurrent };
   }
 
   private captureReadyProof(capture: CapturePreflight<Page>, expected: ReadyWorkspace<Page>, epoch: LoginEpoch<Page>): void {
@@ -448,7 +509,7 @@ export class BrowserSession<Page> {
   }
 
   private async checkMuseReadiness(
-    page: ProfilePage<Page>, epoch: LoginEpoch<Page>, mode?: MuseObservationMode,
+    page: ProfilePage<Page>, epoch: LoginEpoch<Page>, mode?: MuseObservationMode, insertedDraft = false,
   ): Promise<ProfileCheck<Page>> {
     const { profileId } = page;
     if (this.loginEpochs.get(profileId) !== epoch) return { status: 'blocked', reason: 'manual-login-paused' };
@@ -464,7 +525,7 @@ export class BrowserSession<Page> {
     }
     if (mode === 'logout-only') return { status: 'blocked', reason: 'surface-unsafe' };
     if (readiness.login !== 'logged-in') return { status: 'blocked', reason: 'muse-login-unknown' };
-    if (!readiness.editorReady) return { status: 'blocked', reason: 'editor-not-ready' };
+    if (!insertedDraft && !readiness.editorReady) return { status: 'blocked', reason: 'editor-not-ready' };
     return { status: 'ready', page };
   }
 

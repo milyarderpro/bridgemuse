@@ -7,7 +7,7 @@ import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { GeneralText } from '../../telegram/general.ts';
 import { admitGeneralText, type BridgeStore } from './general.ts';
 import { KNOWN_HISTORY_UNVERIFIED, KnownHistoryUnverified, REPLY_PROVENANCE_HELD, submitPrompt, type PromptContext } from './prompt.ts';
-import { mirrorReplies } from './replies.ts';
+import { mirrorReplies, type IdleObserver } from './replies.ts';
 import type { DeliverText } from './text-delivery.ts';
 import { recoverGeneralTask, recoverStoredDelivery } from './recover.ts';
 
@@ -34,15 +34,19 @@ export function createMessaging(options: {
   notify(text: string): Promise<void>;
   signal: AbortSignal;
   report(code: string): void;
+  timing?: PromptContext['timing'];
 }) {
   const { store, access, muse, signal, notify, report } = options;
   const workers = new Set<Promise<void>>();
   let manualLogin: { original?: PromptContext; checking: boolean } | undefined;
-  let idle: { stop: AbortController; done: Promise<void>; unchanged: () => Promise<boolean> } | undefined;
+  let idle: { stop: AbortController; done: Promise<void>; unchanged: () => Promise<boolean>; restart: () => void } | undefined;
+  let restoringRelease: Promise<void> | undefined;
+  let needsReleaseProof = false;
 
   function startWorker(work: Promise<void>) {
     const worker = work.catch(() => report('messaging: operation held')).finally(() => workers.delete(worker));
     workers.add(worker);
+    return worker;
   }
 
   async function waitForManualLogin(once: boolean): Promise<boolean> {
@@ -86,7 +90,8 @@ export function createMessaging(options: {
         loginRequired = false;
       }
       try {
-        await recoverGeneralTask(context, muse, options.send);
+        await recoverGeneralTask(context, muse, options.send,
+          (observe, unchanged) => observeIdle(context, observe, unchanged));
         return;
       } catch (error) {
         if (needsManualLogin(error)) {
@@ -104,15 +109,49 @@ export function createMessaging(options: {
   }
 
   function recoverAtStartup(principal: TelegramPrincipal) {
+    if (restoringRelease) return restoringRelease;
     const route = store.findTelegramRoute(principal);
     if (!route || route.navigation.kind !== 'main') return;
     const tasks = store.listActiveGeneralTasks(principal, route.conversationId);
     if (tasks.length > 1) return report('messaging: recovery held');
-    const [task] = tasks;
-    if (task) startWorker(recover({ store, principal, task, signal }).catch(async () => {
+    const task = tasks[0] ?? store.latestGeneralTurn(principal, route.conversationId);
+    if (!task || !store.isGeneralTextTask(principal, task.taskId)) return;
+    const released = store.isGeneralSlotReleased(principal, task.taskId);
+    if (!tasks.length && !released) return;
+    // Wait briefly for a previously released slot or an unsent reservation to be restored.
+    // Unresolved work keeps the usual slot guard.
+    const unsent = task.status === 'queued' && !store.listTaskActions(principal, task.taskId).length;
+    const restoreBeforePolling = released || unsent;
+    const context = { store, principal, task, signal, report };
+    const worker = startWorker(recover(context).catch(async () => {
+      if (signal.aborted || store.isGeneralSlotReleased(principal, task.taskId)) return;
       hold({ store, principal, task, signal });
-      if (!signal.aborted) await notify(HELD);
+      const actions = store.listTaskActions(principal, task.taskId);
+      const confirmedDelivery = actions.some(action => action.kind === 'delivery') &&
+        actions.every(action => action.status === 'confirmed');
+      if (task.problemCode !== 'observation-held' || !confirmedDelivery) await notify(HELD);
+    }).finally(async () => {
+      if (restoreBeforePolling) restoringRelease = undefined;
+      if (unsent && !signal.aborted && store.getTask(principal, task.taskId).status === 'cancelled') {
+        await recoverAtStartup(principal);
+      } else if (restoreBeforePolling) {
+        needsReleaseProof = !idle && !signal.aborted && store.isGeneralSlotReleased(principal, task.taskId);
+      }
     }));
+    if (restoreBeforePolling) {
+      restoringRelease = worker;
+      return worker;
+    }
+  }
+
+  async function prepareToPoll(principal: TelegramPrincipal) {
+    const restore = recoverAtStartup(principal);
+    if (!restore) return;
+    // Recovery can run into a busy turn or need manual login. Never wait indefinitely before polling.
+    const ready = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+    const stopped = Promise.withResolvers<void>();
+    using listener = addAbortListener(ready, () => stopped.resolve());
+    await Promise.race([restore, stopped.promise]);
   }
 
   function hold({ principal, task }: PromptContext) {
@@ -123,18 +162,15 @@ export function createMessaging(options: {
       checkpoint: saved.checkpoint, problemCode: 'observation-held' });
   }
 
-  function observeIdle(context: PromptContext, observe: (signal: AbortSignal) => Promise<void>,
-    unchanged: () => Promise<boolean>) {
+  function observeIdle(context: PromptContext, observe: Parameters<IdleObserver>[0], unchanged: () => Promise<boolean>, immediate = false) {
     const stop = new AbortController();
     const idleSignal = AbortSignal.any([signal, stop.signal]);
-    const done = observe(idleSignal).catch(async () => {
-      if (idleSignal.aborted) return;
+    const done = observe(idleSignal, immediate).catch(async () => {
+      if (idleSignal.aborted || store.isGeneralSlotReleased(context.principal, context.task.taskId)) return;
       hold(context);
       await notify(HELD);
-    }).catch(() => report('messaging: idle observation held')).finally(() => {
-      if (idle?.stop === stop) idle = undefined;
-    });
-    idle = { stop, done, unchanged };
+    }).catch(() => report('messaging: idle observation held'));
+    idle = { stop, done, unchanged, restart: () => observeIdle(context, observe, unchanged, true) };
   }
 
   async function processText(context: PromptContext, previous?: typeof idle) {
@@ -158,7 +194,14 @@ export function createMessaging(options: {
       if (!attempted) {
         if (error instanceof KnownHistoryUnverified) report(`messaging: ${KNOWN_HISTORY_UNVERIFIED}`);
         store.finishTask(principal, task.taskId, 'cancelled');
-      } else if (!cancelled) {
+      }
+      if (!attempted || cancelled) {
+        // The rejected successor has no prompt effect. Let the old observer reconcile edits from the handoff read.
+        if (!signal.aborted && previous) {
+          if (muse.recover && needsReconnect(error)) recoverAtStartup(principal);
+          else previous.restart();
+        }
+      } else {
         if (!signal.aborted && confirmed && (loginRequired || needsReconnect(error))) {
           try {
             await recover(context, loginRequired);
@@ -168,7 +211,10 @@ export function createMessaging(options: {
           }
         } else if (!signal.aborted) {
           try {
-            await recoverStoredDelivery(context, options.send);
+            if (await recoverStoredDelivery(context, options.send) && confirmed && muse.recover) {
+              await recover(context);
+              if (store.isGeneralSlotReleased(principal, task.taskId)) return;
+            }
           } catch {
             report('messaging: delivery recovery held');
           }
@@ -189,7 +235,8 @@ export function createMessaging(options: {
       // Report the discarded update independently: a notice failure must not block original recovery.
       await notify(RESUMED_UNSENT).catch(() => report('messaging: notice unavailable'));
       try {
-        await recoverGeneralTask(original, muse, options.send);
+        await recoverGeneralTask(original, muse, options.send,
+          (observe, unchanged) => observeIdle(original, observe, unchanged));
       } catch (error) {
         if (needsManualLogin(error)) manualLogin ??= { original, checking: false };
         hold(original);
@@ -199,26 +246,29 @@ export function createMessaging(options: {
   }
 
   async function receive(input: GeneralText) {
+    const receivedAt = performance.now();
     const pending = manualLogin;
-    const result = admitGeneralText(store, access, input, !!pending);
+    const result = admitGeneralText(store, access, input, !!pending || !!restoringRelease || needsReleaseProof);
     if (pending && result?.decision === 'held' && !pending.checking) {
       startWorker(recheckOnOwnerMessage(pending.original));
       return;
     }
     if (result?.decision === 'held') {
+      if (needsReleaseProof && !restoringRelease) recoverAtStartup(input.principal);
       return notify('Pesan baru ini tidak dikirim ke Muse dan tidak masuk antrean. Pesan sebelumnya masih perlu diperiksa. Jangan kirim ulang dulu.');
     }
     if (result?.decision === 'busy') return notify(BUSY);
     if (result?.decision !== 'accepted') return;
     // The durable slot is occupied before the first browser await. Polling can reject the next update now.
     const previous = idle;
+    idle = undefined;
     previous?.stop.abort();
-    const context = { store, principal: input.principal, task: result.task, signal };
+    const context = { store, principal: input.principal, task: result.task, signal, receivedAt, timing: options.timing, report };
     startWorker(processText(context, previous));
   }
 
-  return { receive, recoverAtStartup, drain: async () => {
-    await Promise.all(workers);
+  return { receive, recoverAtStartup, prepareToPoll, drain: async () => {
+    while (workers.size) await Promise.all(workers);
     if (signal.aborted) await idle?.done;
   } };
 }

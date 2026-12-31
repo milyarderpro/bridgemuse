@@ -118,6 +118,78 @@ function fixture(allowClose = true, audit?: (browser: ManagedBrowser<string>) =>
   return { control, state, calls, stages, changeTargets: () => targetChanged(), runtime, windowIds };
 }
 
+test('bound chat checks skip SDK and read-side desktop scans but reject silent drift', async () => {
+  const { control, runtime, state, windowIds } = fixture();
+  let scans = 0;
+  let authentications = 0;
+  let rawChecks = 0;
+  let logins = 0;
+  let driftDuringLogin: (() => void) | undefined;
+  runtime.windows = () => { scans++; return [...state.windows]; };
+  runtime.sdk.authenticate = async () => { authentications++; return 'authenticated'; };
+  runtime.verifyTargets = async () => { rawChecks++; return state.rawPickerInventoryKnown; };
+  const session = new BrowserSession({ processControl: control, bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+    async observeMuse() {
+      logins++;
+      driftDuringLogin?.();
+      return { login: 'logged-in', editorReady: state.canUseMuse };
+    },
+    async alertOwner() { assert.fail('unexpected alert'); } });
+  await control.start();
+  const result = await session.ensureReady('profile-a');
+  if (result.status !== 'ready') assert.fail(result.reason);
+  assert.ok(authentications && scans);
+  const cold = { scans, authentications, rawChecks, logins };
+  const read = () => session.recheckReadyPage(result.page, 'read');
+  const warm = await read();
+  if (warm.status !== 'ready') assert.fail(warm.reason);
+  assert.ok(await warm.isCurrent?.());
+  assert.equal(scans, cold.scans);
+  assert.equal((await session.recheckReadyPage(result.page, 'insert')).status, 'ready');
+  state.canUseMuse = false;
+  assert.equal((await session.recheckDraftPage(result.page, 'send')).status, 'ready');
+  assert.equal(scans, cold.scans + 2);
+  assert.equal(authentications, cold.authentications);
+  assert.equal(logins, cold.logins + 3);
+  assert.equal(rawChecks, cold.rawChecks + 7);
+  assert.equal((await read()).status, 'blocked');
+  assert.equal(await warm.isCurrent?.(), false);
+  state.canUseMuse = true;
+  assert.equal((await read()).status, 'ready');
+  assert.ok(authentications > cold.authentications);
+  for (const drift of [() => windowIds.set('work', 9), () => state.rawPickerInventoryKnown = false]) {
+    driftDuringLogin = drift;
+    const before = authentications;
+    assert.equal((await session.recheckReadyPage(result.page, 'insert')).status, 'blocked');
+    assert.equal(authentications, before);
+    driftDuringLogin = undefined;
+    state.rawPickerInventoryKnown = true;
+    windowIds.set('work', 2);
+    assert.equal((await read()).status, 'ready');
+    const proof = await read();
+    if (proof.status !== 'ready') assert.fail(proof.reason);
+    const beforeDrift = authentications;
+    drift(); // No target event between the DOM evaluation and consuming the snapshot.
+    assert.equal(await proof.isCurrent?.(), false);
+    state.rawPickerInventoryKnown = true;
+    windowIds.set('work', 2);
+    assert.equal((await read()).status, 'ready');
+    assert.ok(authentications > beforeDrift);
+  }
+  for (const change of [() => windowIds.set('work', 9), () => state.rawPickerInventoryKnown = false,
+    () => state.pageUrl = 'https://foreign.invalid/', () => state.ownership = 'unknown' as const]) {
+    change();
+    assert.equal((await read()).status, 'blocked');
+    windowIds.set('work', 2);
+    state.rawPickerInventoryKnown = true;
+    state.pageUrl = undefined;
+    state.ownership = 'owned';
+    assert.equal((await read()).status, 'ready');
+  }
+  state.windows.push('extra');
+  assert.equal((await session.recheckReadyPage(result.page, 'insert')).status, 'blocked');
+});
+
 async function verifyPreparedWorkspace(control: LocalBrowserControl<string>) {
   const held = await control.observe(location, 'profile-a');
   if (held.status !== 'owned-connected' || held.surface.status !== 'preparation-pending') {

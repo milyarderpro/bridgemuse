@@ -19,6 +19,7 @@ export async function runApp(signal: AbortSignal, {
   openStore = openBridgeStore,
   workspace = createManagedChat,
   report = console.error,
+  timing = false,
   preflight = false,
 }: {
   readConfig?: typeof readTelegramConfig;
@@ -26,6 +27,7 @@ export async function runApp(signal: AbortSignal, {
   openStore?: typeof openBridgeStore;
   workspace?: typeof createManagedChat;
   report?: (line: string) => void;
+  timing?: boolean;
   preflight?: PreflightMode;
 } = {}): Promise<number> {
   const checkOnly = preflight === 'check';
@@ -106,11 +108,13 @@ export async function runApp(signal: AbortSignal, {
       const worker = new globalThis.AbortController();
       const stopping = () => worker.abort();
       signal.addEventListener('abort', stopping);
-      const messaging = createMessaging({ store, access: config.access, muse, notify, send, signal: worker.signal, report });
+      const messaging = createMessaging({ store, access: config.access, muse, notify, send, signal: worker.signal, report,
+        timing: timing ? (stage, start) => report(`BridgeMuse timing: ${stage} ${(performance.now() - start).toFixed(1)} ms`) : undefined });
       try {
-        if (preflight) report('BridgeMuse preflight: ready to poll.');
-        messaging.recoverAtStartup({ kind: 'telegram', botId: String(bot.id), senderUserId: config.ownerTelegramUserId,
+        await messaging.prepareToPoll({ kind: 'telegram', botId: String(bot.id), senderUserId: config.ownerTelegramUserId,
           chatId: config.ownerTelegramUserId, chatType: 'private', location: { kind: 'main' } });
+        if (signal.aborted) return 0;
+        if (preflight) report('BridgeMuse preflight: ready to poll.');
         await pollTelegram(api, signal, async update => {
           const input = readGeneralText(String(bot.id), update);
           if (input) await messaging.receive(input);
@@ -142,5 +146,6 @@ if (import.meta.main) {
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   const preflight = process.env.BRIDGEMUSE_PREFLIGHT;
-  process.exitCode = await runApp(shutdown.signal, { preflight: preflight === 'check' ? 'check' : preflight === '1' });
+  process.exitCode = await runApp(shutdown.signal, { preflight: preflight === 'check' ? 'check' : preflight === '1',
+    timing: process.env.BRIDGEMUSE_TIMING === '1' });
 }

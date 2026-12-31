@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { GrammyError, HttpError } from 'grammy';
 import { openBridgeStore } from '../../../src/database/bridge-store.ts';
 import { mirrorMessage, mirrorReplies } from '../../../src/features/messaging/replies.ts';
 import { splitText, type DeliverText } from '../../../src/features/messaging/text-delivery.ts';
-import { TelegramRateLimited } from '../../../src/telegram/delivery.ts';
+import { generalSender, TelegramRateLimited } from '../../../src/telegram/delivery.ts';
 import { owner, trustedAccess } from '../../database/fixtures.ts';
 
 function admit(store: ReturnType<typeof openBridgeStore>) {
@@ -13,6 +14,36 @@ function admit(store: ReturnType<typeof openBridgeStore>) {
   assert.ok(input.decision === 'accepted');
   return { store, principal, task: input.task, signal: { aborted: false } };
 }
+
+test('Telegram distinguishes definite rejection from an unknown effect without exposing private data', async () => {
+  const cases = [
+    { code: 'api-rejected.400', status: 'failed', respond: () => { throw new GrammyError('private error',
+      { ok: false, error_code: 400, description: 'private error' }, 'sendMessage', { text: 'private payload' }); } },
+    { code: 'api-rejected.500', status: 'uncertain', respond: () => { throw new GrammyError('private error',
+      { ok: false, error_code: 500, description: 'private error' }, 'sendMessage', { text: 'private payload' }); } },
+    { code: 'transport-unconfirmed', status: 'uncertain', respond: () => {
+      throw new HttpError('private URL', new Error('private payload'));
+    } },
+    { code: 'receipt-invalid', status: 'uncertain', respond: () => ({ message_id: 0, chat: { id: 1, type: 'private' } }) },
+  ];
+  for (const { code, status, respond } of cases) {
+    using store = openBridgeStore(':memory:', trustedAccess());
+    const reports: string[] = [];
+    const context = { ...admit(store), report: (line: string) => reports.push(line) };
+    let calls = 0;
+    const send = generalSender({ async getMe() { throw new Error('Unexpected identity query'); },
+      async getUpdates() { return []; }, async sendMessage() { calls++; return respond(); } },
+    context.principal.botId, context.principal.chatId);
+    const reply = { id: 'response', turn: 'turn', role: 'assistant', text: 'private payload' } as const;
+    await assert.rejects(mirrorMessage(context, reply, 1, send),
+      status === 'failed' ? /^Error: Delivery rejected$/u : /^Error: Delivery unconfirmed$/u);
+    await assert.rejects(mirrorMessage(context, reply, 1, send), /Earlier delivery unresolved/u);
+    assert.equal(calls, 1);
+    const [claim] = store.listTaskActions(context.principal, context.task.taskId);
+    assert.deepEqual([claim.status, claim.attempt, claim.evidence], [status, 1, `telegram-${code}`]);
+    assert.deepEqual(reports, [`messaging: Telegram delivery ${code}`]);
+  }
+});
 
 test('plain text parts preserve multilingual lines, avoid splitting emoji, and edit only changed parts', async () => {
   using store = openBridgeStore(':memory:', trustedAccess());

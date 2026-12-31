@@ -97,7 +97,9 @@ for (const [reference, metadata] of Object.entries(unresolvedReferences)) test(
         }
       },
     };
+    const timings: string[] = [];
     const result = await runApp(stop.signal, {
+      timing: reference === 'unknown', report: line => timings.push(line),
       readConfig: () => config,
       openStore: () => store,
       workspace(binding) {
@@ -147,6 +149,12 @@ for (const [reference, metadata] of Object.entries(unresolvedReferences)) test(
     });
     assert.equal(result, 0);
     assert.equal(workspaces, 1);
+    assert.deepEqual(timings.map(line => {
+      const match = /^BridgeMuse timing: ([a-z]+) \d+\.\d ms$/u.exec(line);
+      assert.ok(match);
+      return match[1];
+    }), reference === 'unknown' ? ['prepared', 'submitted', 'confirmed', 'observed', 'dispatch', 'ack',
+      'observed', 'dispatch', 'ack'] : []);
     assert.equal(preparations, 1);
     assert.deepEqual(offsets, [0, 2, 3]);
     assert.deepEqual(calls, ['submit', 'Muse masih sibuk. Pesan ini belum dikirim. Silakan kirim lagi nanti.',

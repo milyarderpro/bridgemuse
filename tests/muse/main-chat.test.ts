@@ -14,7 +14,7 @@ import type { OwnerAlert } from '../../src/browser/session-control.ts';
 import { parseTelegramConfig } from '../../src/config/telegram.ts';
 import { openBridgeStore } from '../../src/database/bridge-store.ts';
 import { bindManagedChat } from '../../src/muse/managed-chat.ts';
-import { inspectMainChat, prepareMainChat, PromptNotDispatched, type ChatPage } from '../../src/muse/main-chat.ts';
+import { bindMainChat, inspectMainChat, prepareMainChat, PromptNotDispatched, type ChatPage } from '../../src/muse/main-chat.ts';
 import { readGeneralText } from '../../src/telegram/general.ts';
 
 class MessageElement {
@@ -403,6 +403,32 @@ for (const mode of ['ready', 'proxy-ready', 'proxy-busy', 'draft-at-close', 'ui-
     }
   });
 }
+
+test('a silent binding change inside DOM evaluation invalidates both baseline and composer snapshots', async () => {
+  const { inspect } = composer(true);
+  let stable = true;
+  let drift = true;
+  const page: ChatPage = {
+    async evaluate() {
+      stable = !drift;
+      return inspect({ kind: 'read', captureDocument: true });
+    },
+    async evaluateHandle(): Promise<never> { return assert.fail('Recovery cannot insert'); },
+  };
+  const workspace = { page, profileId: 'profile', targetId: 'target' };
+  const chat = bindMainChat({
+    async recheckReadyPage() { return { status: 'ready', page: workspace, isCurrent: async () => stable }; },
+    async recheckDraftPage() { return assert.fail('No draft'); },
+  }, workspace, () => true);
+  await assert.rejects(chat.prepare(), /unavailable/);
+  drift = false;
+  const prepared = await chat.resume('prompt');
+  drift = true;
+  const outgoing = { id: 'request', turn: 'turn', role: 'user' } as const;
+  await assert.rejects(prepared.read([], outgoing), /unavailable/);
+  assert.ok(prepared.readReady);
+  await assert.rejects(prepared.readReady([], outgoing, []), /changed/);
+});
 
 test('managed preparation rechecks the same target and runs only the read-only preflight operation', async () => {
   const { execute, buttons, effects, Control } = composer(true);
@@ -945,7 +971,7 @@ test('a split-turn answer needs a confirmed anchor, unchanged document and obser
   assert.equal(read(), undefined);
 });
 
-for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed target', 'lost receipt', 'foreign lane',
+for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled late row', 'changed target', 'lost receipt', 'foreign lane',
   'bounded history', 'bounded history with internal gap'] as const) {
   test(`managed app observes split-turn text in the original General (${mode})`, { timeout: 5000 }, async () => {
     using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-split-turn-'));
@@ -983,7 +1009,8 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
     const expectedText = 'Siapkan benih dan media tanam.';
     const held = 'BridgeMuse: status belum pasti. Perlu pemeriksaan.';
     const unsent = 'BridgeMuse: pesan belum dikirim. Periksa sesi dan editor Muse.';
-    const mirrored = mode === 'delayed' || mode === 'already present' || mode === 'lost receipt' || mode === 'bounded history';
+    const mirrored = mode === 'delayed' || mode === 'already present' || mode === 'held on restart' ||
+      mode === 'lost receipt' || mode === 'bounded history';
     const priorRows = [message('late-retired-turn', 'assistant', 'saved-turn-0'),
       message('late-retired-alias-turn', 'assistant', 'saved-turn-2'),
       message('late-visible-alias-turn', 'assistant', 'alias-0'),
@@ -1045,7 +1072,12 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
         if (mode === 'foreign lane' && operation.kind === 'read' && 'outgoing' in operation && operation.outgoing &&
             !rows.includes(foreign)) rows.push(foreign);
         const result = inspect({ ...operation, kind: operation.kind }, receipt);
-        if ('checkReady' in operation && result && ++readyReads === 2) setImmediate(() => done.resolve());
+        if ('checkReady' in operation && result) {
+          if (++readyReads === 1 && mode === 'bounded history' && rows.length > 40) {
+            rows.splice(0, rows.length - 40); // Muse contracts the live history before the second readiness read.
+          }
+          if (readyReads === 2) setImmediate(() => done.resolve());
+        }
         if (operation.kind === 'send' && result === 'ready') {
           const request = message('out', 'user', 'current');
           request.additionalSelectors.push('[data-message-item]');
@@ -1076,7 +1108,7 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
     async function run(restart: boolean) {
       const stop = new AbortController();
       let polls = 0;
-      return runApp(stop.signal, { preflight: restart, readConfig: () => config,
+      return runApp(stop.signal, { preflight: restart && mode !== 'already present' && mode !== 'held on restart', readConfig: () => config,
         openStore: () => openBridgeStore(database, config.access), report: code => reports.push(code),
         workspace: (binding, alertOwner) => bindManagedChat(binding, {
           async start() {}, async disconnect() {},
@@ -1137,6 +1169,11 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
       assert.equal(task.status, 'running');
       assert.equal(task.problemCode, mirrored && mode !== 'lost receipt' ? null : 'observation-held');
       assert.equal(store.isGeneralSlotReleased(principal, task.taskId), mirrored && mode !== 'lost receipt');
+      if (mode === 'held on restart') {
+        assert.ok(store.resumeReleasedGeneralSlot(principal, task.taskId));
+        store.recordTaskCheckpoint(principal, task.taskId, { expectedRevision: task.checkpointRevision,
+          checkpoint: task.checkpoint, problemCode: 'observation-held' });
+      }
       const records = store.listMessages(principal, task.taskId);
       assert.deepEqual(records.map(({ role, content }) => [role, content]),
         [['requester', instruction], ...(mirrored ? [['conversation', expectedText]] : [])]);
@@ -1151,11 +1188,13 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
       }
     }
     if (mirrored) {
-      if (mode === 'already present' || mode === 'bounded history') {
+      if (mode === 'already present' || mode === 'bounded history' || mode === 'held on restart') {
         waits = 0;
         done = Promise.withResolvers<void>();
-        done.resolve(); // Startup does not observe a slot that was durably released.
+        readyReads = 0;
+        targetId = 'new-startup-target';
         assert.equal(await run(true), 0);
+        assert.ok(readyReads >= 2, 'Startup must restore even a normally released turn');
         assert.deepEqual(messages, [expectedText]);
         using reopened = openBridgeStore(database, config.access);
         const route = reopened.findTelegramRoute(principal);

@@ -76,6 +76,8 @@ export interface BrowserProcessControl<Page> {
    * Return false if any fact is stale or unknown. Use current control and inventory state.
    */
   isCurrent(location: BrowserLocation, profileId: string, expected: ExpectedProfile<Page>): boolean;
+  checkBoundTarget?(location: BrowserLocation, profileId: string, expected: ExpectedProfile<Page>,
+    writing: boolean): Promise<(() => Promise<boolean>) | undefined>;
   /** Atomically recheck the owned generation is dead and claim the free directory, or fail. */
   relaunchIfStillDead(location: BrowserLocation, processId: string): Promise<void>;
 }
@@ -112,4 +114,4 @@ export interface BlockedProfile {
   ownerAlertFailed?: true;
 }
 
-export type ReadyResult<Page> = { status: 'ready'; page: ProfilePage<Page> } | BlockedProfile;
+export type ReadyResult<Page> = { status: 'ready'; page: ProfilePage<Page>; isCurrent?: () => Promise<boolean> } | BlockedProfile;

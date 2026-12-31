@@ -111,11 +111,13 @@ export class LocalBrowserInventory {
   isCurrent(inventory: WindowInventory): boolean {
     if (inventory.revision !== this.revision) return false;
     const windows = this.source.windows();
+    return !!windows && windows.length === inventory.windows.length &&
+      windows.every(window => inventory.windows.includes(window)) && this.sameTargets(inventory);
+  }
+
+  sameTargets(inventory: WindowInventory): boolean {
     const targets = this.source.targets();
-    if (!windows || windows.length !== inventory.windows.length || targets.length !== inventory.observedTargets.length) {
-      return false;
-    }
-    return windows.every((window) => inventory.windows.includes(window)) && targets.every((target) =>
+    return inventory.revision === this.revision && targets.length === inventory.observedTargets.length && targets.every((target) =>
       inventory.observedTargets.some(({ id, kind, url }) => target.id === id && target.kind === kind && target.url === url));
   }
 

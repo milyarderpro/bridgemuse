@@ -62,13 +62,16 @@ test('upgrade preserves existing route and outstanding prompt claim', context =>
   }).decision, 'busy');
 });
 
-test('reconcile the original observed prompt atomically without replay or accepting another attempt', () => {
+for (const operator of [false, true]) test(`reconcile only the original observed prompt (${operator ? 'probe' : 'owner'})`, () => {
   using store = openBridgeStore(':memory:', trustedAccess());
   const principal = owner('bot-a', { kind: 'main' });
   const conversationId = 'general';
   store.saveRoute(principal, { conversationId, profileId: 'profile-a', title: 'General' });
   const input = { conversationId, updateId: 1, messageId: 1, text: 'exact text' };
-  const admitted = store.admitGeneral(principal, input);
+  const original = store.admitGeneral(principal, input);
+  assert.ok(original.decision === 'accepted');
+  if (operator) store.finishTask(principal, original.task.taskId, 'cancelled');
+  const admitted = operator ? store.admitGeneralOperatorProbe(principal, { conversationId, text: input.text }) : original;
   assert.ok(admitted.decision === 'accepted');
   const { taskId } = admitted.task;
   const history = Array.from({ length: 40 }, (_, index) => ({ id: `old-${index}`, turn: `past-${index}`, role: 'assistant' }));

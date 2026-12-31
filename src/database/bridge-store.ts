@@ -69,7 +69,7 @@ export function openBridgeStore(path: string, access: AccountAccess) {
       const turns = new Set<string>();
       const checkpoints: { rows: MessageIdentity[]; history: MessageIdentity[]; released: boolean; confirmed: boolean }[] = [];
       const conversationTasks = tasks.listTasks(principal, task.conversationId);
-      if (requireLatest && conversationTasks.at(-1)?.taskId !== taskId) conflict();
+      if (requireLatest && tasks.latestGeneralTurn(principal, task.conversationId)?.taskId !== taskId) conflict();
       for (const previous of conversationTasks) {
         if (previous.queuePosition >= task.queuePosition) break;
         const released = tasks.isGeneralSlotReleased(principal, previous.taskId);
@@ -105,7 +105,6 @@ export function openBridgeStore(path: string, access: AccountAccess) {
         const task = tasks.getTask(principal, action.taskId);
         expectGeneralText(principal, task);
         if (task.status !== 'queued' || task.problemCode !== 'observation-held' || checkpoint.problemCode !== null ||
-            !database.prepare('SELECT 1 FROM telegram_updates WHERE task_id = ?').get(task.taskId) ||
             action.kind !== 'prompt' || action.status !== 'uncertain' || action.attempt !== receipt.attempt ||
             actions.listTaskActions(principal, task.taskId).length !== 1 || messages.listMessageIds(principal, task.taskId).length ||
             deliveries.listDeliveries(principal, task.taskId).length) conflict();
@@ -173,8 +172,8 @@ export function openBridgeStore(path: string, access: AccountAccess) {
     function resumeReleasedGeneralSlot(principal: Principal, taskId: string): boolean {
       return transaction(database, () => {
         const task = tasks.getTask(principal, taskId);
-        if (!tasks.isGeneralSlotReleased(principal, taskId) || database.prepare(`SELECT 1 FROM tasks
-          WHERE conversation_id = ? AND queue_position > ?`).get(task.conversationId, task.queuePosition)) return false;
+        if (!tasks.isGeneralSlotReleased(principal, taskId) ||
+            tasks.latestGeneralTurn(principal, task.conversationId)?.taskId !== taskId) return false;
         database.prepare('DELETE FROM general_slot_releases WHERE task_id = ?').run(taskId);
         return true;
       });

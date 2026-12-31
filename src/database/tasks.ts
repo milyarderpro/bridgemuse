@@ -123,6 +123,17 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
       AND ${GENERAL_TEXT_ORIGIN} ORDER BY queue_position`).all(conversationId).map(readTask);
   }
 
+  /** A rejected handoff with no effects never supersedes the last actual turn. */
+  function latestGeneralTurn(principal: Principal, conversationId: string): Task | undefined {
+    if (routes.getRoute(principal, conversationId).navigation.kind !== 'main') denied();
+    const row = database.prepare(`${selectTask} WHERE conversation_id = ? AND NOT (
+      status = 'cancelled' AND NOT EXISTS (SELECT 1 FROM action_claims WHERE task_id = tasks.task_id
+        AND NOT (kind = 'prompt' AND status = 'failed' AND evidence IS 'muse-logout-before-send'))
+      AND NOT EXISTS (SELECT 1 FROM message_versions WHERE task_id = tasks.task_id))
+      ORDER BY queue_position DESC LIMIT 1`).get(conversationId);
+    return row && readTask(row);
+  }
+
   function isGeneralTextTask(principal: Principal, taskId: string): boolean {
     const task = getTask(principal, taskId);
     return task.destination.kind === 'telegram' && task.destination.location.kind === 'main' &&
@@ -258,6 +269,6 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
   }
 
   return { admitGeneral, admitGeneralOperatorProbe, enqueueTask, getTask, listTasks, listQueue, listActiveGeneralTasks,
-    isGeneralTextTask, isGeneralSlotReleased, finishTask, recordTaskCheckpoint,
+    isGeneralTextTask, isGeneralSlotReleased, latestGeneralTurn, finishTask, recordTaskCheckpoint,
     writeTaskCheckpoint, writeTaskOutcome };
 }

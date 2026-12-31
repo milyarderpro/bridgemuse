@@ -21,7 +21,8 @@ test('General observes idle edits and replies, hands off in order, and verifies 
   const maySubmit = Promise.withResolvers<void>();
   let submissions = 0;
   let readyReads = 0;
-  let firstReadyRead = 0;
+  let recoveries = 0;
+  const restartMayRead = Promise.withResolvers<void>();
 
   function start(store: ReturnType<typeof openBridgeStore>, targetId: string) {
     const stop = new AbortController();
@@ -30,7 +31,7 @@ test('General observes idle edits and replies, hands off in order, and verifies 
       async send(destination, text, change) {
         assert.deepEqual(destination, { kind: 'telegram', botId: principal.botId, chatId: principal.chatId, location: principal.location });
         if (change) {
-          assert.deepEqual(change, { kind: 'edit', messageId: '1' });
+          assert.deepEqual(change, { kind: 'edit', messageId: text === 'Edited reply 1' ? '1' : '4' });
           edits.push(text);
           return change.messageId;
         }
@@ -55,14 +56,20 @@ test('General observes idle edits and replies, hands off in order, and verifies 
             },
             async read() { return snapshot(); },
             async readReady() {
-              if (++readyReads % 2) firstReadyRead = performance.now();
-              else assert.ok(performance.now() - firstReadyRead >= 100, 'Ready reads must be separated');
+              readyReads++;
               return snapshot();
             },
             async waitForChange() { assert.fail('A stable delivered observation should release without waiting for a mutation'); },
           };
         },
-        async recover() { return assert.fail('Released tasks must not restart a worker'); },
+        async recover() {
+          recoveries++;
+          if (targetId === 'restart-target') await restartMayRead.promise;
+          const snapshot = () => ({ messages: rows.map(row => ({ ...row })), busy: false, documentEpoch: 2 });
+          const reader = { targetId, async read() { return snapshot(); }, async readReady() { return snapshot(); },
+            async waitForChange() { assert.fail('unexpected wait'); } };
+          return { ...reader, async resume() { return { ...reader, baseline: snapshot() }; } };
+        },
         async disconnect() {},
       } });
     return { messaging, stop, receive: (id: number) => messaging.receive({ principal, updateId: id, messageId: id, text: 'Same text' }) };
@@ -96,7 +103,7 @@ test('General observes idle edits and replies, hands off in order, and verifies 
     await receive(3);
     await messaging.drain();
     assert.deepEqual(deliveries, ['Reply 1', 'Idle reply', 'Reply 2'], JSON.stringify({ notices, submissions }));
-    assert.equal(readyReads, 6);
+    assert.equal(readyReads, 7); // Three stable pairs and a fresh handoff check.
     stop.abort();
     await messaging.drain();
   }
@@ -105,8 +112,13 @@ test('General observes idle edits and replies, hands off in order, and verifies 
   assert.ok(route);
   const { messaging, receive, stop } = start(reopened, 'restart-target');
   t.after(() => stop.abort());
-  messaging.recoverAtStartup(principal);
-  await messaging.drain();
+  let pollingReady = false;
+  const startup = messaging.prepareToPoll(principal).then(() => { pollingReady = true; });
+  await delay(15);
+  assert.equal(pollingReady, false);
+  restartMayRead.resolve();
+  await startup;
+  assert.equal(recoveries, 1);
   await receive(2); // The simultaneous rejection stays rejected after release and restart.
   await receive(4);
   await messaging.drain();
@@ -123,21 +135,190 @@ test('General observes idle edits and replies, hands off in order, and verifies 
   await messaging.drain();
   assert.equal(submissions, 3);
   assert.match(notices.at(-1) ?? '', /belum dikirim/);
-  rows[rows.length - 1] = lastReply;
+  const third = reopened.listTasks(principal, route.conversationId)[2];
+  for (let attempt = 0; attempt < 30; attempt++) {
+    if (edits.length === 2 && reopened.isGeneralSlotReleased(principal, third.taskId)) break;
+    await delay(50);
+  }
+  assert.deepEqual(edits, ['Edited reply 1', 'Edit immediately before handoff']);
+  assert.ok(reopened.isGeneralSlotReleased(principal, third.taskId));
+  await receive(40);
+  await receive(41);
+  await messaging.drain();
+  assert.equal(submissions, 4);
   const [original] = rows.splice(12, 1, { id: 'unexpected', turn: 'unexpected', role: 'assistant' });
   await receive(5);
   await messaging.drain();
-  assert.equal(submissions, 3);
+  assert.equal(submissions, 4);
   assert.match(notices.at(-1) ?? '', /belum dikirim/);
   rows.splice(rows.findIndex(row => row.id === 'unexpected'), 1, original);
-  const anchor = rows.findIndex(row => row.id === 'out-3');
+  const anchor = rows.findIndex(row => row.id === 'out-4');
   assert.ok(anchor >= 0);
   rows.splice(anchor, 1, { id: 'foreign-out', turn: 'foreign-turn', role: 'user' });
   await receive(6);
   await messaging.drain();
-  assert.equal(submissions, 3);
+  assert.equal(submissions, 4);
   stop.abort();
   await messaging.drain();
+});
+
+test('idle observation survives repeated errors; startup follows delivered changes across rollover and busy recovery', async t => {
+  const path = databaseFile(t);
+  const access = trustedAccess();
+  const principal = owner('bot-a', { kind: 'main' });
+  const rows: ChatMessage[] = Array.from({ length: 40 }, (_, index) => ({
+    role: 'assistant', id: `old-${index}`, turn: `turn-${index}`, text: 'previous',
+  }));
+  const idleFailure = Promise.withResolvers<void>();
+  const edits: string[] = [];
+  const notices: string[] = [];
+  const stages: string[] = [];
+  let sent = 0;
+  let prompts = 0;
+  let failedReads = 0;
+  let ready = true;
+  let busy = false;
+  const busyRead = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+  function start(store: ReturnType<typeof openBridgeStore>, targetId: string) {
+    const stop = new AbortController();
+    t.after(() => stop.abort());
+    const snapshot = (): ChatSnapshot => ({ busy, documentEpoch: 1,
+      messages: rows.map(row => row.id.startsWith('old-') ? { id: row.id, role: row.role, turn: row.turn } : { ...row }) });
+    const reader = { targetId, async read() {
+      if (failedReads < 2 && sent) {
+        if (++failedReads === 2) idleFailure.resolve();
+        throw new Error('transient read');
+      }
+      return snapshot();
+    }, async readReady() { return ready && !busy ? snapshot() : undefined; }, async waitForChange() {
+      assert.ok(busy);
+      busyRead.resolve();
+      await finished.promise;
+    } };
+    const messaging = createMessaging({ store, access, signal: stop.signal, report() {},
+      timing(stage, start) { assert.ok(start <= performance.now()); stages.push(stage); },
+      async notify(text) { notices.push(text); }, async send(_, text, change) {
+        if (!change) return String(++sent);
+        assert.deepEqual(change, { kind: 'edit', messageId: '1' });
+        edits.push(text);
+        return change.messageId;
+      },
+      muse: {
+        async prepare() { return { ...reader, baseline: snapshot(), async submit(text) {
+          prompts++;
+          rows.push({ id: `user-${prompts}`, turn: `request-${prompts}`, role: 'user', text },
+            { id: `reply-${prompts}`, turn: `answer-${prompts}`, role: 'assistant', text: `response ${prompts}` });
+        } }; },
+        async recover() { return { ...reader, async resume(text) {
+          assert.equal(text, 'synthetic');
+          return { ...reader, baseline: snapshot() };
+        } }; }, async disconnect() {},
+      } });
+    return { ...messaging, async close() { stop.abort(); await messaging.drain(); } };
+  }
+  const input = { principal, updateId: 1, messageId: 1, text: 'synthetic' };
+  {
+    using store = openBridgeStore(path, access);
+    const service = start(store, 'original');
+    await service.receive(input);
+    await service.drain();
+    await Promise.race([idleFailure.promise, delay(2500)]);
+    assert.equal(failedReads, 2);
+    assert.deepEqual(stages, ['prepared', 'submitted', 'confirmed', 'observed', 'dispatch', 'ack']);
+    const route = store.findTelegramRoute(principal);
+    assert.ok(route);
+    const [task] = store.listTasks(principal, route.conversationId);
+    assert.equal(store.isGeneralSlotReleased(principal, task.taskId), true);
+    rows[41].text = 'edited during outage';
+    for (let attempt = 0; attempt < 60; attempt++) {
+      if (edits.length && store.isGeneralSlotReleased(principal, task.taskId)) break;
+      await delay(50);
+    }
+    await service.close();
+    assert.deepEqual(edits, ['edited during outage']);
+    assert.equal(store.isGeneralSlotReleased(principal, task.taskId), true);
+    const restored = start(store, 'original');
+    rows[41].text = 'edited while offline';
+    restored.recoverAtStartup(principal);
+    await restored.drain();
+    assert.deepEqual(edits, ['edited during outage', 'edited while offline']);
+    rows[41].text = 'edited after normal restart';
+    for (let attempt = 0; attempt < 30; attempt++) {
+      if (edits.length === 3 && store.isGeneralSlotReleased(principal, task.taskId)) break;
+      await delay(50);
+    }
+    await restored.close();
+    assert.equal(edits[2], 'edited after normal restart');
+    assert.ok(store.resumeReleasedGeneralSlot(principal, task.taskId));
+    const latest = store.getTask(principal, task.taskId);
+    store.recordTaskCheckpoint(principal, task.taskId, { expectedRevision: latest.checkpointRevision,
+      checkpoint: latest.checkpoint, problemCode: 'observation-held' });
+  }
+  rows.splice(0, 2);
+  rows[0].turn = 'leading-alias';
+  using store = openBridgeStore(path, access);
+  const route = store.findTelegramRoute(principal);
+  assert.ok(route);
+  const [task] = store.listTasks(principal, route.conversationId);
+  const last = rows[39];
+  rows[38].text = 'different request';
+  const wrongRequest = start(store, 'replacement');
+  wrongRequest.recoverAtStartup(principal);
+  await wrongRequest.drain();
+  await wrongRequest.close();
+  assert.equal(store.isGeneralSlotReleased(principal, task.taskId), false);
+  rows[38].text = input.text;
+  for (const change of [{ id: 'foreign' }, { turn: 'wrong' }, {}]) {
+    ready = Object.keys(change).length > 0;
+    rows[39] = { ...last, ...change };
+    const blocked = start(store, 'replacement');
+    blocked.recoverAtStartup(principal);
+    await blocked.drain();
+    await blocked.close();
+    assert.equal(store.isGeneralSlotReleased(principal, task.taskId), false);
+  }
+  ready = true;
+  busy = true;
+  rows[39] = { ...last, text: 'changed before recovery' };
+  rows.shift();
+  rows.push({ id: 'more', role: 'assistant', turn: 'another', text: 'appended before recovery' });
+  // Simulate interruption after persisting the next identity but before saving its body.
+  const interrupted = store.getTask(principal, task.taskId);
+  assert.ok(interrupted.checkpoint);
+  const checkpoint: unknown = JSON.parse(interrupted.checkpoint);
+  assert.ok(checkpoint && typeof checkpoint === 'object' && 'observation' in checkpoint);
+  const observation = checkpoint.observation;
+  assert.ok(observation && typeof observation === 'object' && 'following' in observation && Array.isArray(observation.following));
+  observation.following.push({ id: 'more', role: 'assistant', turn: 'another' });
+  store.recordTaskCheckpoint(principal, task.taskId, { expectedRevision: interrupted.checkpointRevision,
+    checkpoint: JSON.stringify(checkpoint), problemCode: 'observation-held' });
+  const service = start(store, 'replacement');
+  service.recoverAtStartup(principal);
+  await Promise.race([busyRead.promise, delay(2000)]);
+  assert.equal(store.isGeneralSlotReleased(principal, task.taskId), false);
+  assert.deepEqual([sent, prompts, edits.at(-1)], [2, 1, 'changed before recovery']);
+  await service.receive({ ...input, updateId: 11, messageId: 11 });
+  assert.equal(prompts, 1);
+  assert.equal(notices.length, 1);
+  busy = false;
+  finished.resolve();
+  await service.drain();
+  assert.equal(store.isGeneralSlotReleased(principal, task.taskId), true);
+  assert.deepEqual([sent, prompts, notices.length], [2, 1, 1]);
+  rows[38] = { ...last, text: 'edited after recovery' };
+  for (let attempt = 0; attempt < 35; attempt++) {
+    if (edits.length === 5 && store.isGeneralSlotReleased(principal, task.taskId)) break;
+    await delay(50);
+  }
+  assert.deepEqual(edits, ['edited during outage', 'edited while offline', 'edited after normal restart',
+    'changed before recovery', 'edited after recovery']);
+  assert.equal(store.isGeneralSlotReleased(principal, task.taskId), true);
+  await service.receive(input);
+  await service.receive({ ...input, updateId: 2, messageId: 2 });
+  await service.drain();
+  await service.close();
+  assert.deepEqual([sent, prompts, notices.length], [3, 2, 1]);
 });
 
 test('two local probes use the real prompt path without consuming an update; a later owner update can send', async t => {
