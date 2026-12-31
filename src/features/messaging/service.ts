@@ -6,7 +6,7 @@ import { BusyChat, WorkspaceBlocked } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { GeneralText } from '../../telegram/general.ts';
 import { admitGeneralText, type BridgeStore } from './general.ts';
-import { REPLY_PROVENANCE_HELD, submitPrompt, type PromptContext } from './prompt.ts';
+import { KNOWN_HISTORY_UNVERIFIED, KnownHistoryUnverified, REPLY_PROVENANCE_HELD, submitPrompt, type PromptContext } from './prompt.ts';
 import { mirrorReplies } from './replies.ts';
 import type { DeliverText } from './text-delivery.ts';
 import { recoverGeneralTask, recoverStoredDelivery } from './recover.ts';
@@ -134,6 +134,7 @@ export function createMessaging(options: {
       const cancelled = snapshot.task.status === 'cancelled';
       if (loginRequired && !confirmed) await resumeManualLogin();
       if (!attempted) {
+        if (error instanceof KnownHistoryUnverified) report(`messaging: ${KNOWN_HISTORY_UNVERIFIED}`);
         store.finishTask(principal, task.taskId, 'cancelled');
       } else if (!cancelled) {
         if (!signal.aborted && confirmed && (loginRequired || needsReconnect(error))) {

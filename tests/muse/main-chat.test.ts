@@ -892,7 +892,8 @@ test('a split-turn answer needs a confirmed anchor, unchanged document and obser
   assert.equal(read(), undefined);
 });
 
-for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed target', 'lost receipt', 'foreign lane'] as const) {
+for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed target', 'lost receipt', 'foreign lane',
+  'bounded history', 'bounded history with internal gap'] as const) {
   test(`managed app observes split-turn text in the original General (${mode})`, { timeout: 5000 }, async () => {
     using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-split-turn-'));
     const database = join(directory.path, 'bridge.sqlite');
@@ -904,7 +905,15 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
     const input = readGeneralText('123', update);
     assert.ok(input);
     const { principal } = input;
-    const history = restoredRows();
+    const bounded = mode === 'bounded history' || mode === 'bounded history with internal gap';
+    const checkpointHistory = Array.from({ length: 40 }, (_, index) => ({
+      id: `saved-${index}`, turn: `saved-turn-${index}`, role: index < 4 || index % 2 ? 'assistant' : 'user',
+    }));
+    const previousOutgoing = { id: 'prior-out', turn: 'prior-turn', role: 'user' };
+    const history = bounded ? [...checkpointHistory.slice(2), previousOutgoing,
+      { id: 'new-to-checkpoint', turn: 'prior-turn', role: 'assistant' }].map(({ id, turn, role }, index) =>
+      message(id, role, index < 2 ? `alias-${index}` : turn)) : restoredRows();
+    if (mode === 'bounded history with internal gap') history[8] = message('replacement', 'assistant', 'replacement-turn');
     const rows = [...history];
     const { inspect, editor, effects } = composer(false, rows);
     const late = message('late-old-result', 'assistant', 'old');
@@ -920,8 +929,46 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
     foreign.childNodes.push(foreignBody);
     const expectedText = 'Siapkan benih dan media tanam.';
     const held = 'BridgeMuse: status belum pasti. Perlu pemeriksaan.';
-    const mirrored = mode === 'delayed' || mode === 'already present' || mode === 'lost receipt';
+    const unsent = 'BridgeMuse: pesan belum dikirim. Periksa sesi dan editor Muse.';
+    const mirrored = mode === 'delayed' || mode === 'already present' || mode === 'lost receipt' || mode === 'bounded history';
+    const priorRows = [message('late-retired-turn', 'assistant', 'saved-turn-0'),
+      message('late-retired-alias-turn', 'assistant', 'saved-turn-2'),
+      message('late-visible-alias-turn', 'assistant', 'alias-0'),
+      message('fresh-sibling', 'assistant', 'previously-unseen-label'),
+      message('durable-only-id', 'assistant', 'previously-unseen-label'),
+      message('fresh-sibling-on-outgoing', 'assistant', 'current'), message('saved-1', 'assistant', 'current')];
+    let oldBodyReads = 0;
+    for (const row of priorRows) {
+      row.additionalSelectors.push('[data-message-item]');
+      const body = new MessageElement('[data-hatch-markdown-streaming]');
+      Object.defineProperty(body, 'innerText', { get() { oldBodyReads++; return 'Old text'; } });
+      row.childNodes.push(body);
+    }
     let targetId = 'original-target';
+    if (bounded) {
+      using seed = openBridgeStore(database, config.access);
+      const { conversationId } = seed.saveRoute(principal, { conversationId: 'original-general',
+        profileId: config.binding.profileId, title: 'General' });
+      const previous = seed.admitGeneral(principal, { conversationId, updateId: 99, messageId: 99, text: 'Earlier prompt' });
+      assert.ok(previous.decision === 'accepted');
+      const { taskId } = previous.task;
+      const claim = seed.claimAction(principal, { taskId, kind: 'prompt' }, 'prior-worker');
+      assert.ok(claim.won);
+      seed.confirmPrompt(principal, { actionId: claim.action.actionId, claimToken: claim.claimToken, outgoingId: previousOutgoing.id }, {
+        expectedRevision: 0, problemCode: null,
+        checkpoint: JSON.stringify({ history: checkpointHistory, outgoingId: previousOutgoing.id, turn: previousOutgoing.turn,
+          observation: { targetId: 'prior-browser-target', following: [] } }),
+      });
+      for (const [index, id] of ['new-to-checkpoint', 'durable-only-id'].entries()) {
+        seed.saveMessage(principal, { taskId, museMessageId: id, role: 'muse', position: index + 1, version: 1, content: 'Old text' });
+        const delivery = seed.prepareDelivery(principal, { taskId, deliveryId: `old-delivery-${index}`,
+          source: { kind: 'message', museMessageId: id }, version: 1, part: 0 });
+        const sent = seed.claimAction(principal, { kind: 'delivery', deliveryId: delivery.deliveryId }, 'prior-sender');
+        assert.ok(sent.won);
+        seed.recordOutcome(principal, sent.action.actionId, sent.claimToken, 'confirmed', String(70 + index));
+      }
+      seed.finishTask(principal, taskId, 'completed');
+    }
     let receipt: ReturnType<typeof inspectMainChat>;
     let waits = 0;
     let done = Promise.withResolvers<void>();
@@ -948,7 +995,7 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
           const request = message('out', 'user', 'current');
           request.additionalSelectors.push('[data-message-item]');
           request.childNodes.push(new MessageElement('p', editor.value));
-          rows.push(request, late);
+          rows.push(request, ...(bounded ? priorRows : [late]));
           if (mode !== 'delayed' && mode !== 'relabeled late row') rows.push(answer);
           editor.draft = '';
         }
@@ -970,11 +1017,12 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
       async openProfilePage(): Promise<never> { return assert.fail('Unexpected new tab'); },
     };
     const messages: string[] = [];
+    const reports: string[] = [];
     async function run(restart: boolean) {
       const stop = new AbortController();
       let polls = 0;
       return runApp(stop.signal, { preflight: restart, readConfig: () => config,
-        openStore: () => openBridgeStore(database, config.access), report() {},
+        openStore: () => openBridgeStore(database, config.access), report: code => reports.push(code),
         workspace: (binding, alertOwner) => bindManagedChat(binding, {
           async start() {}, async disconnect() {},
           async observe() {
@@ -997,10 +1045,10 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
           },
           async sendMessage(chatId, text, options) {
             assert.equal(chatId, '456');
-            if (text !== held) assert.deepEqual(options, { link_preview_options: { is_disabled: true } });
+            if (text !== held && text !== unsent) assert.deepEqual(options, { link_preview_options: { is_disabled: true } });
             messages.push(text);
             if (text === expectedText && mode === 'lost receipt') throw new Error('Synthetic receipt lost');
-            if (text === held) done.resolve();
+            if (text === held || text === unsent) done.resolve();
             return { message_id: messages.length, chat: { id: 456, type: 'private' } };
           },
         }),
@@ -1008,6 +1056,19 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
     }
     assert.equal(await run(false), 0);
     assert.equal(foreignBodyReads, 0);
+    assert.equal(oldBodyReads, 0);
+    if (mode === 'bounded history with internal gap') {
+      assert.deepEqual(messages, [unsent]);
+      assert.deepEqual(reports, ['messaging: known-history-unverified']);
+      assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
+      using store = openBridgeStore(database, config.access);
+      const task = store.listTasks(principal, 'original-general').at(-1);
+      assert.ok(task);
+      assert.equal(task.status, 'cancelled');
+      assert.equal(task.checkpointRevision, 0);
+      assert.deepEqual(store.listTaskActions(principal, task.taskId), []);
+      return;
+    }
     assert.deepEqual(messages, mode === 'lost receipt' ? [expectedText, held] : mirrored ? [expectedText] : [held]);
     assert.deepEqual(effects, { writes: 1, inputs: 1, clicks: 1 });
     {
@@ -1015,8 +1076,9 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
       const route = store.findTelegramRoute(principal);
       assert.ok(route);
       const tasks = store.listTasks(principal, route.conversationId);
-      assert.equal(tasks.length, 1);
-      const [task] = tasks;
+      assert.equal(tasks.length, bounded ? 2 : 1);
+      const task = tasks.at(-1);
+      assert.ok(task);
       assert.equal(task.status, 'running');
       assert.equal(task.problemCode, mirrored && mode !== 'lost receipt' ? null : 'observation-held');
       const records = store.listMessages(principal, task.taskId);
@@ -1033,7 +1095,7 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
       }
     }
     if (mirrored) {
-      if (mode === 'already present') {
+      if (mode === 'already present' || mode === 'bounded history') {
         waits = 0;
         done = Promise.withResolvers<void>();
         assert.equal(await run(true), 0);
@@ -1041,10 +1103,12 @@ for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed
         using reopened = openBridgeStore(database, config.access);
         const route = reopened.findTelegramRoute(principal);
         assert.ok(route);
-        assert.equal(reopened.listTasks(principal, route.conversationId)[0]?.problemCode, null);
+        assert.equal(reopened.listTasks(principal, route.conversationId).at(-1)?.problemCode, null);
+        assert.equal(oldBodyReads, 0);
       }
       done = Promise.withResolvers<void>();
-      answer.dataset.messageTurnId = 'current'; // A persisted unlinked identity may never become a task result.
+      if (bounded) rows.shift(); // The pre-Send rollover exception cannot repair a truncated active checkpoint.
+      else answer.dataset.messageTurnId = 'current'; // A persisted unlinked identity may never become a task result.
       assert.equal(await run(true), 0);
       assert.deepEqual(messages, mode === 'lost receipt' ? [expectedText, held, held] : [expectedText, held]);
       assert.equal(effects.clicks, 1);

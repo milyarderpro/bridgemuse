@@ -1,5 +1,5 @@
 import type { ManagedChat } from '../../muse/managed-chat.ts';
-import { readConfirmedCheckpoint, REPLY_PROVENANCE_HELD, type PromptContext } from './prompt.ts';
+import { collectKnownExclusions, readConfirmedCheckpoint, REPLY_PROVENANCE_HELD, type PromptContext } from './prompt.ts';
 import { mirrorReplies } from './replies.ts';
 import { deliverStoredReply, isStoredReplyDelivered, retryDeadline, type DeliverText } from './text-delivery.ts';
 
@@ -97,11 +97,13 @@ export async function recoverGeneralTask(context: PromptContext, muse: ManagedCh
   const request = store.listMessages(principal, task.taskId).find(row => row.role === 'requester');
   if (request?.museMessageId !== outgoingId || request.position !== 0 ||
       request.version !== 1 || request.content !== task.instruction) throw new Error('Prompt mapping unverified');
+  const exclusions = collectKnownExclusions(context);
+  if (exclusions.ids.includes(outgoingId) || exclusions.turns.includes(turn)) throw new Error('Prompt mapping unverified');
 
   const chat = await muse.recover(store, principal, task.taskId);
   if (signal.aborted) return;
   if (observation && observation.targetId !== chat.targetId) throw new Error('Observation target changed');
-  const snapshot = await chat.read(history, { id: outgoingId, turn, role: 'user' }, observation?.following);
-  await mirrorReplies(context, { chat, snapshot, baseline: { messages: history }, observation,
+  const snapshot = await chat.read(history, { id: outgoingId, turn, role: 'user' }, observation?.following, exclusions);
+  await mirrorReplies(context, { chat, snapshot, baseline: { messages: history }, observation, exclusions,
     outgoing: { id: outgoingId, turn, role: 'user', text: request.content } }, send);
 }

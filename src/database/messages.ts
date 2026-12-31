@@ -75,6 +75,12 @@ export function messageRecords(database: DatabaseSync, tasks: ReturnType<typeof 
     return database.prepare(`${selectMessages} WHERE task_id = ? ORDER BY position, version`).all(taskId).map(readMessage);
   }
 
+  function listMessageIds(principal: Principal, taskId: string): string[] {
+    tasks.getTask(principal, taskId);
+    return database.prepare('SELECT muse_message_id FROM messages WHERE task_id = ?').all(taskId)
+      .map(row => text(row, 'muse_message_id'));
+  }
+
   function getActiveQuestion(principal: Principal, taskId: string): Question | undefined {
     tasks.getTask(principal, taskId);
     const row = selectCurrentQuestion(database, taskId);
@@ -122,5 +128,5 @@ export function messageRecords(database: DatabaseSync, tasks: ReturnType<typeof 
     });
   }
 
-  return { saveMessage, writeMessage, listMessages, activateQuestion, getActiveQuestion };
+  return { saveMessage, writeMessage, listMessages, listMessageIds, activateQuestion, getActiveQuestion };
 }

@@ -1,6 +1,6 @@
-import type { ChatMessage, ChatSnapshot, MessageIdentity } from '../../muse/main-chat.ts';
+import type { ChatMessage, ChatSnapshot, MessageExclusions, MessageIdentity } from '../../muse/main-chat.ts';
 import type { ChatObserver } from '../../muse/managed-chat.ts';
-import { appendedMessages, REPLY_PROVENANCE_HELD, type ChatObservation, type PromptContext } from './prompt.ts';
+import { appendedMessages, excludeTurnsWithOldIds, REPLY_PROVENANCE_HELD, type ChatObservation, type PromptContext } from './prompt.ts';
 import { DeliveryCoolingDown, deliverStoredReply, isStoredReplyDelivered, type DeliverText } from './text-delivery.ts';
 
 export async function mirrorMessage(context: PromptContext, message: ChatMessage, position: number, send: DeliverText,
@@ -18,15 +18,17 @@ export async function mirrorMessage(context: PromptContext, message: ChatMessage
 
 export async function mirrorReplies(context: PromptContext, accepted: {
   chat: ChatObserver; snapshot: ChatSnapshot; outgoing: ChatMessage;
-  baseline: Parameters<typeof appendedMessages>[0]; observation?: ChatObservation; live?: true;
+  baseline: Parameters<typeof appendedMessages>[0]; observation?: ChatObservation; exclusions?: MessageExclusions; live?: true;
 }, send: DeliverText): Promise<void> {
   const { chat, outgoing } = accepted;
   const { store, principal, task, signal } = context;
   if (store.getTask(principal, task.taskId).problemCode === REPLY_PROVENANCE_HELD) throw new Error('Reply provenance held');
-  const { baseline, observation } = accepted;
+  const { baseline, observation, exclusions } = accepted;
   if (observation && observation.targetId !== chat.targetId) throw new Error('Observation target changed');
   const canReadUnlinked = !!observation && accepted.live === true;
-  const priorTurns = new Set(baseline.messages.map(message => message.turn));
+  const priorTurns = new Set([...(exclusions?.turns ?? []), ...baseline.messages.map(message => message.turn)]);
+  const priorIds = new Set(exclusions?.ids);
+  if (priorTurns.has(outgoing.turn) || priorIds.has(outgoing.id)) throw new Error('Turn changed');
   let snapshot = accepted.snapshot;
   let observed = observation?.following;
   const verifiedUnlinked = new Set<string>();
@@ -37,21 +39,23 @@ export async function mirrorReplies(context: PromptContext, accepted: {
   const resolvedUnlinked = new Set<string>();
   if (!canReadUnlinked) {
     // A durable receipt can resolve an existing observation even though recovery cannot read its body.
+    const excludedTurns = excludeTurnsWithOldIds(priorTurns, priorIds, observation?.following ?? []);
     for (const row of observation?.following ?? []) {
-      if (row.turn === outgoing.turn || priorTurns.has(row.turn)) continue;
+      if (row.turn === outgoing.turn || excludedTurns.has(row.turn)) continue;
       const saved = savedMessages.get(row.id);
       if (saved?.role === 'conversation' && isStoredReplyDelivered(context, saved)) resolvedUnlinked.add(row.id);
     }
   }
   async function read() {
-    return chat.read(baseline.messages, identity, observed);
+    return chat.read(baseline.messages, identity, observed, exclusions);
   }
   while (true) {
     const [request, ...following] = appendedMessages(baseline, snapshot);
     if (request?.id !== outgoing.id || request.role !== 'user' || request.turn !== outgoing.turn ||
         !('text' in request) || request.text !== outgoing.text) throw new Error('Turn changed');
     if (following.some(row => row.role !== 'assistant')) throw new Error('Turn changed');
-    const unlinked = following.filter(row => row.turn !== outgoing.turn && !priorTurns.has(row.turn) && !resolvedUnlinked.has(row.id));
+    const excludedTurns = excludeTurnsWithOldIds(priorTurns, priorIds, following);
+    const unlinked = following.filter(row => row.turn !== outgoing.turn && !excludedTurns.has(row.turn) && !resolvedUnlinked.has(row.id));
     if (observation && observed) {
       appendedMessages({ messages: [...baseline.messages, identity, ...observed] }, snapshot);
       if (following.length > observed.length) {
@@ -81,7 +85,7 @@ export async function mirrorReplies(context: PromptContext, accepted: {
     }
     const replies: ChatSnapshot['messages'] = [];
     for (const row of following) {
-      if (priorTurns.has(row.turn)) continue;
+      if (excludedTurns.has(row.turn)) continue;
       if (!resolvedUnlinked.has(row.id) && (!('text' in row) || typeof row.text !== 'string')) throw new Error('Unverified message text');
       replies.push(row);
     }

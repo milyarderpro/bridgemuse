@@ -109,7 +109,7 @@ for (const missing of ['history', 'observation'] as const) {
       async waitForChange() {},
     };
     await assert.rejects(submitPrompt({ store, principal, task: current.task, signal: { aborted: false } },
-      { async prepare() { return chat; }, async disconnect() {} }), /Known history missing/);
+      { async prepare() { return chat; }, async disconnect() {} }), /known-history-unverified/);
     assert.deepEqual(store.listTaskActions(principal, current.task.taskId), []);
   });
 }

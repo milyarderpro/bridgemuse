@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { TelegramPrincipal } from '../../database/conversation-routes.ts';
 import { isIdentifier } from '../../database/sqlite.ts';
 import type { Task } from '../../database/tasks.ts';
-import { PromptNotDispatched, WorkspaceBlocked, type ChatSnapshot, type MessageIdentity } from '../../muse/main-chat.ts';
+import { PromptNotDispatched, WorkspaceBlocked, type ChatSnapshot, type MessageExclusions, type MessageIdentity } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { BridgeStore } from './general.ts';
 
@@ -15,6 +15,14 @@ export interface PromptContext {
 }
 
 export const REPLY_PROVENANCE_HELD = 'reply-provenance-held';
+export const KNOWN_HISTORY_UNVERIFIED = 'known-history-unverified';
+export class KnownHistoryUnverified extends Error {
+  constructor(options?: ErrorOptions) { super(KNOWN_HISTORY_UNVERIFIED, options); }
+}
+
+const OBSERVED_HISTORY_WINDOW = 40;
+const MAX_LEADING_ASSISTANT_TRIM = 2;
+const MAX_LEADING_ASSISTANT_RELABELS = 2;
 
 export interface ChatObservation {
   targetId: string;
@@ -47,10 +55,6 @@ export function readConfirmedCheckpoint(value: unknown, outgoingId: unknown) {
   return { history: value.history, outgoingId: value.outgoingId, turn: value.turn, observation };
 }
 
-export function hasUnlinkedReply(priorTurns: ReadonlySet<string>, outgoingTurn: string, following: MessageIdentity[]) {
-  return following.some(row => row.role === 'assistant' && row.turn !== outgoingTurn && !priorTurns.has(row.turn));
-}
-
 /** Require an append to the observed history, never just a matching last line. */
 export function appendedMessages(baseline: { messages: MessageIdentity[] }, snapshot: ChatSnapshot): ChatSnapshot['messages'] {
   if (baseline.messages.some((previous, index) => {
@@ -59,38 +63,93 @@ export function appendedMessages(baseline: { messages: MessageIdentity[] }, snap
   })) throw new Error('History changed');
   const ids = new Set<string>();
   for (const message of snapshot.messages) {
-    if (!message.id || message.id !== message.id.trim() || !message.turn || message.turn !== message.turn.trim() ||
-        ids.has(message.id)) throw new Error('Ambiguous message');
+    if (!isMessageIdentity(message) || ids.has(message.id)) throw new Error('Ambiguous message');
     ids.add(message.id);
   }
   return snapshot.messages.slice(baseline.messages.length);
 }
 
-/** A truncated or relabeled baseline must not hide an earlier known task turn. */
-function coversKnownRequests(context: PromptContext, history: MessageIdentity[]) {
+function readKnownHistory(context: PromptContext) {
   const { store, principal, task } = context;
-  const identities = new Map(history.map((row, position) => [row.id, { row, position }]));
-  return store.listTasks(principal, task.conversationId).every(previous => {
-    if (previous.taskId === task.taskId) return true;
-    const prompt = store.listTaskActions(principal, previous.taskId)
-      .find(action => action.kind === 'prompt' && action.status === 'confirmed');
-    if (!previous.checkpoint) return !prompt;
-    const saved: unknown = JSON.parse(previous.checkpoint);
-    if (!hasHistory(saved)) return false;
-    const known: MessageIdentity[] = [...saved.history];
-    if (prompt) {
-      const { outgoingId, turn, observation } = readConfirmedCheckpoint(saved, prompt.evidence);
-      known.push({ id: outgoingId, turn, role: 'user' });
-      for (const row of observation?.following ?? []) known.push(row);
+  const ids = new Set<string>();
+  const turns = new Set<string>();
+  const checkpoints: { rows: MessageIdentity[]; spansObservedWindow: boolean }[] = [];
+  try {
+    if (store.getRoute(principal, task.conversationId).navigation.kind !== 'main') throw new KnownHistoryUnverified();
+    for (const previous of store.listTasks(principal, task.conversationId)) {
+      if (previous.taskId === task.taskId) continue;
+      if (previous.queuePosition >= task.queuePosition || !['completed', 'cancelled', 'failed'].includes(previous.status)) {
+        throw new KnownHistoryUnverified();
+      }
+      const actions = store.listTaskActions(principal, previous.taskId);
+      if (actions.some(action => action.status === 'claimed' || action.status === 'uncertain')) throw new KnownHistoryUnverified();
+      const prompt = actions.find(action => action.kind === 'prompt' && action.status === 'confirmed');
+      const durableIds = store.listMessageIds(principal, previous.taskId);
+      if (!prompt && durableIds.length) throw new KnownHistoryUnverified();
+      for (const id of durableIds) ids.add(id);
+      if (!previous.checkpoint && !prompt && !durableIds.length) continue;
+      const saved: unknown = JSON.parse(previous.checkpoint ?? 'null');
+      if (!hasHistory(saved)) throw new KnownHistoryUnverified();
+      const known = [...saved.history];
+      if (prompt) {
+        const { outgoingId, turn, observation } = readConfirmedCheckpoint(saved, prompt.evidence);
+        known.push({ id: outgoingId, turn, role: 'user' });
+        for (const row of observation?.following ?? []) known.push(row);
+      }
+      for (const row of known) {
+        ids.add(row.id);
+        turns.add(row.turn);
+      }
+      if (known.length) checkpoints.push({ rows: known, spansObservedWindow: !!prompt && saved.history.length === OBSERVED_HISTORY_WINDOW });
     }
-    let lastPosition = -1;
-    return known.every(row => {
-      const current = identities.get(row.id);
-      if (!current || current.position <= lastPosition || current.row.turn !== row.turn || current.row.role !== row.role) return false;
-      lastPosition = current.position;
-      return true;
-    });
-  });
+  } catch (error) {
+    if (error instanceof KnownHistoryUnverified) throw error;
+    throw new KnownHistoryUnverified({ cause: error });
+  }
+  return { exclusions: { ids: [...ids], turns: [...turns] }, checkpoints };
+}
+
+export function collectKnownExclusions(context: PromptContext): MessageExclusions {
+  return readKnownHistory(context).exclusions;
+}
+
+/** Admission allows the observed leading rollover, with continuity anchored in the rows, not a past CDP target. */
+function verifyKnownHistory(context: PromptContext, history: MessageIdentity[], targetId?: string): MessageExclusions {
+  if (!hasHistory({ history })) throw new KnownHistoryUnverified();
+  const { exclusions, checkpoints } = readKnownHistory(context);
+  const checkpointIds = new Set<string>();
+  let retainedEnd = 0;
+  for (const { rows: known, spansObservedWindow } of checkpoints) {
+    for (const row of known) checkpointIds.add(row.id);
+    const windowRollover = !!targetId && spansObservedWindow && history.length === OBSERVED_HISTORY_WINDOW;
+    const trim = known.findIndex(row => row.id === history[0]?.id);
+    if (trim < 0 || (trim > 0 && (!windowRollover || trim > MAX_LEADING_ASSISTANT_TRIM ||
+        known.slice(0, trim).some(row => row.role !== 'assistant')))) throw new KnownHistoryUnverified();
+    let canRelabel = windowRollover;
+    const retained = known.slice(trim);
+    for (const [index, row] of retained.entries()) {
+      const current = history[index];
+      if (current?.id !== row.id || current.role !== row.role) throw new KnownHistoryUnverified();
+      if (current.turn === row.turn) {
+        canRelabel = false;
+      } else if (!canRelabel || index >= MAX_LEADING_ASSISTANT_RELABELS || row.role !== 'assistant') {
+        throw new KnownHistoryUnverified();
+      }
+    }
+    if (trim || (windowRollover && retained[0].turn !== history[0].turn)) {
+      const tail = history.slice(retained.length);
+      if (tail.length > 1 || tail.some(row => row.role !== 'assistant')) throw new KnownHistoryUnverified();
+    }
+    retainedEnd = Math.max(retainedEnd, retained.length);
+  }
+  if (history.slice(retainedEnd).some(row => checkpointIds.has(row.id))) throw new KnownHistoryUnverified();
+  return exclusions;
+}
+
+export function excludeTurnsWithOldIds(turns: ReadonlySet<string>, ids: ReadonlySet<string>, following: MessageIdentity[]) {
+  const excluded = new Set(turns);
+  for (const row of following) if (ids.has(row.id)) excluded.add(row.turn);
+  return excluded;
 }
 
 export async function submitPrompt(context: PromptContext, muse: ManagedChat) {
@@ -102,8 +161,9 @@ export async function submitPrompt(context: PromptContext, muse: ManagedChat) {
   const { baseline } = chat;
   const history = baseline.messages.map(({ id, turn, role }) => ({ id, turn, role }));
   const targetId = baseline.documentEpoch !== undefined ? chat.targetId : undefined;
-  if (targetId && !coversKnownRequests(context, history)) throw new Error('Known history missing');
-  const priorTurns = new Set(history.map(row => row.turn));
+  const exclusions = verifyKnownHistory(context, history, targetId);
+  const priorTurns = new Set([...exclusions.turns, ...history.map(row => row.turn)]);
+  const priorIds = new Set(exclusions.ids);
   const prepared = store.recordTaskCheckpoint(principal, taskId, {
     expectedRevision: task.checkpointRevision, checkpoint: JSON.stringify({ history }), problemCode: null,
   });
@@ -122,22 +182,24 @@ export async function submitPrompt(context: PromptContext, muse: ManagedChat) {
   }
   try {
     for (let attempt = 0; attempt < 30 && !signal.aborted; attempt++) {
-      const snapshot = await chat.read(history);
+      const snapshot = await chat.read(history, undefined, undefined, exclusions);
       const [outgoing, ...following] = appendedMessages(baseline, snapshot);
       if (!outgoing) {
         await delay(500);
         continue;
       }
       if (outgoing.role !== 'user' || !('text' in outgoing) || outgoing.text !== instruction ||
-          priorTurns.has(outgoing.turn) || following.some(row => row.role !== 'assistant')) break;
+          priorTurns.has(outgoing.turn) || priorIds.has(outgoing.id) || following.some(row => row.role !== 'assistant')) break;
       const observation = targetId ? {
         targetId, following: following.map(({ id, turn, role }) => ({ id, turn, role })),
       } : undefined;
+      const excludedTurns = excludeTurnsWithOldIds(priorTurns, priorIds, following);
+      const unlinked = following.some(row => row.turn !== outgoing.turn && !excludedTurns.has(row.turn));
       store.confirmPrompt(principal, { actionId: action.actionId, claimToken, outgoingId: outgoing.id }, {
         expectedRevision: prepared.checkpointRevision,
         checkpoint: JSON.stringify({ history, outgoingId: outgoing.id, turn: outgoing.turn, observation }),
-        problemCode: !observation && hasUnlinkedReply(priorTurns, outgoing.turn, following) ? REPLY_PROVENANCE_HELD : null });
-      return { chat, baseline, snapshot, outgoing, observation };
+        problemCode: !observation && unlinked ? REPLY_PROVENANCE_HELD : null });
+      return { chat, baseline, snapshot, outgoing, observation, exclusions };
     }
   } catch (error) {
     // Neither a control error nor a lost click response rules out acceptance.

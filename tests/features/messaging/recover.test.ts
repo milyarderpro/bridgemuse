@@ -18,6 +18,50 @@ const outgoing: ChatMessage = { id: 'out', turn: 'turn', role: 'user', text: see
 const answer: ChatMessage = { id: 'answer', turn: 'turn', role: 'assistant', text: `${'a'.repeat(4096)}tail` };
 const unlinked: MessageIdentity = { id: 'unlinked', turn: 'unlinked', role: 'assistant' };
 
+test('legacy recovery accepts its exact saved prefix with an intervening row and excludes old-turn siblings', async () => {
+  using store = openBridgeStore(':memory:', trustedAccess());
+  store.saveRoute(principal, { conversationId: 'main', profileId: 'profile-a', title: 'General' });
+  const previous = store.admitGeneral(principal, { ...seed, updateId: 10, messageId: 10 });
+  assert.ok(previous.decision === 'accepted');
+  const priorOutgoing = { id: 'prior-out', turn: 'prior-turn', role: 'user' } as const;
+  const priorClaim = store.claimAction(principal, { kind: 'prompt', taskId: previous.task.taskId }, 'prior-worker');
+  assert.ok(priorClaim.won);
+  store.confirmPrompt(principal, { actionId: priorClaim.action.actionId, claimToken: priorClaim.claimToken, outgoingId: priorOutgoing.id }, {
+    expectedRevision: 0, problemCode: null, checkpoint: JSON.stringify({ history: [old], outgoingId: priorOutgoing.id,
+      turn: priorOutgoing.turn, observation: { targetId: 'retired-target', following: [] } }),
+  });
+  store.saveMessage(principal, { taskId: previous.task.taskId, museMessageId: 'old-result', position: 1,
+    version: 1, content: 'Old result', role: 'muse' });
+  store.finishTask(principal, previous.task.taskId, 'completed');
+
+  const current = store.admitGeneral(principal, seed);
+  assert.ok(current.decision === 'accepted');
+  const { taskId } = current.task;
+  const claim = store.claimAction(principal, { kind: 'prompt', taskId }, 'worker');
+  assert.ok(claim.won);
+  const history: MessageIdentity[] = [old, { id: 'intervening', turn: 'intervening-turn', role: 'assistant' }, priorOutgoing];
+  store.confirmPrompt(principal, { actionId: claim.action.actionId, claimToken: claim.claimToken, outgoingId: outgoing.id }, {
+    expectedRevision: 0, problemCode: null, checkpoint: JSON.stringify({ history, outgoingId: outgoing.id, turn: outgoing.turn }),
+  });
+  const controller = new AbortController();
+  const sent: string[] = [];
+  await recoverGeneralTask({ store, principal, task: current.task, signal: controller.signal }, {
+    async prepare(): Promise<never> { return assert.fail('No prompt replay'); },
+    async recover() {
+      return { targetId: 'current-target', async read(prefix: MessageIdentity[]) {
+        assert.deepEqual(prefix, history);
+        return { busy: false, messages: [...history, outgoing,
+          { ...answer, id: 'fresh-sibling', turn: 'reassigned-old-turn' },
+          { ...answer, id: 'old-result', turn: 'reassigned-old-turn' }, { ...answer, text: 'Linked result' }] };
+      }, async waitForChange() { controller.abort(); } };
+    },
+    async disconnect() {},
+  }, async (_, text) => { sent.push(text); return '12'; });
+  assert.deepEqual(sent, ['Linked result']);
+  assert.deepEqual(store.listMessages(principal, taskId).map(row => [row.museMessageId, row.role]),
+    [[outgoing.id, 'requester'], [answer.id, 'muse']]);
+});
+
 for (const restart of [false, true]) {
   test(`stored retry continues later saved replies in order (restart: ${restart})`, async t => {
     const directory = mkdtempSync(join(tmpdir(), 'bridge-recovery-'));

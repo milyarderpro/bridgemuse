@@ -15,6 +15,11 @@ export interface ChatMessage extends MessageIdentity {
   text: string;
 }
 
+export interface MessageExclusions {
+  ids: string[];
+  turns: string[];
+}
+
 export interface ChatBaseline {
   messages: MessageIdentity[];
   busy: boolean;
@@ -28,7 +33,8 @@ export interface ChatSnapshot extends ChatBaseline {
 export class BusyChat extends Error {}
 
 type ReadOperation = { kind: 'read'; history?: MessageIdentity[]; outgoing?: MessageIdentity;
-  following?: MessageIdentity[]; captureDocument?: boolean; anchor?: { documentEpoch: number; text: string } };
+  following?: MessageIdentity[]; exclusions?: MessageExclusions; captureDocument?: boolean;
+  anchor?: { documentEpoch: number; text: string } };
 type WriteOperation = { kind: 'insert' | 'send'; baseline: ChatBaseline; text: string };
 type UiProbe = { kind: 'preflight' };
 const UI_STATUSES = ['ready', 'not-main', 'page-obstructed', 'editor-unsafe', 'login-conflict', 'busy',
@@ -151,7 +157,7 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
     const { messageId: id, messageRole: role, messageTurnId: turn } = row.dataset;
     if (role === 'status') continue;
     if ((role !== 'user' && role !== 'assistant') || !id?.trim() || id !== id.trim() ||
-        !turn?.trim() || turn !== turn.trim() || ids.has(id) ||
+        !turn?.trim() || turn !== turn.trim() || /[\x00-\x1f\x7f]/u.test(id + turn) || ids.has(id) ||
         row.parentElement?.closest('[data-message-id]') || !visible(row)) return blocked('chat-changed');
     ids.add(id);
     messages.push({ id, turn, role });
@@ -179,8 +185,10 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   if (operation.kind === 'read') {
     const request = messages[history.length];
     if (!request) return operation.outgoing ? undefined : snapshot;
-    const priorTurns = new Set(history.map(message => message.turn));
-    if (request.role !== 'user' || priorTurns.has(request.turn) || (operation.outgoing &&
+    const priorTurns = new Set(operation.exclusions?.turns);
+    for (const row of history) priorTurns.add(row.turn);
+    const priorIds = new Set(operation.exclusions?.ids);
+    if (request.role !== 'user' || priorTurns.has(request.turn) || priorIds.has(request.id) || (operation.outgoing &&
         (request.id !== operation.outgoing.id || request.turn !== operation.outgoing.turn))) return;
     const tail = messages.slice(history.length + 1);
     if (tail.some(message => message.role !== 'assistant')) return;
@@ -191,9 +199,11 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
     const prompt = readMessageText(rows[history.length]);
     if (prompt === undefined || (operation.anchor && operation.anchor.text !== prompt)) return;
     messages[history.length] = { ...request, text: prompt };
+    // A known old ID also disqualifies every assistant sibling under its current label.
+    for (const row of tail) if (priorIds.has(row.id)) priorTurns.add(row.turn);
     for (let index = history.length + 1; index < messages.length; index++) {
       const identity = messages[index];
-      if (priorTurns.has(identity.turn)) continue;
+      if (priorTurns.has(identity.turn) || priorIds.has(identity.id)) continue;
       const unlinked = identity.turn !== request.turn;
       // A different turn has no task provenance. Read its body only after a confirmed prompt and a second identity check.
       if (unlinked && (!operation.anchor || !operation.outgoing || !operation.following?.[index - history.length - 1])) continue;
@@ -271,7 +281,8 @@ export interface MainChat {
   baseline: ChatBaseline;
   targetId?: string;
   submit(text: string, signal: Pick<AbortSignal, 'aborted'>): Promise<void>;
-  read(history: MessageIdentity[], outgoing?: MessageIdentity, following?: MessageIdentity[]): Promise<ChatSnapshot>;
+  read(history: MessageIdentity[], outgoing?: MessageIdentity, following?: MessageIdentity[],
+    exclusions?: MessageExclusions): Promise<ChatSnapshot>;
   waitForChange(): Promise<void>;
 }
 
@@ -365,8 +376,8 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
     return snapshot;
   }
 
-  function read(history: MessageIdentity[], outgoing?: MessageIdentity, following?: MessageIdentity[]) {
-    return readSnapshot({ kind: 'read', history, outgoing, following });
+  function read(history: MessageIdentity[], outgoing?: MessageIdentity, following?: MessageIdentity[], exclusions?: MessageExclusions) {
+    return readSnapshot({ kind: 'read', history, outgoing, following, exclusions });
   }
 
   async function waitForChange() {
@@ -439,10 +450,10 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         });
       }
     }
-    return { baseline, targetId, submit, waitForChange, read(history, outgoing, following) {
+    return { baseline, targetId, submit, waitForChange, read(history, outgoing, following, exclusions) {
       const anchor = submittedText !== undefined && baseline.documentEpoch !== undefined ?
         { text: submittedText, documentEpoch: baseline.documentEpoch } : undefined;
-      return readSnapshot({ kind: 'read', history, outgoing, following, anchor });
+      return readSnapshot({ kind: 'read', history, outgoing, following, exclusions, anchor });
     } };
   }
   return { preflight, prepare, read, waitForChange, targetId };
