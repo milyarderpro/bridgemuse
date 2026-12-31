@@ -163,9 +163,14 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
     const priorTurns = new Set(history.map(message => message.turn));
     if (request.role !== 'user' || priorTurns.has(request.turn) || (operation.outgoing &&
         (request.id !== operation.outgoing.id || request.turn !== operation.outgoing.turn))) return;
-    if (messages.slice(history.length + 1).some(message => message.role !== 'assistant' ||
-        (message.turn !== request.turn && !priorTurns.has(message.turn)))) return;
-    for (let index = history.length; index < messages.length; index++) {
+    const tail = messages.slice(history.length + 1);
+    if (tail.some(message => message.role !== 'assistant')) return;
+    const prompt = readMessageText(rows[history.length]);
+    if (prompt === undefined) return;
+    messages[history.length] = { ...request, text: prompt };
+    // Confirm the outgoing independently. An unlinked assistant row cannot authorize reading reply text.
+    if (tail.some(message => message.turn !== request.turn && !priorTurns.has(message.turn))) return snapshot;
+    for (let index = history.length + 1; index < messages.length; index++) {
       const identity = messages[index];
       if (identity.turn !== request.turn) continue; // A late result from an older turn stays metadata-only.
       const text = readMessageText(rows[index]);
@@ -191,7 +196,12 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
     const boundary = '[data-hatch-plain-text], [data-hatch-markdown-streaming]';
     const candidates = row.querySelectorAll<HTMLElement>(boundary);
     if (candidates.length > 1 || (row.matches(boundary) && candidates.length)) return;
-    const content = candidates[0] ?? row;
+    const isUnmarkedUserItem = row.dataset.messageRole === 'user' && row.matches('[data-message-item]') &&
+      !candidates.length && !row.matches(boundary);
+    const paragraphs = isUnmarkedUserItem ? row.querySelectorAll<HTMLElement>('p') : [];
+    const [paragraph] = paragraphs;
+    if (paragraphs.length > 1 || (paragraph && paragraph.childElementCount !== 0)) return;
+    const content = candidates[0] ?? paragraph ?? row;
     const unsafe = 'button, a, input, textarea, select, form, [role], [contenteditable], [tabindex], [onclick], [data-message-id], ' +
       'nav, aside, menu, details, summary, img, svg, canvas, audio, video, iframe, object, embed, script, style, template, ' +
       '[hidden], [aria-hidden="true"], [data-activity-id], [data-hatch-activity], [data-hatch-surrogate]';
@@ -216,7 +226,8 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
       }
       if (content.matches(unsafe) || !isolated(row)) return;
     }
-    return content.innerText;
+    const text = content.innerText;
+    return !paragraph || text === content.textContent ? text : undefined;
   }
 }
 

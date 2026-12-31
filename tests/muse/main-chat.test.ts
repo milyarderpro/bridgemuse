@@ -6,8 +6,10 @@ import { inspectMainChat, prepareMainChat, type ChatPage } from '../../src/muse/
 
 class MessageElement {
   nodeType = 1;
-  dataset: { messageId?: string; messageRole?: string; messageTurnId?: string } = {};
+  dataset: { messageId?: string; messageRole?: string; messageTurnId?: string; messageGroupId?: string } = {};
   childNodes: MessageElement[] = [];
+  container?: MessageElement;
+  additionalSelectors: string[] = [];
   visible = true;
   nested = false;
   readonly selector: string;
@@ -22,9 +24,10 @@ class MessageElement {
   }
   checkVisibility() { return this.visible; }
   getClientRects() { return [1]; }
-  get parentElement(): MessageElement | null { return this.nested ? this : null; }
+  get parentElement(): MessageElement | null { return this.nested ? this : this.container ?? null; }
+  get childElementCount() { return this.childNodes.filter(child => child.nodeType === 1).length; }
   closest(selector: string) { return selector === '[data-message-id]' && this.nested ? this : null; }
-  matches(selector: string) { return selector.split(', ').includes(this.selector); }
+  matches(selector: string) { return selector.split(', ').some(part => part === this.selector || this.additionalSelectors.includes(part)); }
   contains(element: MessageElement): boolean { return this === element || this.childNodes.some(child => child.contains(element)); }
   querySelectorAll(selector: string): MessageElement[] {
     return this.childNodes.flatMap(child => {
@@ -49,7 +52,7 @@ function restoredRows() {
   return [user, assistant];
 }
 
-function composer(marked = false, rows: object[] = []) {
+function composer(marked = false, rows: object[] = [], columns: MessageElement[] = []) {
   const effects = { writes: 0, inputs: 0, clicks: 0 };
   const form = {
     contains: (element: Control) => element.form === form,
@@ -97,15 +100,17 @@ function composer(marked = false, rows: object[] = []) {
   const editors = [editor];
   const location = { origin: 'https://muse.ai', pathname: '/', search: '', hash: '' };
   const document = {
-    querySelector() { return null; },
+    querySelector(selector: string) { return state.busy && selector.includes('Stop task') ? {} : null; },
     querySelectorAll(selector: string) {
       if (selector === 'textarea') return editors;
       if (selector.startsWith('div[data-hatch-composer-chrome]')) return root ? [root] : [];
       if (selector.startsWith('button')) return selector.includes('a,') ? [...buttons, ...links] : buttons;
       if (selector.startsWith('[data-message-id]')) return rows;
+      if (selector === '[data-hatch-chat-column]') return columns;
       return [];
     },
   };
+  const state = { busy: false };
   const scope = { location, document };
   Object.assign(scope, { top: scope });
   let draft: unknown;
@@ -124,7 +129,7 @@ function composer(marked = false, rows: object[] = []) {
     root = makeRoot();
     editor.root = send.root = root;
   }
-  return { execute, inspect, editor, editors, location, buttons, links, send, chats, effects, Control, Editor, replaceRoot };
+  return { execute, inspect, editor, editors, location, buttons, links, send, chats, effects, Control, Editor, replaceRoot, state };
 }
 
 test('page probe rejects side chats, foreign drafts and disabled or duplicated editors', () => {
@@ -406,7 +411,7 @@ test('new rows need an unambiguous task turn and plain text, never a mixed row o
   assert.equal(read(), undefined);
   reply.dataset.messageRole = 'assistant';
   reply.dataset.messageTurnId = 'foreign';
-  assert.equal(read(), undefined);
+  assert.deepEqual(structuredClone(read().messages[3]), { id: 'd', turn: 'foreign', role: 'assistant' });
   reply.dataset.messageTurnId = 'fresh';
   assert.equal(inspect({ kind: 'read', history, outgoing: { id: 'other', turn: 'fresh', role: 'user' } }), undefined);
   const body = new MessageElement('[data-hatch-plain-text]', 'only body');
@@ -425,6 +430,75 @@ test('new rows need an unambiguous task turn and plain text, never a mixed row o
   reply.childNodes = [body, new MessageElement('button[aria-label="More options"]', 'extra')];
   assert.equal(read(), undefined);
   reply.childNodes = [body, Object.assign(new MessageElement('text', 'extra'), { nodeType: 3 })];
+  assert.equal(read(), undefined);
+});
+
+test('a clean outgoing paragraph is readable while a split-turn answer stays metadata-only', () => {
+  const instruction = 'Tolong jelaskan cara merawat tanaman cabai.';
+  const rows = restoredRows();
+  const column = new MessageElement('[data-hatch-chat-column]');
+  const columns = [column];
+  const { inspect, execute, state, buttons, send, effects, editor } = composer(true, rows, columns);
+  const baseline = structuredClone(execute('read'));
+  const history = baseline.messages;
+  const draft = inspect({ kind: 'insert', baseline, text: instruction });
+  buttons.push(send);
+  assert.equal(inspect({ kind: 'send', baseline, text: instruction }, draft), 'ready');
+  assert.deepEqual(effects, { writes: 1, inputs: 1, clicks: 1 });
+  editor.draft = '';
+  const user = message('request', 'user', 'request', instruction);
+  const assistant = message('reply', 'assistant', 'reply', 'outer text');
+  for (const row of [user, assistant]) {
+    row.container = column;
+    row.dataset.messageGroupId = row.dataset.messageId;
+    row.additionalSelectors.push('[data-message-item]');
+    const actions = new MessageElement('div');
+    actions.childNodes.push(new MessageElement('button[aria-label="More options"]'));
+    row.childNodes.push(actions);
+  }
+  const promptBody = new MessageElement('div');
+  const paragraph = new MessageElement('p', instruction);
+  paragraph.container = promptBody;
+  promptBody.childNodes = [paragraph];
+  user.childNodes.unshift(promptBody);
+  const body = new MessageElement('[data-hatch-assistant-message-body]');
+  const stream = new MessageElement('[data-hatch-markdown-streaming]', 'Unrelated answer');
+  Object.defineProperty(stream, 'innerText', { get: () => assert.fail('read unlinked answer') });
+  Object.defineProperty(assistant, 'innerText', { get: () => assert.fail('read unlinked row') });
+  body.additionalSelectors.push('div');
+  body.childNodes = [stream];
+  assistant.childNodes.unshift(body);
+  const read = (outgoing?: object) => inspect({ kind: 'read', history, outgoing });
+  rows.push(user);
+  column.childNodes.push(user);
+  assert.equal(read().messages.at(-1).text, instruction);
+  rows.push(assistant);
+  column.childNodes.push(assistant);
+  const outgoing = { id: 'request', turn: 'request', role: 'user' };
+  for (const busy of [true, false]) {
+    state.busy = busy;
+    for (const confirmed of [undefined, outgoing]) {
+      assert.deepEqual(structuredClone(read(confirmed)), { busy, messages: [...history,
+        { ...outgoing, text: instruction }, { id: 'reply', turn: 'reply', role: 'assistant' }] });
+    }
+  }
+  assert.equal(read({ ...outgoing, id: 'other' }), undefined);
+  const extraInstruction = 'Tambahkan juga jadwal penyiraman.';
+  const extra = new MessageElement('span', extraInstruction);
+  extra.childNodes = [Object.assign(new MessageElement('text', extraInstruction), { nodeType: 3 })];
+  promptBody.childNodes.push(extra);
+  assistant.dataset.messageTurnId = 'request'; // Even an otherwise linked answer cannot justify reading the mixed row.
+  assert.equal(read(), undefined);
+  assert.equal(read(outgoing), undefined);
+  assistant.dataset.messageTurnId = 'reply';
+  promptBody.childNodes.pop();
+  for (const extra of [new MessageElement('p', 'second paragraph'),
+    new MessageElement('button'), Object.assign(new MessageElement('text', 'extra'), { nodeType: 3 })]) {
+    user.childNodes.push(extra);
+    assert.equal(read(), undefined, extra.selector);
+    user.childNodes.pop();
+  }
+  rows[0].dataset.messageId = 'changed';
   assert.equal(read(), undefined);
 });
 

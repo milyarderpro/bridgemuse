@@ -1,6 +1,6 @@
 import type { MessageIdentity } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
-import type { PromptContext } from './prompt.ts';
+import { REPLY_PROVENANCE_HELD, type PromptContext } from './prompt.ts';
 import { mirrorReplies } from './replies.ts';
 import { deliverPart, retryDeadline, type DeliverText } from './text-delivery.ts';
 
@@ -74,6 +74,7 @@ export async function recoverGeneralTask(context: PromptContext, muse: ManagedCh
     return;
   }
   if (await recoverStoredDelivery(context, send)) return;
+  if (task.problemCode === REPLY_PROVENANCE_HELD) throw new Error('Reply provenance held');
   const prompt = actions.find(action => action.kind === 'prompt');
   if (task.status !== 'running' || prompt?.status !== 'confirmed' || !task.checkpoint || !muse.recover ||
       actions.some(action => action.kind !== 'prompt' && action.kind !== 'delivery')) throw new Error('Task held');

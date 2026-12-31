@@ -1,6 +1,6 @@
 import type { ChatMessage, ChatSnapshot } from '../../muse/main-chat.ts';
 import type { ChatObserver } from '../../muse/managed-chat.ts';
-import { newMessages, type PromptContext } from './prompt.ts';
+import { appendedMessages, hasUnlinkedReply, REPLY_PROVENANCE_HELD, type PromptContext } from './prompt.ts';
 import { DeliveryCoolingDown, deliverStoredReply, type DeliverText } from './text-delivery.ts';
 
 export async function mirrorMessage(context: PromptContext, message: ChatMessage, position: number, send: DeliverText) {
@@ -18,21 +18,40 @@ export async function mirrorMessage(context: PromptContext, message: ChatMessage
 
 export async function mirrorReplies(context: PromptContext, accepted: {
   chat: ChatObserver; snapshot: ChatSnapshot; outgoing: ChatMessage;
-  baseline: Parameters<typeof newMessages>[0];
+  baseline: Parameters<typeof appendedMessages>[0];
 }, send: DeliverText): Promise<void> {
   const { chat, outgoing } = accepted;
+  const { store, principal, task, signal } = context;
+  if (store.getTask(principal, task.taskId).problemCode === REPLY_PROVENANCE_HELD) throw new Error('Reply provenance held');
   const baseline = accepted.baseline;
+  const priorTurns = new Set(baseline.messages.map(message => message.turn));
   let snapshot = accepted.snapshot;
-  const mirrored = new Map<string, string | undefined>(context.store.listMessages(context.principal, context.task.taskId)
+  const mirrored = new Map<string, string | undefined>(store.listMessages(principal, task.taskId)
     .filter(row => row.role === 'muse').map(row => [row.museMessageId, undefined]));
-  while (!context.signal.aborted) {
-    const [request, ...replies] = newMessages(baseline, snapshot);
+  while (true) {
+    const [request, ...following] = appendedMessages(baseline, snapshot);
     if (request?.id !== outgoing.id || request.role !== 'user' || request.turn !== outgoing.turn ||
-        request.text !== outgoing.text || replies.some(row => row.role !== 'assistant' ||
-          row.turn !== request.turn)) throw new Error('Turn changed');
+        !('text' in request) || request.text !== outgoing.text) throw new Error('Turn changed');
+    // Persist the hold even when shutdown races with an in-flight read.
+    if (hasUnlinkedReply(priorTurns, outgoing.turn, following)) {
+      const saved = store.getTask(principal, task.taskId);
+      if (saved.problemCode !== REPLY_PROVENANCE_HELD) {
+        store.recordTaskCheckpoint(principal, task.taskId, { expectedRevision: saved.checkpointRevision,
+          checkpoint: saved.checkpoint, problemCode: REPLY_PROVENANCE_HELD });
+      }
+      throw new Error('Turn changed');
+    }
+    if (signal.aborted) return;
+    const replies: ChatMessage[] = [];
+    for (const row of following) {
+      if (row.role !== 'assistant') throw new Error('Turn changed');
+      if (priorTurns.has(row.turn)) continue;
+      if (!('text' in row) || typeof row.text !== 'string') throw new Error('Unverified message text');
+      replies.push(row);
+    }
     if ([...mirrored.keys()].some((id, index) => replies[index]?.id !== id)) throw new Error('Reply order changed');
     for (const [index, reply] of replies.entries()) {
-      if (context.signal.aborted || (!reply.text.trim() && !mirrored.has(reply.id))) break;
+      if (signal.aborted || (!reply.text.trim() && !mirrored.has(reply.id))) break;
       if (mirrored.get(reply.id) === reply.text) continue;
       try {
         await mirrorMessage(context, reply, index + 1, send);
@@ -45,8 +64,9 @@ export async function mirrorReplies(context: PromptContext, accepted: {
       mirrored.set(reply.id, reply.text);
     }
     // VS1 has no proven completion signal. A DOM mutation only triggers another authorized read.
-    if (context.signal.aborted) return;
+    if (signal.aborted) return;
     await chat.waitForChange();
-    if (!context.signal.aborted) snapshot = await chat.read(baseline.messages, { id: outgoing.id, turn: outgoing.turn, role: 'user' });
+    if (signal.aborted) return;
+    snapshot = await chat.read(baseline.messages, { id: outgoing.id, turn: outgoing.turn, role: 'user' });
   }
 }

@@ -5,7 +5,7 @@ import { BusyChat, WorkspaceBlocked } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { GeneralText } from '../../telegram/general.ts';
 import { admitGeneralText, type BridgeStore } from './general.ts';
-import { submitPrompt, type PromptContext } from './prompt.ts';
+import { REPLY_PROVENANCE_HELD, submitPrompt, type PromptContext } from './prompt.ts';
 import { mirrorReplies } from './replies.ts';
 import type { DeliverText } from './text-delivery.ts';
 import { recoverGeneralTask, recoverStoredDelivery } from './recover.ts';
@@ -58,7 +58,7 @@ export function createMessaging(options: {
 
   function hold({ principal, task }: PromptContext) {
     const saved = store.getTask(principal, task.taskId);
-    if (saved.problemCode === 'observation-held') return;
+    if (saved.problemCode === 'observation-held' || saved.problemCode === REPLY_PROVENANCE_HELD) return;
     store.recordTaskCheckpoint(principal, task.taskId, { expectedRevision: saved.checkpointRevision,
       checkpoint: saved.checkpoint, problemCode: 'observation-held' });
   }

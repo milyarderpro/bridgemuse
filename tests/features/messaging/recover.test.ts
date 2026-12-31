@@ -6,7 +6,7 @@ import test from 'node:test';
 import { openBridgeStore } from '../../../src/database/bridge-store.ts';
 import { submitPrompt } from '../../../src/features/messaging/prompt.ts';
 import { recoverGeneralTask, recoverStoredDelivery } from '../../../src/features/messaging/recover.ts';
-import { mirrorMessage } from '../../../src/features/messaging/replies.ts';
+import { mirrorMessage, mirrorReplies } from '../../../src/features/messaging/replies.ts';
 import type { ChatMessage, MessageIdentity } from '../../../src/muse/main-chat.ts';
 import { TelegramRateLimited } from '../../../src/telegram/delivery.ts';
 import { owner, trustedAccess } from '../../database/fixtures.ts';
@@ -16,8 +16,9 @@ const seed = { conversationId: 'main', messageId: 1, updateId: 1, text: 'synthet
 const old: MessageIdentity = { id: 'old', turn: 'old-turn', role: 'assistant' };
 const outgoing: ChatMessage = { id: 'out', turn: 'turn', role: 'user', text: seed.text };
 const answer: ChatMessage = { id: 'answer', turn: 'turn', role: 'assistant', text: `${'a'.repeat(4096)}tail` };
+const unlinked: MessageIdentity = { id: 'unlinked', turn: 'unlinked', role: 'assistant' };
 
-for (const mode of ['definite', 'superseded', 'ambiguous', 'question', 'foreign'] as const) {
+for (const mode of ['definite', 'superseded', 'ambiguous', 'question', 'foreign', 'held-retry'] as const) {
   test(`restart holds or resumes only the original General turn: ${mode}`, async t => {
     const directory = mkdtempSync(join(tmpdir(), 'bridge-recovery-'));
     t.after(() => rmSync(directory, { recursive: true }));
@@ -25,12 +26,14 @@ for (const mode of ['definite', 'superseded', 'ambiguous', 'question', 'foreign'
     const signal = { aborted: false };
     let submits = 0;
     let observations = 0;
-    const afterRestart = [old, outgoing, answer];
+    const initial = [old, outgoing, answer];
+    const canRetry = mode === 'definite' || mode === 'superseded' || mode === 'held-retry';
+    const afterRestart = [...initial];
     if (mode === 'foreign') afterRestart.push({ ...outgoing, id: 'foreign', turn: 'foreign' });
     const muse = {
       async prepare() {
         return { baseline: { busy: false, messages: [old] }, async submit() { submits++; },
-          async read() { return { busy: true, messages: [old, outgoing, answer] }; },
+          async read() { return { busy: true, messages: initial }; },
           async waitForChange() { throw new Error('Unexpected wait'); } };
       },
       async recover() {
@@ -56,7 +59,8 @@ for (const mode of ['definite', 'superseded', 'ambiguous', 'question', 'foreign'
       if (admitted.decision !== 'accepted') throw new Error('Admission failed');
       taskId = admitted.task.taskId;
       const context = { store, principal, task: admitted.task, signal };
-      assert.ok(await submitPrompt(context, muse));
+      const accepted = await submitPrompt(context, muse);
+      assert.ok(accepted);
       assert.deepEqual(JSON.parse(store.getTask(principal, taskId).checkpoint ?? 'null'),
         { history: [old], outgoingId: outgoing.id, turn: outgoing.turn });
       if (mode === 'question') {
@@ -66,9 +70,15 @@ for (const mode of ['definite', 'superseded', 'ambiguous', 'question', 'foreign'
         await assert.rejects(mirrorMessage(context, answer, 1, async (_target, text) => {
           sent.push(text);
           if (text !== 'tail') return '5';
-          if (mode === 'definite' || mode === 'superseded') throw new TelegramRateLimited(60);
+          if (canRetry) throw new TelegramRateLimited(60);
           throw new Error('No receipt');
         }), /Delivery (retry pending|unconfirmed)/);
+      }
+      if (mode === 'held-retry') {
+        await assert.rejects(mirrorReplies(context, { ...accepted,
+          snapshot: { busy: false, messages: [...initial, unlinked] } }, async () => assert.fail('Unexpected delivery')),
+        /Turn changed/);
+        assert.equal(store.getTask(principal, taskId).problemCode, 'reply-provenance-held');
       }
     }
     using store = openBridgeStore(path, trustedAccess());
@@ -80,7 +90,7 @@ for (const mode of ['definite', 'superseded', 'ambiguous', 'question', 'foreign'
     });
     // The durable update decision is independent of the new executor.
     assert.deepEqual(store.admitGeneral(principal, seed), { decision: 'duplicate' });
-    if (mode === 'definite' || mode === 'superseded') {
+    if (canRetry) {
       using deniedStore = openBridgeStore(path, trustedAccess({ accountA: 'other-account' }));
       await assert.rejects(recoverStoredDelivery({ store: deniedStore, principal, task, signal }, async () => {
         assert.fail('Unauthorized retry');
@@ -109,8 +119,8 @@ for (const mode of ['definite', 'superseded', 'ambiguous', 'question', 'foreign'
       t.mock.timers.tick(1);
       await work;
       const retried = action && store.getAction(principal, action.actionId);
-      assert.equal(retried?.attempt, mode === 'definite' ? 2 : 1);
-      assert.equal(retried?.status, mode === 'definite' ? 'confirmed' : 'failed');
+      assert.equal(retried?.attempt, mode === 'superseded' ? 1 : 2);
+      assert.equal(retried?.status, mode === 'superseded' ? 'failed' : 'confirmed');
     } else if (mode === 'question') {
       await assert.rejects(resume(), /Task held/);
       assert.equal(store.getActiveQuestion(principal, taskId)?.museMessageId, answer.id);
@@ -119,6 +129,65 @@ for (const mode of ['definite', 'superseded', 'ambiguous', 'question', 'foreign'
     }
     assert.equal(submits, 1);
     assert.equal(observations, mode === 'ambiguous' || mode === 'foreign' ? 1 : 0);
-    assert.deepEqual(sent, mode === 'question' ? [] : ['a'.repeat(4096), 'tail', ...(mode === 'definite' ? ['tail'] : [])]);
+    assert.deepEqual(sent, mode === 'question' ? [] :
+      ['a'.repeat(4096), 'tail', ...(canRetry && mode !== 'superseded' ? ['tail'] : [])]);
+  });
+}
+
+for (const firstRead of [true, false]) {
+  test(`restart refuses the same unlinked reply after a turn relabel (${firstRead ? 'initial' : 'during observation'})`, async t => {
+    const directory = mkdtempSync(join(tmpdir(), 'bridge-recovery-'));
+    t.after(() => rmSync(directory, { recursive: true }));
+    const path = join(directory, 'bridge.sqlite');
+    const signal = { aborted: false };
+    let submissions = 0;
+    let reads = 0;
+    let recoveryOpens = 0;
+    const chat = {
+      baseline: { busy: false, messages: [old] },
+      async submit() { submissions++; },
+      async read() {
+        if (reads++ === 0 && !firstRead) return { busy: true, messages: [old, outgoing] };
+        if (!firstRead) signal.aborted = true; // Shutdown while the first unlinked observation is in flight.
+        return { busy: false, messages: [old, outgoing, unlinked] };
+      },
+      async waitForChange() {},
+    };
+    const relabeled: ChatMessage = { ...unlinked, turn: outgoing.turn,
+      get text(): string { return assert.fail('Read relabeled reply body'); } };
+    const muse = {
+      async prepare() { return chat; },
+      async recover() {
+        recoveryOpens++;
+        return { async read() { return { busy: false, messages: [old, outgoing, relabeled] }; }, async waitForChange() {} };
+      },
+      async disconnect() {},
+    };
+    const send = async () => assert.fail('Unexpected delivery or receipt');
+    let taskId: string;
+    {
+      using store = openBridgeStore(path, trustedAccess());
+      store.saveRoute(principal, { conversationId: 'main', profileId: 'profile-a', title: 'General' });
+      const admitted = store.admitGeneral(principal, seed);
+      assert.ok(admitted.decision === 'accepted');
+      taskId = admitted.task.taskId;
+      const context = { store, principal, task: admitted.task, signal };
+      const accepted = await submitPrompt(context, muse);
+      assert.ok(accepted);
+      // Initial hold must survive a restart even if reply observation has not started yet.
+      if (!firstRead) await assert.rejects(mirrorReplies(context, accepted, send), /Turn changed/);
+      assert.equal(store.getTask(principal, taskId).problemCode, 'reply-provenance-held');
+    }
+    using store = openBridgeStore(path, trustedAccess());
+    const task = store.getTask(principal, taskId);
+    const restarted = { store, principal, task, signal: { aborted: false } };
+    assert.deepEqual(store.admitGeneral(principal, seed), { decision: 'duplicate' });
+    await assert.rejects(recoverGeneralTask(restarted, muse, send), /Reply provenance held/);
+    assert.equal(recoveryOpens, 0);
+    assert.equal(submissions, 1);
+    assert.deepEqual(store.listDeliveries(principal, taskId), []);
+    assert.deepEqual(store.listMessages(principal, taskId).map(row => row.museMessageId), [outgoing.id]);
+    assert.deepEqual(store.listTaskActions(principal, taskId).map(({ kind, status, evidence }) => ({ kind, status, evidence })),
+      [{ kind: 'prompt', status: 'confirmed', evidence: outgoing.id }]);
   });
 }
