@@ -17,16 +17,17 @@ export interface ChatMessage extends MessageIdentity {
 export interface ChatBaseline {
   messages: MessageIdentity[];
   busy: boolean;
+  documentEpoch?: number;
 }
 
-export interface ChatSnapshot {
+export interface ChatSnapshot extends ChatBaseline {
   messages: (MessageIdentity | ChatMessage)[];
-  busy: boolean;
 }
 
 export class BusyChat extends Error {}
 
-type ReadOperation = { kind: 'read'; history?: MessageIdentity[]; outgoing?: MessageIdentity };
+type ReadOperation = { kind: 'read'; history?: MessageIdentity[]; outgoing?: MessageIdentity;
+  following?: MessageIdentity[]; captureDocument?: boolean; anchor?: { documentEpoch: number; text: string } };
 type WriteOperation = { kind: 'insert' | 'send'; baseline: ChatBaseline; text: string };
 type UiProbe = { kind: 'preflight' };
 const UI_STATUSES = ['ready', 'not-main', 'page-obstructed', 'editor-unsafe', 'login-conflict', 'busy',
@@ -69,6 +70,10 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   const blocked = (status: UiStatus) => operation.kind === 'read' ? undefined : status;
   if (scope.top !== scope || location.origin !== 'https://muse.ai' || location.pathname !== '/' ||
       !['', '?aymh_complete=1'].includes(location.search) || location.hash) return blocked('not-main');
+  const documentEpoch = scope.performance?.timeOrigin;
+  const expectedEpoch = operation.kind === 'read' ? operation.anchor?.documentEpoch :
+    operation.kind === 'preflight' ? undefined : operation.baseline.documentEpoch;
+  if (expectedEpoch !== undefined && expectedEpoch !== documentEpoch) return blocked('chat-changed');
   if (document.querySelector('[aria-label="Remove attachment"], [role="dialog"], input[type="password"]')) {
     return blocked('page-obstructed');
   }
@@ -154,7 +159,15 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   if (operation.kind === 'preflight') {
     return Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set ? 'ready' : 'input-unavailable';
   }
-  const snapshot = { messages, busy };
+  // No native conversation ID is proven here. Require one direct row lane, not a shared page wrapper.
+  // In a read with an outgoing anchor this also checks its parent, before reading any body.
+  const lane = rows[0]?.parentElement;
+  if (rows.length && (!lane || lane.matches('html, body, main, [role="main"]') ||
+      lane.contains(editor) || lane.contains(chats[0]) || rows.some(row => row.parentElement !== lane))) {
+    return blocked('chat-changed');
+  }
+  const snapshot = { messages, busy, ...(operation.kind === 'read' && operation.captureDocument &&
+    Number.isFinite(documentEpoch) && documentEpoch > 0 ? { documentEpoch } : {}) };
   const history = operation.kind === 'read' ? operation.history : operation.baseline.messages;
   if (!history) return snapshot;
   if (history.some((previous, index) => {
@@ -170,15 +183,22 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
         (request.id !== operation.outgoing.id || request.turn !== operation.outgoing.turn))) return;
     const tail = messages.slice(history.length + 1);
     if (tail.some(message => message.role !== 'assistant')) return;
+    if (operation.following?.some((previous, index) => {
+      const current = tail[index];
+      return current?.id !== previous.id || current.turn !== previous.turn || current.role !== previous.role;
+    })) return;
     const prompt = readMessageText(rows[history.length]);
-    if (prompt === undefined) return;
+    if (prompt === undefined || (operation.anchor && operation.anchor.text !== prompt)) return;
     messages[history.length] = { ...request, text: prompt };
-    // Confirm the outgoing independently. An unlinked assistant row cannot authorize reading reply text.
-    if (tail.some(message => message.turn !== request.turn && !priorTurns.has(message.turn))) return snapshot;
     for (let index = history.length + 1; index < messages.length; index++) {
       const identity = messages[index];
-      if (identity.turn !== request.turn) continue; // A late result from an older turn stays metadata-only.
-      const text = readMessageText(rows[index]);
+      if (priorTurns.has(identity.turn)) continue;
+      const unlinked = identity.turn !== request.turn;
+      // A different turn has no task provenance. Read its body only after a confirmed prompt and a second identity check.
+      if (unlinked && (!operation.anchor || !operation.outgoing || !operation.following?.[index - history.length - 1])) continue;
+      const text = readMessageText(rows[index], unlinked);
+      // Preserve the observed identity even if a new unlinked row fails the text boundary.
+      if (unlinked && (text === undefined || text.includes('\0'))) continue;
       if (text === undefined) return;
       messages[index] = { ...identity, text };
     }
@@ -197,10 +217,11 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   send.click();
   return 'ready';
 
-  function readMessageText(row: HTMLElement): string | undefined {
+  function readMessageText(row: HTMLElement, requireMarkedItem = false): string | undefined {
     const boundary = '[data-hatch-plain-text], [data-hatch-markdown-streaming]';
     const candidates = row.querySelectorAll<HTMLElement>(boundary);
     if (candidates.length > 1 || (row.matches(boundary) && candidates.length)) return;
+    if (requireMarkedItem && (!row.matches('[data-message-item]') || (!row.matches(boundary) && !candidates.length))) return;
     const isUnmarkedUserItem = row.dataset.messageRole === 'user' && row.matches('[data-message-item]') &&
       !candidates.length && !row.matches(boundary);
     const paragraphs = isUnmarkedUserItem ? row.querySelectorAll<HTMLElement>('p') : [];
@@ -247,8 +268,9 @@ export interface ChatPage extends MuseEvaluationPage {
 
 export interface MainChat {
   baseline: ChatBaseline;
+  targetId?: string;
   submit(text: string, signal: Pick<AbortSignal, 'aborted'>): Promise<void>;
-  read(history: MessageIdentity[], outgoing?: MessageIdentity): Promise<ChatSnapshot>;
+  read(history: MessageIdentity[], outgoing?: MessageIdentity, following?: MessageIdentity[]): Promise<ChatSnapshot>;
   waitForChange(): Promise<void>;
 }
 
@@ -309,11 +331,16 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
     return status;
   }
 
-  async function read(history?: MessageIdentity[], outgoing?: MessageIdentity): Promise<ChatSnapshot> {
+  async function readSnapshot(operation: ReadOperation): Promise<ChatSnapshot> {
     await recheckTarget();
-    const snapshot = await page.evaluate(inspectMainChat, { kind: 'read', history, outgoing });
+    const snapshot = await page.evaluate(inspectMainChat, operation);
+    if (operation.anchor && operation.outgoing) await recheckTarget();
     if (!snapshot || !current()) throw new Error('Main chat unavailable');
     return snapshot;
+  }
+
+  function read(history: MessageIdentity[], outgoing?: MessageIdentity, following?: MessageIdentity[]) {
+    return readSnapshot({ kind: 'read', history, outgoing, following });
   }
 
   async function waitForChange() {
@@ -326,9 +353,10 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
   }
 
   async function prepare(): Promise<MainChat> {
-    const baseline = await read();
+    const baseline = await readSnapshot({ kind: 'read', captureDocument: true });
     if (baseline.busy) throw new BusyChat('Chat locked');
     let attempted = false;
+    let submittedText: string | undefined;
     function sendFailure(reason: SendProblem) {
       reportSendProblem?.(reason);
       return new Error(`Send ${reason === 'page-evaluation' ? 'unconfirmed' : 'blocked'}: ${reason}`);
@@ -373,6 +401,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
           throw sendFailure('page-evaluation');
         }
         if (status !== 'ready') throw sendFailure(UI_STATUSES.includes(status) ? status : 'send-unverified');
+        submittedText = text;
       } catch (error) {
         loggedOutBeforeSend = error instanceof PromptNotDispatched;
         throw error;
@@ -384,7 +413,11 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         });
       }
     }
-    return { baseline, submit, read, waitForChange };
+    return { baseline, targetId, submit, waitForChange, read(history, outgoing, following) {
+      const anchor = submittedText !== undefined && baseline.documentEpoch !== undefined ?
+        { text: submittedText, documentEpoch: baseline.documentEpoch } : undefined;
+      return readSnapshot({ kind: 'read', history, outgoing, following, anchor });
+    } };
   }
-  return { preflight, prepare, read, waitForChange };
+  return { preflight, prepare, read, waitForChange, targetId };
 }

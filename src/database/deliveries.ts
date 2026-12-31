@@ -14,7 +14,7 @@ export type TelegramTextPart = { kind: 'send'; text: string } | { kind: 'edit'; 
 interface DeliveryInput {
   deliveryId: string;
   taskId: string;
-  source: { kind: 'file'; fileId: string } | { kind: 'message'; museMessageId: string } | Notification;
+  source: { kind: 'file'; fileId: string } | { kind: 'message' | 'conversation-message'; museMessageId: string } | Notification;
   version: number;
   part: number;
   telegramTextPart?: TelegramTextPart;
@@ -30,7 +30,7 @@ function readSource(row: Row): DeliveryInput['source'] {
   if (event === 'failed' || event === 'ready') return { kind: 'notification', event };
   if (event === 'question') return { kind: 'notification', event, museMessageId: text(row, 'muse_message_id') };
   if (row.file_id !== null) return { kind: 'file', fileId: text(row, 'file_id') };
-  return { kind: 'message', museMessageId: text(row, 'muse_message_id') };
+  return { kind: row.conversation_only === 1 ? 'conversation-message' : 'message', museMessageId: text(row, 'muse_message_id') };
 }
 
 function readDelivery(row: Row, task: Task): Delivery {
@@ -73,7 +73,9 @@ function validateNotification(database: DatabaseSync, task: Task, input: Deliver
 }
 
 export function deliveryRecords(database: DatabaseSync, records: ReturnType<typeof taskRecords> & ReturnType<typeof fileRecords>) {
-  const selectDeliveries = `SELECT deliveries.*, action_claims.status FROM deliveries LEFT JOIN action_claims USING (delivery_id)`;
+  const selectDeliveries = `SELECT deliveries.*, action_claims.status, messages.conversation_only FROM deliveries
+    LEFT JOIN action_claims USING (delivery_id)
+    LEFT JOIN messages ON messages.task_id = deliveries.task_id AND messages.muse_message_id = deliveries.muse_message_id`;
 
   function getDelivery(principal: Principal, deliveryId: string): Delivery {
     requireId(deliveryId);
@@ -96,7 +98,7 @@ export function deliveryRecords(database: DatabaseSync, records: ReturnType<type
     return transaction(database, () => {
       const task = records.getTask(principal, taskId);
       if (telegramTextPart && (task.destination.kind !== 'telegram' || task.destination.location.kind !== 'main' ||
-          source.kind !== 'message')) conflict();
+          (source.kind !== 'message' && source.kind !== 'conversation-message'))) conflict();
       const encodedPart = telegramTextPart ? JSON.stringify(parseTextPart(telegramTextPart)) : null;
       let fileId: string | null = null;
       let messageId: string | null = null;
@@ -105,11 +107,12 @@ export function deliveryRecords(database: DatabaseSync, records: ReturnType<type
         const file = records.getFile(principal, source.fileId);
         if (file.taskId !== taskId || file.direction !== 'output' || file.state !== 'stored' || version !== 1) conflict();
         fileId = file.fileId;
-      } else if (source.kind === 'message') {
+      } else if (source.kind === 'message' || source.kind === 'conversation-message') {
         requireId(source.museMessageId);
-        const message = database.prepare(`SELECT role FROM messages JOIN message_versions USING (task_id, muse_message_id)
+        const message = database.prepare(`SELECT role, conversation_only FROM messages JOIN message_versions USING (task_id, muse_message_id)
           WHERE task_id = ? AND muse_message_id = ? AND version = ?`).get(taskId, source.museMessageId, version);
-        if (message?.role !== 'muse') conflict();
+        if (message?.role !== 'muse' || message.conversation_only !== Number(source.kind === 'conversation-message') ||
+            (source.kind === 'conversation-message' && !telegramTextPart)) conflict();
         messageId = source.museMessageId;
       } else if (source.kind === 'notification') {
         if (source.event === 'question') {

@@ -77,3 +77,39 @@ test('outgoing mapping and checkpoint roll back when the prompt receipt is rejec
   assert.equal(store.getTask(principal, taskId).status, 'running');
   assert.equal(store.getAction(principal, receipt.actionId).evidence, 'out');
 });
+
+for (const missing of ['history', 'observation'] as const) {
+  test(`a lost earlier checkpoint ${missing} blocks Send before a fresh-ID late row can be mistaken for new text`, async () => {
+    using store = openBridgeStore(':memory:', trustedAccess());
+    const principal = owner('bot-a', { kind: 'main' });
+    const conversationId = 'general';
+    store.saveRoute(principal, { conversationId, profileId: 'profile-a', title: 'General' });
+    const earlier = store.admitGeneral(principal, { conversationId, updateId: 1, messageId: 1, text: 'earlier' });
+    assert.ok(earlier.decision === 'accepted');
+    const taskId = earlier.task.taskId;
+    const claim = store.claimAction(principal, { kind: 'prompt', taskId }, 'earlier-worker');
+    assert.ok(claim.won);
+    const outgoing = { id: 'earlier-out', turn: 'earlier-turn', role: 'user' } as const;
+    const missingRow = { id: 'missing-older-row', turn: 'remembered-turn', role: 'assistant' } as const;
+    const targetId = 'target';
+    store.confirmPrompt(principal, { actionId: claim.action.actionId, claimToken: claim.claimToken, outgoingId: outgoing.id }, {
+      expectedRevision: 0, problemCode: null, checkpoint: JSON.stringify({ outgoingId: outgoing.id, turn: outgoing.turn,
+        history: missing === 'history' ? [missingRow] : [],
+        observation: { targetId, following: missing === 'observation' ? [missingRow] : [] } }),
+    });
+    store.finishTask(principal, taskId, 'cancelled');
+    const current = store.admitGeneral(principal, { conversationId, updateId: 2, messageId: 2, text: 'next' });
+    assert.ok(current.decision === 'accepted');
+    const chat = { targetId, baseline: { busy: false, documentEpoch: 1, messages: [outgoing] },
+      async submit() { assert.fail('Send with missing checkpoint identities'); },
+      async read() {
+        return { busy: false, messages: [outgoing, { id: 'next-out', turn: 'next-turn', role: 'user' as const, text: 'next' },
+          { ...missingRow, id: 'late-with-fresh-id', text: 'Earlier delivery' }] };
+      },
+      async waitForChange() {},
+    };
+    await assert.rejects(submitPrompt({ store, principal, task: current.task, signal: { aborted: false } },
+      { async prepare() { return chat; }, async disconnect() {} }), /Known history missing/);
+    assert.deepEqual(store.listTaskActions(principal, current.task.taskId), []);
+  });
+}

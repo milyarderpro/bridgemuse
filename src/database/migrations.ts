@@ -151,6 +151,8 @@ const migrations = [
     UNIQUE (conversation_id, message_id)
   ) STRICT;`,
   `ALTER TABLE deliveries ADD COLUMN telegram_text_part TEXT CHECK (telegram_text_part IS NULL OR json_valid(telegram_text_part));`,
+  `ALTER TABLE messages ADD COLUMN conversation_only INTEGER NOT NULL DEFAULT 0
+    CHECK (conversation_only IN (0, 1) AND (conversation_only = 0 OR role = 'muse'));`,
 ];
 
 export function migrate(database: DatabaseSync): void {

@@ -53,6 +53,8 @@ export function fileRecords(database: DatabaseSync, tasks: ReturnType<typeof tas
     return transaction(database, () => {
       const task = tasks.getTask(principal, taskId);
       if (direction === 'input' && position >= task.inputCount) conflict();
+      if (museMessageId !== undefined && database.prepare(`SELECT 1 FROM messages
+        WHERE task_id = ? AND muse_message_id = ? AND conversation_only = 1`).get(taskId, museMessageId)) conflict();
       database.prepare(`INSERT INTO files (file_id, task_id, muse_message_id, direction, position, display_name)
         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(fileId, taskId, museMessageId ?? null, direction, position, displayName);
       const file = getFile(principal, fileId);

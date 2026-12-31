@@ -173,7 +173,7 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
     if (task.status !== 'running' && task.status !== 'queued' && task.status !== 'waiting-input') conflict();
     if (outcome === 'completed') {
       if (task.status !== 'running') conflict();
-      const result = database.prepare(`SELECT 1 FROM messages WHERE task_id = ? AND role = 'muse'
+      const result = database.prepare(`SELECT 1 FROM messages WHERE task_id = ? AND role = 'muse' AND conversation_only = 0
         UNION ALL SELECT 1 FROM files WHERE task_id = ? AND direction = 'output' AND state = 'stored' LIMIT 1`).get(taskId, taskId);
       const incomplete = database.prepare("SELECT 1 FROM files WHERE task_id = ? AND direction = 'output' AND state <> 'stored'").get(taskId);
       if (!result || incomplete) conflict();

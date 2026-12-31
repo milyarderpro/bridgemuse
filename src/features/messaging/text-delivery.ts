@@ -58,7 +58,7 @@ function assertAppendOrder(context: PromptContext, message: SavedMessage, ownMes
     const deliveries = store.listDeliveries(principal, current.taskId);
     if (actions.some(action => action.kind === 'delivery' && action.status === 'confirmed' &&
       Number(action.evidence) > Number(ownMessageId) && deliveries.some(row => row.deliveryId === action.deliveryId &&
-        row.source.kind === 'message' &&
+        (row.source.kind === 'message' || row.source.kind === 'conversation-message') &&
         (row.taskId !== message.taskId || row.source.museMessageId !== message.museMessageId)))) {
       throw new Error('Additional part cannot preserve Telegram order');
     }
@@ -109,11 +109,12 @@ export async function deliverPart(context: PromptContext, delivery: Delivery, op
 }
 
 /** Rebuild the same per-part operations from immutable message versions and confirmed claims. */
-export async function deliverStoredReply(context: PromptContext, message: SavedMessage, send: DeliverText) {
-  const { store, principal, task, signal } = context;
+function planStoredReply(context: PromptContext, message: SavedMessage) {
+  const { store, principal, task } = context;
+  const sourceKind: 'conversation-message' | 'message' = message.role === 'conversation' ? 'conversation-message' : 'message';
   const versions = store.listMessages(principal, task.taskId).filter(row => row.museMessageId === message.museMessageId);
   const deliveries = store.listDeliveries(principal, task.taskId).filter(row =>
-    row.source.kind === 'message' && row.source.museMessageId === message.museMessageId);
+    row.source.kind === sourceKind && row.source.museMessageId === message.museMessageId);
   const actions = new Map(store.listTaskActions(principal, task.taskId).map(action => [action.deliveryId, action]));
   const prior = new Map<number, { id: string; text: string }>();
   const current = new Map<number, Delivery>();
@@ -150,9 +151,8 @@ export async function deliverStoredReply(context: PromptContext, message: SavedM
   }
   // Remove from the end so a partial deletion still leaves a contiguous confirmed prefix.
   const removedParts = [...prior.keys()].filter(part => part >= parts.length).sort((a, b) => b - a);
-  let delivered = false;
+  const changes: { part: number; operation: TelegramTextPart; existing: Delivery | undefined }[] = [];
   for (const part of [...parts.keys(), ...removedParts]) {
-    if (signal.aborted) return delivered;
     const previous = prior.get(part);
     const text = parts[part];
     if (previous?.text === text) continue;
@@ -161,12 +161,27 @@ export async function deliverStoredReply(context: PromptContext, message: SavedM
     if (existing && !existing.telegramTextPart && (part !== 0 || parts.length !== 1 || operation.kind !== 'send')) {
       throw new Error('Legacy delivery mapping unverified');
     }
-    const delivery = existing ?? store.prepareDelivery(principal, { deliveryId: randomUUID(), taskId: task.taskId,
-      source: { kind: 'message', museMessageId: message.museMessageId }, version: message.version, part,
-      telegramTextPart: operation });
-    if (delivery.telegramTextPart && JSON.stringify(delivery.telegramTextPart) !== JSON.stringify(operation)) {
+    if (existing?.telegramTextPart && JSON.stringify(existing.telegramTextPart) !== JSON.stringify(operation)) {
       throw new Error('Stored text operation changed');
     }
+    if (existing?.status !== 'confirmed') changes.push({ part, operation, existing });
+  }
+  return { sourceKind, changes };
+}
+
+export function isStoredReplyDelivered(context: PromptContext, message: SavedMessage) {
+  return planStoredReply(context, message).changes.length === 0;
+}
+
+export async function deliverStoredReply(context: PromptContext, message: SavedMessage, send: DeliverText) {
+  const { store, principal, task, signal } = context;
+  const { sourceKind, changes } = planStoredReply(context, message);
+  let delivered = false;
+  for (const { part, operation, existing } of changes) {
+    if (signal.aborted) return delivered;
+    const delivery = existing ?? store.prepareDelivery(principal, { deliveryId: randomUUID(), taskId: task.taskId,
+      source: { kind: sourceKind, museMessageId: message.museMessageId }, version: message.version, part,
+      telegramTextPart: operation });
     if (delivery.status === 'confirmed') continue;
     await deliverPart(context, delivery, operation, send);
     delivered = true;

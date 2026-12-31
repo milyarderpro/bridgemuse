@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtempDisposableSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { AbortController } from 'abort-controller';
@@ -61,6 +64,7 @@ function restoredRows() {
 
 function composer(marked = false, rows: object[] = [], columns: MessageElement[] = []) {
   const effects = { writes: 0, inputs: 0, clicks: 0 };
+  const transcriptLane = columns[0] ?? new MessageElement('section');
   const form = {
     contains: (element: Control) => element.form === form,
     querySelectorAll: () => editors,
@@ -112,13 +116,16 @@ function composer(marked = false, rows: object[] = [], columns: MessageElement[]
       if (selector === 'textarea') return editors;
       if (selector.startsWith('div[data-hatch-composer-chrome]')) return root ? [root] : [];
       if (selector.startsWith('button')) return selector.includes('a,') ? [...buttons, ...links] : buttons;
-      if (selector.startsWith('[data-message-id]')) return rows;
+      if (selector.startsWith('[data-message-id]')) {
+        for (const row of rows) if (row instanceof MessageElement) row.container ??= transcriptLane;
+        return rows;
+      }
       if (selector === '[data-hatch-chat-column]') return columns;
       return [];
     },
   };
-  const state = { busy: false };
-  const scope = { location, document };
+  const state = { busy: false, timeOrigin: 1000 };
+  const scope = { location, document, performance: { get timeOrigin() { return state.timeOrigin; } } };
   Object.assign(scope, { top: scope });
   let draft: unknown;
   const inspect = (operation: { kind: string; [key: string]: unknown }, receipt?: unknown) => {
@@ -636,7 +643,7 @@ test('new rows need an unambiguous task turn and plain text, never a mixed row o
   assert.equal(read(), undefined);
 });
 
-test('a clean outgoing paragraph is readable while a split-turn answer stays metadata-only', () => {
+test('a split-turn answer needs a confirmed anchor, unchanged document and observed identity before reading text', () => {
   const instruction = 'Tolong jelaskan cara merawat tanaman cabai.';
   const rows = restoredRows();
   const column = new MessageElement('[data-hatch-chat-column]');
@@ -665,8 +672,7 @@ test('a clean outgoing paragraph is readable while a split-turn answer stays met
   promptBody.childNodes = [paragraph];
   user.childNodes.unshift(promptBody);
   const body = new MessageElement('[data-hatch-assistant-message-body]');
-  const stream = new MessageElement('[data-hatch-markdown-streaming]', 'Unrelated answer');
-  Object.defineProperty(stream, 'innerText', { get: () => assert.fail('read unlinked answer') });
+  const stream = new MessageElement('[data-hatch-markdown-streaming]', 'Conversation text');
   Object.defineProperty(assistant, 'innerText', { get: () => assert.fail('read unlinked row') });
   body.additionalSelectors.push('div');
   body.childNodes = [stream];
@@ -685,6 +691,19 @@ test('a clean outgoing paragraph is readable while a split-turn answer stays met
         { ...outgoing, text: instruction }, { id: 'reply', turn: 'reply', role: 'assistant' }] });
     }
   }
+  const reply = { id: 'reply', turn: 'reply', role: 'assistant' };
+  const verified = () => inspect({ kind: 'read', history, outgoing, following: [reply],
+    anchor: { documentEpoch: 1000, text: instruction } });
+  assert.equal(verified().messages.at(-1).text, 'Conversation text');
+  state.timeOrigin++;
+  assert.equal(verified(), undefined);
+  state.timeOrigin--;
+  stream.childNodes.push(new MessageElement('button', 'Injected text'));
+  assert.deepEqual(structuredClone(verified().messages.at(-1)), reply);
+  stream.childNodes.pop();
+  assistant.dataset.messageId = 'relabeled';
+  assert.equal(verified(), undefined);
+  assistant.dataset.messageId = reply.id;
   assert.equal(read({ ...outgoing, id: 'other' }), undefined);
   const extraInstruction = 'Tambahkan juga jadwal penyiraman.';
   const extra = new MessageElement('span', extraInstruction);
@@ -705,10 +724,171 @@ test('a clean outgoing paragraph is readable while a split-turn answer stays met
   assert.equal(read(), undefined);
 });
 
+for (const mode of ['already present', 'delayed', 'relabeled late row', 'changed target', 'lost receipt', 'foreign lane'] as const) {
+  test(`managed app observes split-turn text in the original General (${mode})`, { timeout: 5000 }, async () => {
+    using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-split-turn-'));
+    const database = join(directory.path, 'bridge.sqlite');
+    const config = parseTelegramConfig(JSON.stringify({ token: '123:synthetic', botId: '123', ownerTelegramUserId: '456',
+      museAccountId: 'sample' }), 'profile-01');
+    const instruction = 'Apa yang perlu disiapkan sebelum menanam cabai?';
+    const update = { update_id: 1, message: { message_id: 10, date: 100, text: instruction,
+      from: { id: 456, is_bot: false, first_name: 'Owner' }, chat: { id: 456, type: 'private', first_name: 'Owner' } } } as const;
+    const input = readGeneralText('123', update);
+    assert.ok(input);
+    const { principal } = input;
+    const history = restoredRows();
+    const rows = [...history];
+    const { inspect, editor, effects } = composer(false, rows);
+    const late = message('late-old-result', 'assistant', 'old');
+    const answer = message('new-answer', 'assistant', 'different');
+    answer.additionalSelectors.push('[data-message-item]');
+    answer.childNodes.push(new MessageElement('[data-hatch-markdown-streaming]', 'Siapkan benih dan media tanam.'));
+    let foreignBodyReads = 0;
+    const foreign = message('foreign-answer', 'assistant', 'foreign-turn');
+    foreign.container = new MessageElement('section');
+    foreign.additionalSelectors.push('[data-message-item]');
+    const foreignBody = new MessageElement('[data-hatch-markdown-streaming]');
+    Object.defineProperty(foreignBody, 'innerText', { get() { foreignBodyReads++; return 'Foreign text'; } });
+    foreign.childNodes.push(foreignBody);
+    const expectedText = 'Siapkan benih dan media tanam.';
+    const held = 'BridgeMuse: status belum pasti. Perlu pemeriksaan.';
+    const mirrored = mode === 'delayed' || mode === 'already present' || mode === 'lost receipt';
+    let targetId = 'original-target';
+    let receipt: ReturnType<typeof inspectMainChat>;
+    let waits = 0;
+    let done = Promise.withResolvers<void>();
+    const page: ChatPage = {
+      async evaluate(probe: unknown, operation?: unknown) {
+        if (!operation) {
+          waits++;
+          if (waits === 1 && mode === 'delayed') rows.push(answer);
+          if (waits === 1 && mode === 'relabeled late row') {
+            late.dataset.messageTurnId = 'different';
+            late.additionalSelectors.push('[data-message-item]');
+            late.childNodes.push(new MessageElement('[data-hatch-markdown-streaming]', expectedText));
+          }
+          if (waits >= 3) done.resolve(); // Several observations of the same snapshot.
+          await new Promise<void>(resolve => setImmediate(resolve));
+          return;
+        }
+        assert.equal(probe, inspectMainChat);
+        assert.ok(typeof operation === 'object' && 'kind' in operation && typeof operation.kind === 'string');
+        if (mode === 'foreign lane' && operation.kind === 'read' && 'outgoing' in operation && operation.outgoing &&
+            !rows.includes(foreign)) rows.push(foreign);
+        const result = inspect({ ...operation, kind: operation.kind }, receipt);
+        if (operation.kind === 'send' && result === 'ready') {
+          const request = message('out', 'user', 'current');
+          request.additionalSelectors.push('[data-message-item]');
+          request.childNodes.push(new MessageElement('p', editor.value));
+          rows.push(request, late);
+          if (mode !== 'delayed' && mode !== 'relabeled late row') rows.push(answer);
+          editor.draft = '';
+        }
+        if (operation.kind === 'read' && 'outgoing' in operation && operation.outgoing && mode === 'changed target') {
+          targetId = 'replacement-target';
+        }
+        return result;
+      },
+      async evaluateHandle(probe, operation) {
+        assert.equal(probe, inspectMainChat);
+        receipt = inspect(operation);
+        return { async evaluate(readReceipt) { return readReceipt(receipt); }, async dispose() {} };
+      },
+    };
+    const profileId = config.binding.profileId;
+    const sdk = {
+      async authenticate() { return 'authenticated' as const; },
+      async hasExactProfile(id: string) { return id === profileId; },
+      async openProfilePage(): Promise<never> { return assert.fail('Unexpected new tab'); },
+    };
+    const messages: string[] = [];
+    async function run(restart: boolean) {
+      const stop = new AbortController();
+      let polls = 0;
+      return runApp(stop.signal, { preflight: restart, readConfig: () => config,
+        openStore: () => openBridgeStore(database, config.access), report() {},
+        workspace: (binding, alertOwner) => bindManagedChat(binding, {
+          async start() {}, async disconnect() {},
+          async observe() {
+            return { status: 'owned-connected', processId: 'owned', sdk,
+              surface: { status: 'present', page: { profileId, targetId, page } },
+              occupancy: { windows: 1, pages: 1, startupPickerWindows: 0, peakWindows: 1, peakPages: 1, peakStartupPickerWindows: 0 } };
+          },
+          isCurrent: (_, id, expected) => id === profileId && expected.sdk === sdk &&
+            expected.surface.status === 'present' && expected.surface.page.targetId === targetId,
+          async relaunchIfStillDead() { assert.fail('Unexpected process'); },
+        }, async () => ({ login: 'logged-in', editorReady: !editor.value }), alertOwner),
+        transport: () => ({
+          async getMe() { return { id: 123, is_bot: true }; },
+          async getUpdates() {
+            if (++polls === 1) return [update, update, { ...update, update_id: 2,
+              message: { ...update.message, message_id: 11, message_thread_id: 7 } }];
+            await done.promise;
+            stop.abort();
+            return [];
+          },
+          async sendMessage(chatId, text, options) {
+            assert.equal(chatId, '456');
+            if (text !== held) assert.deepEqual(options, { link_preview_options: { is_disabled: true } });
+            messages.push(text);
+            if (text === expectedText && mode === 'lost receipt') throw new Error('Synthetic receipt lost');
+            if (text === held) done.resolve();
+            return { message_id: messages.length, chat: { id: 456, type: 'private' } };
+          },
+        }),
+      });
+    }
+    assert.equal(await run(false), 0);
+    assert.equal(foreignBodyReads, 0);
+    assert.deepEqual(messages, mode === 'lost receipt' ? [expectedText, held] : mirrored ? [expectedText] : [held]);
+    assert.deepEqual(effects, { writes: 1, inputs: 1, clicks: 1 });
+    {
+      using store = openBridgeStore(database, config.access);
+      const route = store.findTelegramRoute(principal);
+      assert.ok(route);
+      const tasks = store.listTasks(principal, route.conversationId);
+      assert.equal(tasks.length, 1);
+      const [task] = tasks;
+      assert.equal(task.status, 'running');
+      assert.equal(task.problemCode, mirrored && mode !== 'lost receipt' ? null : 'observation-held');
+      const records = store.listMessages(principal, task.taskId);
+      assert.deepEqual(records.map(({ role, content }) => [role, content]),
+        [['requester', instruction], ...(mirrored ? [['conversation', expectedText]] : [])]);
+      assert.deepEqual(store.listDeliveries(principal, task.taskId).map(({ source, status }) => [source.kind, status]),
+        mirrored ? [['conversation-message', mode === 'lost receipt' ? 'uncertain' : 'confirmed']] : []);
+      const event = records.find(record => record.role === 'conversation');
+      if (event) {
+        assert.throws(() => store.saveMessage(principal, { ...event, role: 'muse' }), /conflicts/);
+        assert.throws(() => store.activateQuestion(principal, { ...event, options: [] }), /conflicts/);
+        assert.throws(() => store.prepareDelivery(principal, { ...event, deliveryId: 'false-link', part: 0,
+          source: { kind: 'message', museMessageId: event.museMessageId } }), /conflicts/);
+      }
+    }
+    if (mirrored) {
+      if (mode === 'already present') {
+        waits = 0;
+        done = Promise.withResolvers<void>();
+        assert.equal(await run(true), 0);
+        assert.deepEqual(messages, [expectedText]);
+        using reopened = openBridgeStore(database, config.access);
+        const route = reopened.findTelegramRoute(principal);
+        assert.ok(route);
+        assert.equal(reopened.listTasks(principal, route.conversationId)[0]?.problemCode, null);
+      }
+      done = Promise.withResolvers<void>();
+      answer.dataset.messageTurnId = 'current'; // A persisted unlinked identity may never become a task result.
+      assert.equal(await run(true), 0);
+      assert.deepEqual(messages, mode === 'lost receipt' ? [expectedText, held, held] : [expectedText, held]);
+      assert.equal(effects.clicks, 1);
+    }
+  });
+}
+
 test('DOM reader ignores sidebar, menu and activity while requiring unique message and turn identities', () => {
+  const lane = new MessageElement('section');
   const row = (id: string, role: string, turn = 'turn') => ({
     dataset: { messageId: id, messageRole: role, messageTurnId: turn }, innerText: id,
-    closest: () => null, querySelector: () => null, checkVisibility: () => true, getClientRects: () => [1],
+    parentElement: lane, closest: () => null, querySelector: () => null, checkVisibility: () => true, getClientRects: () => [1],
   });
   const rows = [row('menu', 'assistant'), row('activity', 'status'), row('input', 'user'), row('answer', 'assistant')];
   const chats = { ...row('chats', 'control'), matches: () => true, title: '',

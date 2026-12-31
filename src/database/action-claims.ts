@@ -152,7 +152,8 @@ export function actionClaims(
   function verifyDelivery(principal: Principal, deliveryId: string): void {
     const delivery = records.getDelivery(principal, deliveryId);
     const { source } = delivery;
-    if (delivery.destination.kind === 'telegram' && delivery.destination.location.kind === 'main' && source.kind === 'message') {
+    if (delivery.destination.kind === 'telegram' && delivery.destination.location.kind === 'main' &&
+        (source.kind === 'message' || source.kind === 'conversation-message')) {
       const latest = database.prepare(`SELECT max(version) AS version FROM message_versions
         WHERE task_id = ? AND muse_message_id = ?`).get(delivery.taskId, source.museMessageId);
       if (latest?.version !== delivery.version) conflict();

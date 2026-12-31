@@ -125,7 +125,7 @@ export function createMessaging(options: {
     const { principal, task } = context;
     try {
       const accepted = await submitPrompt(context, muse);
-      if (accepted) await mirrorReplies(context, accepted, options.send);
+      if (accepted) await mirrorReplies(context, { ...accepted, live: true }, options.send);
     } catch (error) {
       const snapshot = store.readTaskRecoverySnapshot(principal, task.taskId);
       const attempted = snapshot.actions.some(action => action.kind === 'prompt');

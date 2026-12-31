@@ -48,11 +48,13 @@ test('upgrade preserves existing route and outstanding prompt claim', context =>
   const version = database.prepare('PRAGMA user_version').get()?.user_version;
   assert.equal(typeof version, 'number');
   database.exec(`ALTER TABLE deliveries DROP COLUMN telegram_text_part;
-    DROP TABLE telegram_updates; PRAGMA user_version = ${Number(version) - 2}`);
+    ALTER TABLE messages DROP COLUMN conversation_only;
+    DROP TABLE telegram_updates; PRAGMA user_version = ${Number(version) - 3}`);
   database.close();
   using migrated = openBridgeStore(path, trustedAccess());
   assert.deepEqual(migrated.findTelegramRoute(principal), route);
   assert.deepEqual(migrated.claimAction(principal, request, 'new-holder'), { won: false, action: original.action });
+  assert.equal(migrated.listMessages(principal, task.taskId)[0]?.role, 'muse');
   assert.deepEqual(migrated.getDelivery(principal, delivery.deliveryId), { ...delivery, status: 'confirmed' });
   assert.equal(migrated.getAction(principal, claim.action.actionId).evidence, '17');
   assert.equal(migrated.admitGeneral(principal, {

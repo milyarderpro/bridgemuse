@@ -10,7 +10,7 @@ import { observeMuse } from './muse-session.ts';
 import { bindMainChat, prepareMainChat, WorkspaceBlocked, type ChatPage, type MainChat, type SendProblem, type UiStatus } from './main-chat.ts';
 
 type RecoveryStore = Parameters<typeof planTaskRecovery>[0]['store'];
-export type ChatObserver = Pick<MainChat, 'read' | 'waitForChange'>;
+export type ChatObserver = Pick<MainChat, 'read' | 'waitForChange' | 'targetId'>;
 
 export interface ManagedChat {
   prepare(): Promise<MainChat>;
@@ -70,8 +70,7 @@ export function bindManagedChat(binding: Readonly<AccountBinding>, control: Brow
       throw new WorkspaceBlocked(plan.reason, 'Recovery workspace unavailable');
     }
     if (plan.route.navigation.kind !== 'main' || plan.route.profileId !== profileId) throw new Error('Recovery route mismatch');
-    const { read, waitForChange } = bindMainChat(session, plan.page, plan.isSameLoginEpoch);
-    return { read, waitForChange };
+    return bindMainChat(session, plan.page, plan.isSameLoginEpoch);
   }
   async function recheckManualLogin(signal: AbortSignal): Promise<'ready' | BlockReason> {
     if (!startup || signal.aborted) return 'manual-login-paused';

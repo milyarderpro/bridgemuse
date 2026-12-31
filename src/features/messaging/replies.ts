@@ -1,39 +1,70 @@
-import type { ChatMessage, ChatSnapshot } from '../../muse/main-chat.ts';
+import type { ChatMessage, ChatSnapshot, MessageIdentity } from '../../muse/main-chat.ts';
 import type { ChatObserver } from '../../muse/managed-chat.ts';
-import { appendedMessages, hasUnlinkedReply, REPLY_PROVENANCE_HELD, type PromptContext } from './prompt.ts';
-import { DeliveryCoolingDown, deliverStoredReply, type DeliverText } from './text-delivery.ts';
+import { appendedMessages, REPLY_PROVENANCE_HELD, type ChatObservation, type PromptContext } from './prompt.ts';
+import { DeliveryCoolingDown, deliverStoredReply, isStoredReplyDelivered, type DeliverText } from './text-delivery.ts';
 
-export async function mirrorMessage(context: PromptContext, message: ChatMessage, position: number, send: DeliverText) {
+export async function mirrorMessage(context: PromptContext, message: ChatMessage, position: number, send: DeliverText,
+  role: 'muse' | 'conversation' = 'muse') {
   const { store, principal, task } = context;
   const prior = store.listMessages(principal, task.taskId).findLast(row => row.museMessageId === message.id);
-  if (prior && (prior.position !== position || prior.role !== 'muse')) throw new Error('Reply position changed');
+  if (prior && (prior.position !== position || prior.role !== role)) throw new Error('Reply position changed');
   if (context.signal.aborted) return;
   const saved = prior?.content === message.text ? prior : store.saveMessage(principal, {
-    taskId: task.taskId, museMessageId: message.id, role: 'muse', position,
+    taskId: task.taskId, museMessageId: message.id, role, position,
     version: (prior?.version ?? 0) + 1, content: message.text,
   });
-  if (saved.position !== position || saved.role !== 'muse') throw new Error('Reply position changed');
   await deliverStoredReply(context, saved, send);
 }
 
 export async function mirrorReplies(context: PromptContext, accepted: {
   chat: ChatObserver; snapshot: ChatSnapshot; outgoing: ChatMessage;
-  baseline: Parameters<typeof appendedMessages>[0];
+  baseline: Parameters<typeof appendedMessages>[0]; observation?: ChatObservation; live?: true;
 }, send: DeliverText): Promise<void> {
   const { chat, outgoing } = accepted;
   const { store, principal, task, signal } = context;
   if (store.getTask(principal, task.taskId).problemCode === REPLY_PROVENANCE_HELD) throw new Error('Reply provenance held');
-  const baseline = accepted.baseline;
+  const { baseline, observation } = accepted;
+  if (observation && observation.targetId !== chat.targetId) throw new Error('Observation target changed');
+  const canReadUnlinked = !!observation && accepted.live === true;
   const priorTurns = new Set(baseline.messages.map(message => message.turn));
   let snapshot = accepted.snapshot;
-  const mirrored = new Map<string, string | undefined>(store.listMessages(principal, task.taskId)
-    .filter(row => row.role === 'muse').map(row => [row.museMessageId, undefined]));
+  let observed = observation?.following;
+  const verifiedUnlinked = new Set<string>();
+  const identity: MessageIdentity = { id: outgoing.id, turn: outgoing.turn, role: 'user' };
+  const savedMessages = new Map(store.listMessages(principal, task.taskId)
+    .filter(row => row.role !== 'requester').map(row => [row.museMessageId, row]));
+  const mirrored = new Map<string, string | undefined>([...savedMessages.keys()].map(id => [id, undefined]));
+  const resolvedUnlinked = new Set<string>();
+  if (!canReadUnlinked) {
+    // A durable receipt can resolve an existing observation even though recovery cannot read its body.
+    for (const row of observation?.following ?? []) {
+      if (row.turn === outgoing.turn || priorTurns.has(row.turn)) continue;
+      const saved = savedMessages.get(row.id);
+      if (saved?.role === 'conversation' && isStoredReplyDelivered(context, saved)) resolvedUnlinked.add(row.id);
+    }
+  }
+  async function read() {
+    return chat.read(baseline.messages, identity, observed);
+  }
   while (true) {
     const [request, ...following] = appendedMessages(baseline, snapshot);
     if (request?.id !== outgoing.id || request.role !== 'user' || request.turn !== outgoing.turn ||
         !('text' in request) || request.text !== outgoing.text) throw new Error('Turn changed');
+    if (following.some(row => row.role !== 'assistant')) throw new Error('Turn changed');
+    const unlinked = following.filter(row => row.turn !== outgoing.turn && !priorTurns.has(row.turn) && !resolvedUnlinked.has(row.id));
+    if (observation && observed) {
+      appendedMessages({ messages: [...baseline.messages, identity, ...observed] }, snapshot);
+      if (following.length > observed.length) {
+        observed = following.map(({ id, turn, role }) => ({ id, turn, role }));
+        const saved = store.getTask(principal, task.taskId);
+        store.recordTaskCheckpoint(principal, task.taskId, { expectedRevision: saved.checkpointRevision,
+          checkpoint: JSON.stringify({ history: baseline.messages, outgoingId: outgoing.id, turn: outgoing.turn,
+            observation: { targetId: observation.targetId, following: observed } }), problemCode: saved.problemCode });
+      }
+    }
+    const newUnlinked = unlinked.filter(row => !verifiedUnlinked.has(row.id));
     // Persist the hold even when shutdown races with an in-flight read.
-    if (hasUnlinkedReply(priorTurns, outgoing.turn, following)) {
+    if (unlinked.some(row => !canReadUnlinked || (verifiedUnlinked.has(row.id) && !('text' in row)))) {
       const saved = store.getTask(principal, task.taskId);
       if (saved.problemCode !== REPLY_PROVENANCE_HELD) {
         store.recordTaskCheckpoint(principal, task.taskId, { expectedRevision: saved.checkpointRevision,
@@ -42,19 +73,26 @@ export async function mirrorReplies(context: PromptContext, accepted: {
       throw new Error('Turn changed');
     }
     if (signal.aborted) return;
-    const replies: ChatMessage[] = [];
+    // Require the same identities in a second managed read before reading unlinked text.
+    if (newUnlinked.length) {
+      for (const row of newUnlinked) verifiedUnlinked.add(row.id);
+      snapshot = await read();
+      continue;
+    }
+    const replies: ChatSnapshot['messages'] = [];
     for (const row of following) {
-      if (row.role !== 'assistant') throw new Error('Turn changed');
       if (priorTurns.has(row.turn)) continue;
-      if (!('text' in row) || typeof row.text !== 'string') throw new Error('Unverified message text');
+      if (!resolvedUnlinked.has(row.id) && (!('text' in row) || typeof row.text !== 'string')) throw new Error('Unverified message text');
       replies.push(row);
     }
     if ([...mirrored.keys()].some((id, index) => replies[index]?.id !== id)) throw new Error('Reply order changed');
     for (const [index, reply] of replies.entries()) {
+      if (resolvedUnlinked.has(reply.id)) continue;
+      if (!('text' in reply)) throw new Error('Unverified message text');
       if (signal.aborted || (!reply.text.trim() && !mirrored.has(reply.id))) break;
       if (mirrored.get(reply.id) === reply.text) continue;
       try {
-        await mirrorMessage(context, reply, index + 1, send);
+        await mirrorMessage(context, reply, index + 1, send, reply.turn === outgoing.turn ? 'muse' : 'conversation');
       } catch (error) {
         if (!(error instanceof DeliveryCoolingDown)) throw error;
         // Inspect the turn again before retrying: Muse can supersede this part during cooldown.
@@ -67,6 +105,6 @@ export async function mirrorReplies(context: PromptContext, accepted: {
     if (signal.aborted) return;
     await chat.waitForChange();
     if (signal.aborted) return;
-    snapshot = await chat.read(baseline.messages, { id: outgoing.id, turn: outgoing.turn, role: 'user' });
+    snapshot = await read();
   }
 }

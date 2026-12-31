@@ -6,7 +6,7 @@ import { conflict, integer, isIdentifier, requireId, requireInteger, text, trans
 interface Message {
   taskId: string;
   museMessageId: string;
-  role: 'requester' | 'muse';
+  role: 'requester' | 'muse' | 'conversation';
   position: number;
   version: number;
   content: string;
@@ -22,7 +22,8 @@ interface Question {
 function readMessage(row: Row): Message {
   if (row.role !== 'requester' && row.role !== 'muse') conflict();
   return {
-    taskId: text(row, 'task_id'), museMessageId: text(row, 'muse_message_id'), role: row.role,
+    taskId: text(row, 'task_id'), museMessageId: text(row, 'muse_message_id'),
+    role: row.conversation_only === 1 ? 'conversation' : row.role,
     position: integer(row, 'position'), version: integer(row, 'version'), content: text(row, 'content'),
   };
 }
@@ -52,18 +53,21 @@ export function messageRecords(database: DatabaseSync, tasks: ReturnType<typeof 
     requireId(museMessageId);
     requireInteger(position, 0);
     requireInteger(version, 1);
-    if ((role !== 'requester' && role !== 'muse') || typeof content !== 'string') conflict();
+    if ((role !== 'requester' && role !== 'muse' && role !== 'conversation') || typeof content !== 'string') conflict();
     const task = tasks.getTask(principal, taskId);
-    database.prepare(`INSERT INTO messages (task_id, conversation_id, muse_message_id, role, position)
-      VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(taskId, task.conversationId, museMessageId, role, position);
-    const message = database.prepare('SELECT role, position FROM messages WHERE task_id = ? AND muse_message_id = ?')
-      .get(taskId, museMessageId);
-    if (message?.role !== role || message.position !== position) conflict();
+    const conversationOnly = role === 'conversation';
+    if (conversationOnly && (task.destination.kind !== 'telegram' || task.destination.location.kind !== 'main')) conflict();
+    // The task is a storage/delivery anchor for conversation-only text, never its origin.
+    database.prepare(`INSERT INTO messages (task_id, conversation_id, muse_message_id, role, position, conversation_only)
+      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
+      .run(taskId, task.conversationId, museMessageId, conversationOnly ? 'muse' : role, position, Number(conversationOnly));
     database.prepare(`INSERT INTO message_versions VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(taskId, museMessageId, version, content);
     const row = database.prepare(`${selectMessages} WHERE task_id = ? AND muse_message_id = ? AND version = ?`)
       .get(taskId, museMessageId, version);
-    if (!row || row.content !== content) conflict();
-    return readMessage(row);
+    if (!row) conflict();
+    const message = readMessage(row);
+    if (message.role !== role || message.position !== position || message.content !== content) conflict();
+    return message;
   }
 
   function listMessages(principal: Principal, taskId: string): Message[] {
@@ -104,7 +108,7 @@ export function messageRecords(database: DatabaseSync, tasks: ReturnType<typeof 
       } else if (task.status !== 'running') conflict();
       const message = database.prepare(`${selectMessages} WHERE task_id = ? AND muse_message_id = ? ORDER BY version DESC LIMIT 1`)
         .get(taskId, museMessageId);
-      if (message?.role !== 'muse' || message.version !== version) conflict();
+      if (message?.role !== 'muse' || message.conversation_only !== 0 || message.version !== version) conflict();
       if (active) {
         database.prepare('UPDATE questions SET version = ?, options = ? WHERE task_id = ? AND muse_message_id = ?')
           .run(version, encodedOptions, taskId, museMessageId);

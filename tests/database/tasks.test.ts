@@ -3,6 +3,24 @@ import { test } from 'node:test';
 import { openBridgeStore } from '../../src/database/bridge-store.ts';
 import { agent, databaseFile, owner, trustedAccess } from './fixtures.ts';
 
+test('conversation-only Muse text cannot complete a task; a linked Muse result can', () => {
+  using store = openBridgeStore(':memory:', trustedAccess());
+  const principal = owner('bot-a', { kind: 'main' });
+  const conversationId = 'general';
+  store.saveRoute(principal, { conversationId, profileId: 'profile-a', title: 'General' });
+  const admitted = store.admitGeneral(principal, { conversationId, updateId: 1, messageId: 1, text: 'prompt' });
+  assert.ok(admitted.decision === 'accepted');
+  const { taskId } = admitted.task;
+  const claim = store.claimAction(principal, { kind: 'prompt', taskId }, 'worker');
+  assert.ok(claim.won);
+  store.recordOutcome(principal, claim.action.actionId, claim.claimToken, 'confirmed', 'outgoing');
+  store.saveMessage(principal, { taskId, role: 'conversation', museMessageId: 'unlinked', position: 1, version: 1, content: 'Other text' });
+  assert.throws(() => store.finishTask(principal, taskId, 'completed'), /conflicts/);
+  assert.equal(store.getTask(principal, taskId).status, 'running');
+  store.saveMessage(principal, { taskId, role: 'muse', museMessageId: 'linked', position: 2, version: 1, content: 'Task result' });
+  assert.equal(store.finishTask(principal, taskId, 'completed').status, 'completed');
+});
+
 test('keeps task identity, origin and queue position across request replays and reopen', (context) => {
   const path = databaseFile(context);
   const requester = agent('agent-x');
