@@ -2,7 +2,7 @@
 
 ## Why
 
-Owner sudah bisa membuka profil Muse, tetapi belum bisa mengirim pesan dan membaca jawabannya dari Telegram. FT01 menghubungkan keduanya agar Owner bisa melanjutkan percakapan yang sama tanpa membuka desktop atau mengulang permintaan saat koneksi putus.
+Satu putaran Telegram–Muse pernah berhasil, tetapi pengiriman dan kelanjutan setelah gangguan belum andal melalui aplikasi standar. FT01 menghubungkan keduanya agar Owner bisa melanjutkan percakapan yang sama tanpa membuka desktop atau mengulang permintaan saat koneksi putus.
 
 ## What Changes
 
@@ -25,5 +25,5 @@ Tidak ada spesifikasi OpenSpec lama yang berubah.
 ## Impact
 
 - Tambahkan pintu masuk layanan, alur messaging dan adaptor Telegram dengan grammY long polling. Tidak perlu membuka endpoint publik.
-- Gunakan sesi 1Browser, Puppeteer Core dan SQLite yang ada. Perluas adaptor Muse, korelasi pesan, aturan klaim aksi dan pemulihan sesuai kebutuhan, tanpa mengubah kontrak rute lain.
+- Pertahankan sesi 1Browser dan SQLite. Deklarasikan `puppeteer-core` langsung di aplikasi, bukan melalui dependensi transitif SDK. Ikuti [rencana perbaikan FT01](../../../docs/FT01.md). Perluas adaptor Muse, korelasi pesan, aturan klaim aksi dan pemulihan sesuai kebutuhan, tanpa mengubah kontrak rute lain.
 - Acuan: [kartu FT01](../../../BRIDGEMUSE.md#ft01), [PRD](../../../docs/PRD.md) dan [alur penerimaan VS1–VS3](../../../docs/CONTEXT.md). Uji nyata perlu izin tersendiri dan lingkungan nonproduksi.

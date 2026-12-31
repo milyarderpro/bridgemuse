@@ -143,7 +143,7 @@ Bridge tidak menjalankan atau mengendalikan subagent Muse. Yang diamati adalah p
 
 | Fitur | Batas pemeriksaan |
 |---|---|
-| FT01 · T03, R01.3, R03.4 | Uji chat terkunci, chat siap dengan hasil lama tertunda, dan hasil yang datang setelah jawaban baru. Uji [sendChatAction](https://core.telegram.org/bots/api#sendchataction) pada chat asal: perbarui `typing` hanya selama menunggu jawaban teks aktif. Hentikan pembaruan saat chat siap, menunggu Owner, gagal atau hanya tugas latar tersisa. Gangguan indikator tidak boleh mengubah penerimaan pesan. |
+| FT01 · T03, R01.3, R03.4 | Ikuti [penerimaan FT01](FT01.md), termasuk pemisahan aksi ambigu dari input baru yang terbukti aman. Uji chat terkunci, chat siap dengan hasil lama tertunda, dan hasil yang datang setelah jawaban baru. Uji [sendChatAction](https://core.telegram.org/bots/api#sendchataction) pada chat asal: perbarui `typing` hanya selama menunggu jawaban teks aktif. Hentikan pembaruan saat chat siap, menunggu Owner, gagal atau hanya tugas latar tersisa. Gangguan indikator tidak boleh mengubah penerimaan pesan. |
 | FT02 · T04 | Buktikan kontrol asli dapat dipakai dari Telegram di General. Laporkan selisih jika platform tidak mendukungnya; mengirim label sebagai teks bukan pengganti. |
 | FT03 · T05 | Uji format dan transfer privat Telegram, penyimpanan setelah pengiriman dan restart, serta pengambilan lewat desktop untuk hasil Owner yang terlalu besar. |
 | FT04 · T01–T02 | Buktikan asal chat, dukungan topik, navigasi, judul otomatis dan penautan tanpa impor riwayat. Periksa tujuan saat berpindah topik. |

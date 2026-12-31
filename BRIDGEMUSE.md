@@ -19,7 +19,7 @@ Agent Hermes          ↔  BridgeMuse  ↔  Chat khusus Agent Hermes di Muse
 - **Hasil tetap tersimpan.** Gangguan pengiriman tidak menghapus hasil atau memicu pembuatan ulang.
 - **Login manual.** Owner login saat profil dijeda. BridgeMuse tidak meminta sandi atau menimpa draf. BridgeMuse hanya melanjutkan pekerjaan jika profil tepat, Muse terkonfirmasi login dan kolom pesan siap.
 
-**Saat ini:** Pembukaan profil `01` dan kesiapan Muse sudah diuji. Chat dua arah lewat Telegram belum tersedia. Katalog berikut menjelaskan hasil yang diinginkan, bukan daftar fitur yang sudah dirilis.
+**Saat ini:** Pembukaan profil `01` dan kesiapan Muse sudah diuji. Chat dua arah lewat Telegram berhasil pada uji terbatas, tetapi belum siap dipakai sehari-hari. Katalog berikut menjelaskan hasil yang diinginkan, bukan daftar fitur yang sudah dirilis.
 
 ## Peta fitur
 
@@ -27,7 +27,7 @@ Agent Hermes          ↔  BridgeMuse  ↔  Chat khusus Agent Hermes di Muse
 
 | Kode | Fitur | Status |
 |---|---|---|
-| FT01 | [Chat Telegram](#ft01) | Prioritas berikutnya |
+| FT01 | [Chat Telegram](#ft01) | Dalam pengembangan · [perbaikan dan uji](docs/FT01.md) |
 | FT02 | [Interaksi dan Pilihan](#ft02) | Direncanakan |
 | FT03 | [File dan Media](#ft03) | Direncanakan |
 | FT04 | [Manajemen Percakapan](#ft04) | Direncanakan |

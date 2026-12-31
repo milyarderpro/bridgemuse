@@ -2,7 +2,7 @@
 
 ## Context
 
-Lihat [motivasi](proposal.md) dan [kontrak percakapan](specs/telegram-text-chat/spec.md). Aplikasi punya CLI untuk membuka profil, bukan layanan bot. `BrowserSession`, `observeMuse` dan `prepareMuseWorkspace` menangani sesi dan kesiapan awal, tetapi belum mengirim prompt atau mengamati giliran. [Riset 005](../../../research/spikes/005-mirror/README.md) menemukan ID pesan dan giliran pada sampel terbatas, bukan jaminan kestabilan untuk semua chat atau sesudah restart.
+Lihat [motivasi](proposal.md) dan [kontrak percakapan](specs/telegram-text-chat/spec.md). Layanan bot sudah menghubungkan Telegram dan Muse. [Diagnostik A–D dan rujukan resmi](../../../docs/FT01.md) membedakan satu putaran berhasil dari startup standar, recovery store lama dan penerimaan berulang yang belum terbukti. [Riset 005](../../../research/spikes/005-mirror/README.md) menemukan ID pesan dan giliran pada sampel terbatas, bukan jaminan kestabilan untuk semua chat atau sesudah restart.
 
 ## Goals / Non-Goals
 
@@ -11,6 +11,12 @@ Lihat [motivasi](proposal.md) dan [kontrak percakapan](specs/telegram-text-chat/
 **Non-Goals:** Tidak mengubah CLI menjadi bot, membuat antrean kerja Owner, memindahkan penyimpanan ke layanan lain, menambah tab pemantauan atau mengotomasi login. Tidak memasang layanan produksi dalam perubahan ini.
 
 ## Decisions
+
+### Stabilisasi FT01
+
+- Ikuti urutan dan dokumentasi versi terpasang di [rencana FT01](../../../docs/FT01.md). Bandingkan IPv4 khusus klien dengan default tanpa mengubah jaringan VPS. Ukur percobaan koneksi baru, penggunaan kembali dan polling secara terpisah. Pilih satu mekanisme retry terbatas per operasi; jangan memasang auto-retry global pada pengiriman.
+- Bedakan kegagalan sebelum kirim yang terbukti, `retry_after`, penolakan permanen dan efek ambigu. Pertahankan bukti per bagian, pisahkan aksi tertahan dari kesiapan chat hanya setelah pemeriksaan benturan. Klaim ambigu tidak boleh disimpulkan sukses dari probe terpisah.
+- Deklarasikan `puppeteer-core` langsung dan kunci versi kompatibel SDK. Reuse saat restart hanya melalui kontrol terverifikasi; koneksi diagnostik ke endpoint bukan bukti kepemilikan. Ukur bangun idle terpisah sebelum optimasi. Uji akhir lewat entri standar tanpa penggantian store, workspace atau opsi jaringan sementara.
 
 ### 1. Satu proses, dua batas integrasi
 
@@ -54,4 +60,4 @@ Untuk prompt atau pengiriman tanpa konfirmasi, cocokkan bukti aksi asal; jika ti
 
 ## Migration Plan
 
-Tambahkan grammY dan lockfile pada tahap implementasi. Gunakan SQLite `node:sqlite` yang ada; bila belum terwakili, tambahkan pemetaan penerimaan update, bukti pelepasan slot dan pasangan pesan lewat migrasi kompatibel di `database/`. Data lama tanpa bukti tidak dianggap aman untuk dikirim ulang. Uji database baru dan salinan sintetis skema lama. Untuk menghentikan uji, hentikan poller dan pertahankan database serta klaim; kembali ke CLI lama hanya jika kompatibilitas sudah teruji. Jangan memulihkan snapshot lama untuk memutar ulang efek eksternal. Deployment dan rollback lingkungan nyata memerlukan izin tersendiri.
+Pertahankan grammY dan kunci dependensi langsung di lockfile. Gunakan SQLite `node:sqlite` yang ada; bila belum terwakili, tambahkan pemetaan penerimaan update, bukti pelepasan slot dan pasangan pesan lewat migrasi kompatibel di `database/`. Data lama tanpa bukti tidak dianggap aman untuk dikirim ulang. Uji database baru dan salinan sintetis skema lama. Untuk menghentikan uji, hentikan poller dan pertahankan database serta klaim; kembali ke CLI lama hanya jika kompatibilitas sudah teruji. Jangan memulihkan snapshot lama untuk memutar ulang efek eksternal. Deployment dan rollback lingkungan nyata memerlukan izin tersendiri.

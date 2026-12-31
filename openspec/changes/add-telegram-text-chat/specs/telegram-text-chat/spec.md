@@ -111,6 +111,11 @@ BridgeMuse MUST memulihkan rute, pekerjaan, pertanyaan yang masih aktif dan peng
 - **WHEN** hasil sudah tersimpan dan Telegram dipastikan tidak menerima bagian tertentu
 - **THEN** hanya bagian yang gagal yang dapat dicoba kembali secara terbatas dari hasil tersimpan tanpa memanggil ulang Muse
 
+#### Scenario: Pengiriman tertahan dan instruksi berikutnya
+- **WHEN** jawaban lama belum terkonfirmasi tetapi penerimaan prompt lama, giliran, tujuan, urutan dan kesiapan chat terbukti serta tidak ada efek yang dapat bertabrakan
+- **THEN** Owner dapat melanjutkan tanpa mengulang prompt atau jawaban lama, dan status aksi lama tetap belum pasti sampai ada bukti
+- **AND** bila pemisahan tidak aman, BridgeMuse menahan aksi terkait dan menjelaskan kendala tanpa mengklaim sukses
+
 #### Scenario: Gangguan browser atau jaringan
 - **WHEN** koneksi kontrol putus, jaringan terganggu atau halaman sementara kosong
 - **THEN** BridgeMuse tidak langsung membuka browser atau tab kedua, hanya memulihkan sumber daya kelolaan yang terbukti hilang dan melaporkan kendala setelah batas pemulihan tercapai

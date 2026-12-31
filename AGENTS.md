@@ -13,6 +13,7 @@ Ikuti [peta arsitektur Hybrid Feature-Based](docs/CONTEXT.md#arsitektur-hybrid-f
 - Mulai dari alur pengguna di `src/features/<domain>/`. Gunakan nama domain, bukan nomor fitur, versi atau nama pembuat. Tambah folder hanya bersama implementasi yang memerlukannya.
 - Fitur menentukan tindakan dan tujuan. Adaptor menerjemahkan input dan menjalankan operasi kanal. Jangan salin aturan antaradaptor atau biarkan satu kanal memanggil kanal lain.
 - Batasi Puppeteer di `browser/` dan `muse/`, selector Muse di `muse/`, SQL di `database/`. Jangan letakkan detail ini di fitur. Hindari `utils.ts` serba guna.
+- Sebelum mengubah integrasi atau dependensi, baca dan ikuti dokumentasi resmi sesuai versi terpasang. Bila tidak jelas, cek sumber resmi pada revisi terkunci. Utamakan API bawaan dan plugin resmi yang memenuhi kontrak sebelum menulis penanganan khusus.
 - Sebelum membuat fungsi, cari perilaku yang sama di modul terkait dan tesnya, bukan hanya nama yang mirip. Gunakan kembali fungsi yang sesuai. Jika belum cukup, pertimbangkan memperluasnya di modul pemilik aturan sebelum membuat fungsi baru.
 - `tests/` mengikuti `src/`, termasuk `tests/features/<domain>/`. Contoh: [account-bindings.ts](src/config/account-bindings.ts) → [account-bindings.test.ts](tests/config/account-bindings.test.ts). Tes lintas modul dinamai sesuai alur.
 - `research/` bukan kode aplikasi atau pengganti tes. `storage/` untuk data runtime privat, bukan Git.
