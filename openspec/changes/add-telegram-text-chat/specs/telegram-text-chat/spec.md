@@ -56,6 +56,11 @@ BridgeMuse MUST membatasi satu pengiriman prompt pada satu waktu, tanpa mengantr
 - **WHEN** chat sudah menerima input selama tugas A berjalan dan jawaban B tiba sebelum hasil A
 - **THEN** B diteruskan tanpa menunggu A dan hasil A tetap terkait dengan A, bukan dengan pesan terakhir
 
+#### Scenario: Gangguan sesudah jawaban terkonfirmasi
+- **WHEN** pembacaan chat terganggu sesaat setelah prompt dan balasan terkonfirmasi serta slot dilepas
+- **THEN** bukti tetap berlaku, tidak ada replay atau peringatan status aksi palsu, dan pesan berikutnya dapat diproses setelah kesiapan serta tujuan terverifikasi tanpa intervensi manual
+- **AND** hasil terlambat tetap dipetakan ke giliran asal; aksi yang benar-benar belum terkonfirmasi tidak diulang
+
 #### Scenario: Bukti belum cukup
 - **WHEN** hanya terlihat editor, hilangnya tombol Stop, pemberitahuan delegasi atau teks yang berhenti berubah
 - **THEN** BridgeMuse tidak menyimpulkan dari sinyal tunggal itu bahwa chat siap atau pekerjaan selesai

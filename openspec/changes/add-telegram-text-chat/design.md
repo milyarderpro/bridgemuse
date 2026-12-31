@@ -26,6 +26,12 @@ Pada slot bebas, periksa sesi terkini, editor, draf, main dan bukti chat dapat m
 
 `expectFirstReadyTask` dalam `action-claims.ts` kini menolak semua tugas terdahulu yang belum terminal. Jangan menghapus guard global atau menandai tugas latar selesai. Khusus prompt General, izinkan melewati tugas lama hanya dengan bukti prompt lama diterima, giliran teridentifikasi, tidak ada pengiriman bertabrakan dan chat kembali menerima input. Simpan bukti pelepasan slot terpisah dari status hasil; validasi ulang kondisi database secara atomik lewat `claimAction`. Pertahankan perlindungan rute lain, aksi ambigu dan urutan. Jika status tak pasti, rekonsiliasi sebelum aksi baru yang berpotensi bertabrakan.
 
+### Jalur aktif FT01
+
+Gunakan satu `BrowserSession`, profil `01` dan tab main yang sudah diverifikasi. Lakukan pemeriksaan penuh saat startup atau ketika kepemilikan, identitas maupun koneksi berubah. Gunakan bukti sesi aktif dan validasi murah yang segar sebelum efek; jangan lewati pemeriksaan login, target, draf, editor, rute dan klaim. Hindari rangkaian SDK dan inventaris jendela yang sama untuk tiap pembacaan. Pantau perubahan pada tab yang sama. Gangguan pembacaan setelah balasan terkirim tidak membatalkan bukti pengiriman atau pelepasan slot. Periksa kesiapan terkini sebelum menerima giliran berikut; bedakan dari efek yang belum terkonfirmasi. Tanpa komponen baru.
+
+Ukur dua arah dengan jam monoton VPS: penerimaan update oleh bridge sampai prompt baru tampak di Muse; perubahan teks Muse yang teramati sampai Telegram mengonfirmasi kirim/edit. Sertakan waktu deteksi bila tersedia, pisahkan waktu berpikir Muse dan laporkan batas pengukuran. Sasaran ≤1 detik per arah saat sesi aktif. Jangan gunakan waktu tampilan Muse atau menyimpan teks privat dalam log.
+
 ### 3. Amati pesan, bukan sekadar teks terakhir
 
 Di tab yang sama, gunakan snapshot awal dan pembacaan ulang saat DOM berubah. `MutationObserver` menjadi pemicu, bukan bukti penerimaan atau penyelesaian. Pasang ulang setelah navigasi dan cocokkan snapshot dengan checkpoint saat tersambung kembali. Bedakan pesan asli dari menu dan aktivitas berdasarkan role dan struktur chat. Cocokkan rute, ID giliran, ID pesan, posisi dan peran; teks identik atau posisi terakhir saja tidak cukup. Tahan hasil yang ambigu untuk pemeriksaan, jangan tempelkan ke giliran terbaru.

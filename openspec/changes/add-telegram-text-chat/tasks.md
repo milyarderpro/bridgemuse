@@ -12,6 +12,13 @@
 
 ## 2. VS2 — Percakapan berlanjut
 
+Prioritas penyederhanaan FT01 (bagian dari 2.3 dan 2.5; bukan penutupan seluruh VS2):
+
+- [ ] A Ukur jalur aktif, kurangi pemeriksaan berulang dan pisahkan gangguan pengamatan dari status kirim. Verifikasi pemulihan riil giliran tertahan tanpa replay sebelum probe C.
+- [ ] B Uji lokal pesan berurutan, sibuk, kegagalan sementara, klaim ambigu, duplikasi, login/tujuan, restart dan regresi pemakai bersama. Periksa duplikasi, typecheck dan review independen sebelum aksi live.
+- [ ] C Devo saja, nonproduksi tanpa logout: verifikasi startup, lima putaran Inggris berurutan termasuk konteks, teks panjang dan perubahan jawaban, diam 10 menit, lanjutkan lalu restart tanpa replay. Cocokkan Muse dan Telegram, ukur kedua arah pada sesi aktif (target ≤1 detik masing-masing), catat keterbatasan dan bedakan probe dari input Owner. Perbaiki dan uji ulang kegagalan.
+- [ ] D Uji akhir dari chat privat Telegram Owner: pesan pendek/panjang, lanjutan, jeda dan lanjut lagi. Pastikan waktu terukur, isi dan urutan benar, tanpa pesan hilang, ganda, notifikasi palsu atau penguncian sesudah berhasil. Catat bukti di docs/CONTEXT.md.
+
 - [ ] 2.1 Pertahankan konteks dan hubungan reply kedua arah. Uji pertanyaan lanjutan, target tak dikenal, teks multibaris, bahasa asli serta dua instruksi identik dengan ID berbeda pada chat siap.
 - [x] 2.2 Lengkapi observasi perubahan, pemetaan ID Telegram per bagian dan edit. Uji dua pesan terpisah, koreksi tengah, pemanjangan dan pemendekan lintas batas Telegram; bandingkan urutan dan teks akhir tanpa versi lama. Uji migrasi pemetaan jika diperlukan.
 - [ ] 2.3 Pisahkan kesiapan chat dari tugas latar dalam alur messaging dan guard `claimAction`. Uji pelepasan slot hanya dengan bukti, penolakan persis sesuai spesifikasi, tidak ada replay, hasil A setelah B dan klaim ambigu. Jalankan regresi rute lain, klaim bersamaan dan pemulihan; periksa tidak ada aturan ganda atau pelemahan guard lewat review independen.
