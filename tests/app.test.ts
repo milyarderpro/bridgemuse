@@ -21,23 +21,43 @@ function incoming(id: number, text = 'Tolong buatkan ringkasan singkat.') {
     chat: { id: 456, type: 'private', first_name: 'Owner' }, text } } as const;
 }
 
-test('entry keeps polling and mirrors General replies in order without typing on generic busy',
+const unresolvedReferences = {
+  unknown: { reply_to_message: incoming(900, 'Unmapped message body').message },
+  foreign: {
+    external_reply: { origin: { type: 'channel', date: 100, message_id: 910,
+      chat: { id: -100123, type: 'channel', title: 'Other route' } } },
+    quote: { text: 'Foreign route text', position: 0 },
+  },
+} as const;
+
+for (const [reference, metadata] of Object.entries(unresolvedReferences)) test(
+  `entry keeps polling and mirrors a General follow-up without fabricating a reply target (${reference})`,
   { timeout: 5000 }, async () => {
     const stop = new AbortController();
     const config = parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile');
     using store = openBridgeStore(':memory:', config.access);
-    const input = readGeneralText('123', incoming(1));
+    const instruction = '  Jelaskan item kedua.\n\n日本語でも説明してください。\nKeep the example.  ';
+    const followUp = incoming(1, instruction);
+    const update = { ...followUp, message: { ...followUp.message, ...metadata } };
+    const input = readGeneralText('123', update);
     assert.ok(input);
     const { principal } = input;
+    const originalRoute = store.saveRoute(principal, { conversationId: 'existing-main', profileId: 'sample-profile', title: 'General' });
+    assert.deepEqual(originalRoute.navigation, { kind: 'main' });
     const calls: string[] = [];
     const offsets: number[] = [];
     const submitted = Promise.withResolvers<void>();
     const secondPoll = Promise.withResolvers<void>();
     const done = Promise.withResolvers<void>();
-    const history = [{ id: 'old', turn: 'prior', role: 'assistant' }] satisfies MainChat['baseline']['messages'];
-    const outgoing: ChatMessage = { id: 'out', turn: 'new', role: 'user', text: input.text };
+    let workspaces = 0;
+    let preparations = 0;
+    const history = [
+      { id: 'list-request', turn: 'prior', role: 'user' },
+      { id: 'list-result', turn: 'prior', role: 'assistant' },
+    ] satisfies MainChat['baseline']['messages'];
+    const outgoing: ChatMessage = { id: 'out', turn: 'new', role: 'user', text: instruction };
     const progress: ChatMessage = { id: 'a', turn: 'new', role: 'assistant', text: 'progress' };
-    const answer: ChatMessage = { id: 'b', turn: 'new', role: 'assistant', text: 'answer\nline' };
+    const answer: ChatMessage = { id: 'b', turn: 'new', role: 'assistant', text: 'Item kedua: mint.\nミントです。' };
     const late = { id: 'late', turn: 'prior', role: 'assistant' } as const;
     let reads = 0;
     let deliveryReceipts: unknown;
@@ -45,7 +65,7 @@ test('entry keeps polling and mirrors General replies in order without typing on
       baseline: { busy: false, messages: history },
       async submit(instruction) {
         calls.push('submit');
-        assert.equal(instruction, input.text);
+        assert.equal(instruction, outgoing.text);
         submitted.resolve();
         await secondPoll.promise;
       },
@@ -61,8 +81,14 @@ test('entry keeps polling and mirrors General replies in order without typing on
       async waitForChange() {
         if (reads === 3) {
           const route = store.findTelegramRoute(principal);
-          assert.ok(route);
-          const [task] = store.listTasks(principal, route.conversationId);
+          assert.deepEqual(route, originalRoute);
+          const tasks = store.listTasks(principal, originalRoute.conversationId);
+          assert.equal(tasks.length, 1);
+          const [task] = tasks;
+          assert.equal(task.instruction, instruction);
+          assert.deepEqual(JSON.parse(task.checkpoint ?? 'null'), { history, outgoingId: outgoing.id, turn: outgoing.turn });
+          assert.deepEqual(store.listMessages(principal, task.taskId).map(message => message.content),
+            [instruction, progress.text, answer.text]);
           deliveryReceipts = store.listTaskActions(principal, task.taskId).filter(action => action.kind === 'delivery')
             .map(({ status, evidence }) => ({ status, evidence }));
           stop.abort();
@@ -75,10 +101,12 @@ test('entry keeps polling and mirrors General replies in order without typing on
       openStore: () => store,
       workspace(binding) {
         assert.equal(binding.profileId, 'sample-profile');
+        workspaces++;
         function prepare(): Promise<MainChat>;
         function prepare(preflight: true): Promise<UiStatus>;
         async function prepare(preflight = false): Promise<MainChat | UiStatus> {
           if (preflight) throw new Error('Unexpected preflight');
+          preparations++;
           return chat;
         }
         return { prepare, async disconnect() { calls.push('disconnect'); } };
@@ -87,11 +115,11 @@ test('entry keeps polling and mirrors General replies in order without typing on
         async getMe() { return { id: 123, is_bot: true }; },
         async getUpdates(options) {
           offsets.push(options?.offset ?? 0);
-          if (offsets.length === 1) return [incoming(1), incoming(1)];
+          if (offsets.length === 1) return [update, update];
           if (offsets.length === 2) {
             await submitted.promise;
             secondPoll.resolve();
-            return [incoming(2)];
+            return [incoming(2, instruction)]; // A distinct ID with identical text is busy, not a replay.
           }
           await done.promise;
           return [];
@@ -100,9 +128,10 @@ test('entry keeps polling and mirrors General replies in order without typing on
           calls.push('unexpected chat action');
           return true;
         },
-        async sendMessage(chatId, text) {
+        async sendMessage(chatId, text, options) {
           assert.equal(chatId, '456');
-          if (text === 'progress' || text === 'answer\nline') {
+          if (text === progress.text || text === answer.text) {
+            assert.deepEqual(options, { link_preview_options: { is_disabled: true } });
             const route = store.findTelegramRoute(principal);
             assert.ok(route);
             const [task] = store.listTasks(principal, route.conversationId);
@@ -116,9 +145,11 @@ test('entry keeps polling and mirrors General replies in order without typing on
       }),
     });
     assert.equal(result, 0);
+    assert.equal(workspaces, 1);
+    assert.equal(preparations, 1);
     assert.deepEqual(offsets, [0, 2, 3]);
     assert.deepEqual(calls, ['submit', 'Muse masih sibuk. Pesan ini belum dikirim. Silakan kirim lagi nanti.',
-      'progress', 'answer\nline', 'disconnect']);
+      progress.text, answer.text, 'disconnect']);
     assert.deepEqual(deliveryReceipts, [{ status: 'confirmed', evidence: '3' }, { status: 'confirmed', evidence: '4' }]);
   });
 
