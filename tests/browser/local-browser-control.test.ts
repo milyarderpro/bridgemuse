@@ -313,8 +313,13 @@ test('staged picker close: navigates the exact new-tab page and proves Muse befo
     return work;
   };
   const acceptedInventories = new Set<number>();
+  const navigationProofUrls: Array<string | undefined> = [];
   runtime.verifyTargets = async (targets) => {
     const work = targets.find(({ kind }) => kind === 'page');
+    if (stages.at(-1) === 'muse-target-check' || stages.at(-1) === 'muse-target-no-inventory') {
+      navigationProofUrls.push(work?.url);
+      if (navigationProofUrls.length === 1) return false;
+    }
     const raw = targets.map(({ id, kind, url }) => ({
       targetId: id, url, type: kind === 'page' ? 'page' : 'browser_ui',
     }));
@@ -340,10 +345,12 @@ test('staged picker close: navigates the exact new-tab page and proves Muse befo
   assert.deepEqual(calls, ['launch', 'open:profile-a', 'navigate:page-a:chrome://new-tab-page/', 'prepare', 'picker:picker']);
   assert.deepEqual(state.windows, ['0x2']);
   assert.deepEqual([...acceptedInventories], [1, 6, 5, 4]);
+  assert.deepEqual(navigationProofUrls, ['https://muse.ai/', 'https://muse.ai/']);
   assert.deepEqual(stages, ['startup-launch', 'sdk-auth', 'sdk-profile-check', 'sdk-profile-verified',
     'sdk-open', 'sdk-target-check', 'window-attribution', 'initial-page-check',
     'initial-page-target-url-newtab', 'initial-page-page-url-newtab', 'initial-page-settling', 'initial-page-verified',
-    'muse-navigation', 'muse-target-check', 'muse-draft-check', 'picker-close-proof', 'picker-close-attempted',
+    'muse-navigation', 'muse-target-check', 'muse-target-no-inventory', 'muse-target-fresh', 'muse-draft-check',
+    'picker-close-proof', 'picker-close-attempted',
     'picker-close-confirmation', 'workspace-final-check']);
 });
 
@@ -392,6 +399,143 @@ for (const settlesOn of ['newtab', 'muse'] as const) {
       ...(settlesOn === 'newtab' ? ['navigate:page-a:chrome://new-tab-page/'] : []), 'prepare', 'picker:picker']);
   });
 }
+
+function alreadyMuseFixture() {
+  const browser = fixture();
+  const { runtime, state, changeTargets, windowIds } = browser;
+  const open = runtime.sdk.openProfilePage;
+  windowIds.delete('picker');
+  runtime.sdk.openProfilePage = async (profileId) => {
+    const page = await open(profileId);
+    state.targets[1].url = 'https://muse.ai/';
+    changeTargets();
+    return page;
+  };
+  const session = new BrowserSession({
+    processControl: browser.control, bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+    async observeMuse() { return { login: 'logged-in', editorReady: true }; },
+    async alertOwner() { assert.fail('unexpected owner alert'); },
+  });
+  return { ...browser, session };
+}
+
+for (const stale of [false, true]) {
+  test(`already-Muse startup ${stale ? 'reacquires stale proof on the same generation' : 'reuses the exact inventory'}`, async () => {
+    const { control, session, state, runtime, calls, stages, changeTargets } = alreadyMuseFixture();
+    let targetReads = 0;
+    const verifyTargets = runtime.verifyTargets;
+    runtime.verifyTargets = async (targets) => {
+      if (stages.at(-1) === 'muse-target-check' || stages.at(-1) === 'muse-target-inventory-changed') targetReads++;
+      return verifyTargets(targets);
+    };
+    state.onStage = stage => {
+      if (stale && stage === 'muse-target-check') changeTargets();
+    };
+    await control.start();
+    assert.equal((await session.ensureReady('profile-a')).status, 'ready');
+    assert.deepEqual(stages.slice(stages.indexOf('muse-target-check'), stages.indexOf('muse-draft-check')), [
+      'muse-target-check', ...(stale ? ['muse-target-inventory-changed', 'muse-target-fresh'] : ['muse-target-reused']),
+    ]);
+    assert.equal(targetReads, stale ? 1 : 0);
+    assert.deepEqual(calls, ['launch', 'open:profile-a', 'prepare', 'picker:picker']);
+  });
+}
+
+const wrongMuseProofs: ReadonlyArray<{
+  name: string;
+  stage: WorkspaceStage;
+  change(browser: ReturnType<typeof alreadyMuseFixture>): void;
+}> = [
+  { name: 'target', stage: 'muse-target-target-changed', change({ state, windowIds }) {
+    state.targets[1].id = 'replacement';
+    windowIds.set('replacement', 2);
+  } },
+  { name: 'CDP window', stage: 'muse-target-window-changed', change({ windowIds }) { windowIds.set('work', 9); } },
+  { name: 'native window', stage: 'muse-target-window-changed', change({ state }) { state.windows[1] = '0x9'; } },
+  { name: 'page URL mismatch', stage: 'muse-target-url-unverified', change({ state }) { state.pageUrl = 'about:blank'; } },
+  { name: 'different Muse URL', stage: 'muse-target-url-unverified', change({ state }) {
+    state.targets[1].url = 'https://muse.ai/elsewhere';
+  } },
+  { name: 'control', stage: 'muse-target-control-lost', change({ state }) { state.connected = false; } },
+];
+for (const { name, stage: expected, change } of wrongMuseProofs) {
+  test(`already-Muse stale proof fails closed on wrong ${name}`, async () => {
+    const browser = alreadyMuseFixture();
+    const { control, state, session, calls, stages, changeTargets } = browser;
+    state.onStage = stage => {
+      if (stage !== 'muse-target-check') return;
+      change(browser);
+      changeTargets();
+    };
+    await control.start();
+    assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'open-uncertain' });
+    assert.ok(stages.includes(expected));
+    assert.ok(!stages.includes('muse-draft-check'));
+    assert.deepEqual(calls, ['launch', 'open:profile-a']);
+    await assert.rejects(() => control.close());
+  });
+}
+
+test('already-Muse proof checks the live CDP WindowID even without a target event', async () => {
+  const { control, session, state, windowIds, stages, calls } = alreadyMuseFixture();
+  state.onStage = stage => {
+    if (stage === 'muse-target-check') windowIds.set('work', 9);
+  };
+  await control.start();
+  assert.deepEqual(await session.ensureReady('profile-a'), { status: 'blocked', reason: 'open-uncertain' });
+  assert.equal(stages.at(-1), 'muse-target-window-changed');
+  assert.deepEqual(calls, ['launch', 'open:profile-a']);
+});
+
+for (const when of ['picker-authorization', 'picker-confirmation', 'focus', 'final-verification'] as const) {
+  test(`already-Muse startup does not publish readiness after same-origin URL drift at ${when}`, async () => {
+    const { control, state, runtime, changeTargets, calls } = alreadyMuseFixture();
+    function drift() {
+      const work = state.targets.find(({ id }) => id === 'work');
+      assert.ok(work);
+      work.url = 'https://muse.ai/other';
+      changeTargets();
+    }
+    if (when === 'picker-authorization') state.beforePickerClose = drift;
+    if (when === 'picker-confirmation') {
+      const closePicker = runtime.closePicker;
+      runtime.closePicker = async (id, proof) => { await closePicker(id, proof); drift(); };
+    }
+    if (when === 'focus') runtime.focusPage = async () => { calls.push('focus'); drift(); };
+    const session = new BrowserSession({
+      processControl: control, bindings: [{ profileId: 'profile-a', museAccountId: '101' }],
+      async observeMuse() {
+        if (when === 'final-verification') drift();
+        return { login: 'logged-in', editorReady: true };
+      },
+      async alertOwner() { assert.fail('unexpected owner alert'); },
+    });
+    await control.start();
+    assert.equal((await session.ensureReady('profile-a')).status, 'blocked');
+    assert.equal((await session.ensureReady('profile-a')).status, 'blocked');
+    assert.deepEqual(calls, ['launch', 'open:profile-a', 'prepare',
+      ...(when === 'picker-authorization' ? [] : ['picker:picker']), ...(when === 'focus' ? ['focus'] : [])]);
+  });
+}
+
+test('a completed inventory gap can resume pending preparation after the target deadline, without reopening',
+  { timeout: 10_000 }, async () => {
+    const { control, session, state, calls, stages, changeTargets } = alreadyMuseFixture();
+    state.onStage = stage => {
+      if (stage === 'muse-target-check') {
+        state.rawPickerInventoryKnown = false;
+        changeTargets();
+      }
+      if (stage === 'muse-target-deadline') state.rawPickerInventoryKnown = true;
+    };
+    await control.start();
+    assert.equal((await session.ensureReady('profile-a')).status, 'ready');
+    assert.deepEqual(stages.slice(stages.indexOf('muse-target-check'), stages.indexOf('muse-draft-check')), [
+      'muse-target-check', 'muse-target-inventory-changed', 'muse-target-no-inventory',
+      'muse-target-deadline', 'muse-target-fresh',
+    ]);
+    assert.deepEqual(calls, ['launch', 'open:profile-a', 'prepare', 'picker:picker']);
+  });
 
 test('staged picker close: leaves the picker when F01 or editor readiness is unverified', async () => {
   const { control, calls, stages, state } = fixture();

@@ -10,6 +10,8 @@ import { readGeneralText } from './telegram/general.ts';
 import { generalSender } from './telegram/delivery.ts';
 import { pollTelegram, type TelegramApi } from './telegram/polling.ts';
 
+type PreflightMode = boolean | 'check';
+
 export async function runApp(signal: AbortSignal, {
   readConfig = readTelegramConfig,
   transport = (token: string): TelegramApi => new Api(token),
@@ -17,7 +19,15 @@ export async function runApp(signal: AbortSignal, {
   workspace = createManagedChat,
   report = console.error,
   preflight = false,
+}: {
+  readConfig?: typeof readTelegramConfig;
+  transport?: (token: string) => TelegramApi;
+  openStore?: typeof openBridgeStore;
+  workspace?: typeof createManagedChat;
+  report?: (line: string) => void;
+  preflight?: PreflightMode;
 } = {}): Promise<number> {
+  const checkOnly = preflight === 'check';
   try {
     const config = readConfig();
     const api = transport(config.token);
@@ -25,30 +35,61 @@ export async function runApp(signal: AbortSignal, {
     if (bot.is_bot !== true || !Number.isSafeInteger(bot.id) || String(bot.id) !== config.binding.botId) {
       throw new Error('Bot mismatch');
     }
-    if (signal.aborted) return 0;
+    if (signal.aborted) {
+      if (checkOnly) report('BridgeMuse preflight: cancelled.');
+      return checkOnly ? 1 : 0;
+    }
     async function notify(text: string) {
       await api.sendMessage(config.ownerTelegramUserId, text);
     }
-    let preflighting = preflight;
+    let preflighting = Boolean(preflight);
     const muse = workspace(config.binding, async () => {
       if (!preflighting) await notify('BridgeMuse: silakan login manual di profil 01.');
     }, preflight ? stage => {
       if (preflighting) report(`BridgeMuse preflight: stage ${stage}.`);
-    } : undefined, reason => report(`BridgeMuse: Muse Send (${reason}).`));
-    try {
-      if (preflight) {
-        report('BridgeMuse preflight: bot verified; preparing workspace.');
-        try {
-          const status = await muse.prepare(true);
-          if (signal.aborted) return 0;
+    } : undefined, reason => report(`BridgeMuse: Muse Send (${reason}).`), checkOnly);
+    async function checkWorkspace() {
+      report('BridgeMuse preflight: bot verified; preparing workspace.');
+      try {
+        const status = await muse.prepare(true);
+        if (!signal.aborted) {
           report(`BridgeMuse preflight: UI ${status}.`);
-          if (status !== 'ready') return 1;
-        } catch (error) {
-          if (signal.aborted) return 0;
+          return status === 'ready';
+        }
+      } catch (error) {
+        if (!signal.aborted) {
           report(error instanceof WorkspaceBlocked ? `BridgeMuse preflight: blocked (${error.reason}).` :
             'BridgeMuse preflight: workspace unavailable.');
-          return 1;
         }
+      }
+      return false;
+    }
+    if (checkOnly) {
+      const ready = await checkWorkspace();
+      if (signal.aborted) report('BridgeMuse preflight: cancelled.');
+      let cleaned = false;
+      try {
+        if (!ready || !muse.closePreflight) throw new Error('Guarded close unavailable');
+        await muse.closePreflight();
+        cleaned = true;
+        report('BridgeMuse preflight cleanup: normal close verified.');
+      } catch {
+        report('BridgeMuse preflight cleanup: normal close held or unconfirmed.');
+      } finally {
+        try {
+          await muse.disconnect();
+        } catch {
+          cleaned = false;
+          report('BridgeMuse preflight cleanup: disconnect failed.');
+        }
+      }
+      return ready && cleaned && !signal.aborted ? 0 : 1;
+    }
+    try {
+      if (preflight) {
+        const ready = await checkWorkspace();
+        if (signal.aborted) return 0;
+        if (!ready) return 1;
         preflighting = false;
       }
       const path = fileURLToPath(new URL('../storage/private/bridge.sqlite', import.meta.url));
@@ -76,8 +117,12 @@ export async function runApp(signal: AbortSignal, {
     }
     return 0;
   } catch {
-    if (signal.aborted) return 0;
-    report('BridgeMuse: configuration or service unavailable.');
+    if (signal.aborted) {
+      if (checkOnly) report('BridgeMuse preflight: cancelled.');
+      return checkOnly ? 1 : 0;
+    }
+    report(checkOnly ? 'BridgeMuse preflight: configuration, bot identity or workspace unavailable.' :
+      'BridgeMuse: configuration or service unavailable.');
     return 1;
   }
 }
@@ -87,5 +132,6 @@ if (import.meta.main) {
   const stop = () => shutdown.abort();
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
-  process.exitCode = await runApp(shutdown.signal, { preflight: process.env.BRIDGEMUSE_PREFLIGHT === '1' });
+  const preflight = process.env.BRIDGEMUSE_PREFLIGHT;
+  process.exitCode = await runApp(shutdown.signal, { preflight: preflight === 'check' ? 'check' : preflight === '1' });
 }

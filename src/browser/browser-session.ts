@@ -21,6 +21,8 @@ const OWNER_ALERT_TIMEOUT_MS = 5_000;
 
 type ConnectedBrowser<Page> = Extract<BrowserObservation<Page>, { status: 'owned-connected' }>;
 type PendingPreparation<Page> = Extract<ProfileSurface<Page>, { status: 'preparation-pending' }>;
+type ReadyWorkspace<Page> = ExpectedProfile<Page> & { surface: Extract<ProfileSurface<Page>, { status: 'present' }> };
+type CapturePreflight<Page> = (recheck: () => Promise<ReadyResult<Page>>, isCurrent: () => boolean) => void;
 interface LoginWorkspace<Page> {
   processId: string;
   page: ProfilePage<Page>;
@@ -32,6 +34,7 @@ interface ExistingWorkspace<Page> {
   page?: ProfilePage<Page>;
   allowDraftSurface?: true;
   resume?: { workspace?: LoginWorkspace<Page>; readOnly?: { signal: AbortSignal } };
+  preflight?: ReadyWorkspace<Page>;
 }
 const UNAVAILABLE_CONTROL_REASONS = {
   'owned-disconnected': 'control-disconnected',
@@ -94,8 +97,8 @@ export class BrowserSession<Page> {
   }
 
   /** Callers must recheck readiness before browser effects. A ready result is not a lease. */
-  ensureReady(profileId: string): Promise<ReadyResult<Page>> {
-    return this.requestReadiness(profileId);
+  ensureReady(profileId: string, capturePreflight?: CapturePreflight<Page>): Promise<ReadyResult<Page>> {
+    return this.requestReadiness(profileId, undefined, capturePreflight);
   }
 
   ensureExistingReady(profileId: string): Promise<ReadyResult<Page>> {
@@ -112,20 +115,23 @@ export class BrowserSession<Page> {
     return this.requestReadiness(page.profileId, { page, allowDraftSurface: true });
   }
 
-  private requestReadiness(profileId: string, existingOnly?: ExistingWorkspace<Page>): Promise<ReadyResult<Page>> {
+  private requestReadiness(profileId: string, existingOnly?: ExistingWorkspace<Page>,
+    capturePreflight?: CapturePreflight<Page>): Promise<ReadyResult<Page>> {
     const epoch = this.loginEpochs.get(profileId);
     if (!epoch) return Promise.resolve({ status: 'blocked', reason: 'profile-unbound' });
     const resume = existingOnly?.resume;
     const isCurrentEpoch = () => this.loginEpochs.get(profileId) === epoch && !resume?.readOnly?.signal.aborted;
     if (epoch.mode === 'paused' && !resume) return Promise.resolve({ status: 'blocked', reason: 'manual-login-paused' });
     const existing = this.pending.get(profileId);
-    if (!existingOnly && existing) return existing;
+    if (!existingOnly && !capturePreflight && existing) return existing;
 
     // Serialize across profiles too: ownership, startup picker and relaunch are process-wide.
     const check = this.queue
-      .then(() => isCurrentEpoch()
-        ? this.prepareProfile(profileId, epoch, existingOnly)
-        : { status: 'blocked', reason: 'manual-login-paused' } satisfies BlockedProfile)
+      .then(() => {
+        if (!isCurrentEpoch()) return { status: 'blocked', reason: 'manual-login-paused' } satisfies BlockedProfile;
+        if (existingOnly?.preflight) return this.revalidatePreflight(existingOnly.preflight, epoch);
+        return this.prepareProfile(profileId, epoch, existingOnly, capturePreflight);
+      })
       .catch((): BlockedProfile => {
         this.invalidateCurrentCounts();
         return { status: 'blocked', reason: 'control-unavailable' };
@@ -162,12 +168,12 @@ export class BrowserSession<Page> {
   }
 
   private async prepareProfile(
-    profileId: string, epoch: LoginEpoch<Page>, existingOnly?: ExistingWorkspace<Page>,
+    profileId: string, epoch: LoginEpoch<Page>, existingOnly?: ExistingWorkspace<Page>, capturePreflight?: CapturePreflight<Page>,
   ): Promise<ProfileCheck<Page>> {
     let browser = await this.observeBrowser(profileId);
     if (this.loginEpochs.get(profileId) !== epoch) return { status: 'blocked', reason: 'manual-login-paused' };
     if (browser.status === 'owned-dead') {
-      if (existingOnly) return { status: 'blocked', reason: 'control-unavailable' };
+      if (existingOnly || this.options.allowRelaunch === false) return { status: 'blocked', reason: 'control-unavailable' };
       const recovery = await this.recoverBrowser(browser, profileId);
       if (recovery.status === 'blocked') return recovery;
       browser = recovery;
@@ -214,7 +220,7 @@ export class BrowserSession<Page> {
     if (workspace.status === 'blocked') return workspace;
     const { surface, processId, sdk } = workspace;
     if (surface.status === 'preparation-pending') {
-      return this.resumePreparation(surface, profileId, workspace, epoch);
+      return this.resumePreparation(surface, profileId, workspace, epoch, undefined, capturePreflight);
     }
     const canProbeLogout = surface.status === 'draft-unsafe' && !canCheckDraft;
     if ((surface.status !== 'present' && surface.status !== 'draft-unsafe') ||
@@ -222,7 +228,7 @@ export class BrowserSession<Page> {
         workspace.occupancy.startupPickerWindows !== 0) {
       return { status: 'blocked', reason: 'surface-unsafe' };
     }
-    const expected = { processId, sdk, surface };
+    const expected = { processId, sdk, surface: capturePreflight ? surface : { status: surface.status, page: surface.page } };
     if (!this.isCurrent(profileId, expected)) return { status: 'blocked', reason: 'control-unavailable' };
 
     // CDP WindowID can change without a target event while the previous inventory is being verified.
@@ -248,17 +254,20 @@ export class BrowserSession<Page> {
     if (!this.isCurrent(profileId, expected)) return { status: 'blocked', reason: 'control-unavailable' };
     if (!canProbeLogout) this.uncertainOpens.get(processId)?.delete(profileId);
     if (canProbeLogout && readiness.status === 'ready') return { status: 'blocked', reason: 'surface-unsafe' };
+    if (capturePreflight && readiness.status === 'ready' && surface.status === 'present') {
+      this.captureReadyProof(capturePreflight, { processId, sdk, surface }, epoch);
+    }
     return readiness.status === 'notify-owner' ? { ...readiness, workspace: { processId, page } } : readiness;
   }
 
   private async resumePreparation(
     pending: PendingPreparation<Page>, profileId: string, browser: ConnectedBrowser<Page>, epoch: LoginEpoch<Page>,
-    expectedPage?: ProfilePage<Page>,
+    expectedPage?: ProfilePage<Page>, capturePreflight?: CapturePreflight<Page>,
   ): Promise<ProfileCheck<Page>> {
-    const probe: { result?: ProfileCheck<Page> } = {};
+    const probe: { result?: ProfileCheck<Page>; url?: string } = {};
     const { processId, sdk } = browser;
     this.invalidateCurrentCounts();
-    const occupancy = await pending.resumePreparation(async (page) => {
+    const occupancy = await pending.resumePreparation(async (page, url) => {
       if (page.profileId !== profileId || !page.targetId ||
           (expectedPage && !this.hasSamePage(expectedPage, page)) ||
           (probe.result && (probe.result.status !== 'ready' || !this.hasSamePage(probe.result.page, page)))) {
@@ -266,6 +275,7 @@ export class BrowserSession<Page> {
         return false;
       }
       const readiness = await this.checkMuseReadiness(page, epoch);
+      if (capturePreflight) probe.url = url;
       probe.result = readiness.status === 'notify-owner' ? {
         ...readiness, workspace: { processId, page, preparationPending: true },
       } : readiness;
@@ -276,12 +286,68 @@ export class BrowserSession<Page> {
     if (!result || !occupancy || occupancy.startupPickerWindows !== 0) {
       return { status: 'blocked', reason: 'surface-unsafe' };
     }
-    if (!this.isCurrent(profileId, { processId, sdk, surface: { status: 'present', page: result.page } })) {
+    const surface = { status: 'present', page: result.page, url: probe.url } satisfies ReadyWorkspace<Page>['surface'];
+    if (!this.isCurrent(profileId, { processId, sdk, surface })) {
       return { status: 'blocked', reason: 'control-unavailable' };
     }
     this.recordOccupancy(occupancy);
     this.uncertainOpens.get(processId)?.delete(profileId);
+    if (capturePreflight) this.captureReadyProof(capturePreflight, { processId, sdk, surface }, epoch);
     return result;
+  }
+
+  private captureReadyProof(capture: CapturePreflight<Page>, expected: ReadyWorkspace<Page>, epoch: LoginEpoch<Page>): void {
+    const { profileId } = expected.surface.page;
+    const sameEpoch = () => this.loginEpochs.get(profileId) === epoch;
+    capture(() => sameEpoch() ? this.requestReadiness(profileId, { preflight: expected }) :
+      Promise.resolve({ status: 'blocked', reason: 'manual-login-paused' }),
+    () => sameEpoch() && this.isCurrent(profileId, expected));
+  }
+
+  private async revalidatePreflight(expected: ReadyWorkspace<Page>, epoch: LoginEpoch<Page>): Promise<ProfileCheck<Page>> {
+    const { page, url } = expected.surface;
+    const { profileId } = page;
+    let canRetry = true;
+    const observeExact = async (): Promise<'ready' | BlockReason> => {
+      for (;;) {
+        const observed = await this.observeBrowser(profileId);
+        if (this.loginEpochs.get(profileId) !== epoch) return 'manual-login-paused';
+        if (observed.status !== 'owned-connected') {
+          return observed.status === 'owned-dead' ? 'control-unavailable' : UNAVAILABLE_CONTROL_REASONS[observed.status];
+        }
+        if (!this.isSameControl(expected, observed)) return 'control-unavailable';
+        const surface = observed.surface;
+        if (surface.status === 'present') {
+          if (!this.hasSamePage(page, surface.page) || url !== surface.url || observed.occupancy.startupPickerWindows !== 0) {
+            return 'surface-unsafe';
+          }
+          if (this.isCurrent(profileId, expected)) return 'ready';
+        } else if (surface.status !== 'unsafe' || !surface.inventoryGap ||
+            !this.hasSamePage(page, surface.inventoryGap.page) || url !== surface.inventoryGap.url) {
+          return 'surface-unsafe';
+        }
+        if (!canRetry) return 'control-unavailable';
+        canRetry = false;
+      }
+    };
+
+    const initial = await observeExact();
+    if (initial !== 'ready') return { status: 'blocked', reason: initial };
+    if (await expected.sdk.authenticate() !== 'authenticated') {
+      return { status: 'notify-owner', alert: { profileId, reason: 'sdk-login-required' } };
+    }
+    if (!await expected.sdk.hasExactProfile(profileId)) return { status: 'blocked', reason: 'profile-unavailable' };
+
+    const current = await observeExact();
+    if (current !== 'ready') return { status: 'blocked', reason: current };
+    const readiness = await this.checkMuseReadiness(page, epoch);
+    if (this.isCurrent(profileId, expected)) return readiness;
+    if (readiness.status !== 'ready' || !canRetry) return { status: 'blocked', reason: 'control-unavailable' };
+    canRetry = false;
+    const refreshed = await observeExact();
+    if (refreshed !== 'ready') return { status: 'blocked', reason: refreshed };
+    const rechecked = await this.checkMuseReadiness(page, epoch);
+    return this.isCurrent(profileId, expected) ? rechecked : { status: 'blocked', reason: 'control-unavailable' };
   }
 
   private async observeBrowser(profileId: string): Promise<BrowserObservation<Page>> {
@@ -371,7 +437,7 @@ export class BrowserSession<Page> {
     return { status: 'blocked', reason: 'open-uncertain' };
   }
 
-  private isSameControl(previous: ConnectedBrowser<Page>, observed: BrowserObservation<Page>):
+  private isSameControl(previous: Pick<ConnectedBrowser<Page>, 'processId' | 'sdk'>, observed: BrowserObservation<Page>):
     observed is ConnectedBrowser<Page> {
     return observed.status === 'owned-connected' && observed.processId === previous.processId &&
       observed.sdk === previous.sdk;

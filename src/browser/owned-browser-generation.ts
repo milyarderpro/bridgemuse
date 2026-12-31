@@ -2,12 +2,18 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { LocalBrowserInventory } from './local-browser-inventory.ts';
 import type { WindowInventory, WindowTarget } from './local-browser-inventory.ts';
-import type { DraftSafety, LocalBrowserOptions, ManagedBrowser, WorkspaceStage } from './local-browser-platform.ts';
+import type { DraftSafety, LocalBrowserOptions, ManagedBrowser, MuseTargetProblem, WorkspaceStage } from './local-browser-platform.ts';
 import { classifyInitialProfileUrl, isMusePage, isSameProfilePageUrl } from './local-browser-platform.ts';
 import type { ExpectedProfile, Occupancy, ProfileControlSdk, ProfilePage, ProfileSurface } from './session-control.ts';
 
 const WORKSPACE_SETTLE_TIMEOUT_MS = 6_000;
 const WORKSPACE_POLL_MS = 100;
+
+async function readBeforeDeadline<Value>(read: Promise<Value>, deadline: number): Promise<Value | 'deadline'> {
+  const expired = Promise.withResolvers<'deadline'>();
+  const timer = setTimeout(() => expired.resolve('deadline'), Math.max(0, deadline - performance.now()));
+  return Promise.race([read, expired.promise]).finally(() => clearTimeout(timer));
+}
 
 export interface ProcessCloseProof {
   targets: readonly WindowTarget[];
@@ -26,6 +32,8 @@ interface WorkPage<Page> {
   xWindow: string;
   draftSafety?: DraftSafety;
   pendingPreparation?: 'prepare' | 'verify';
+  pendingTargetUrl?: string;
+  preparationUrl?: string;
   pickerCloseUnconfirmed?: boolean;
 }
 
@@ -93,9 +101,14 @@ export class OwnedBrowserGeneration<Page> {
   }
 
   async observe(profileId: string) {
+    const previous = this.snapshot;
     let snapshot = await this.refresh();
+    const record = this.pages.get(profileId);
+    if (!this.busy && record?.pendingTargetUrl && (!snapshot || !this.canResumePreparation(record, snapshot))) {
+      record.pendingTargetUrl = undefined;
+      record.pendingPreparation = undefined;
+    }
     if (!this.busy && snapshot) {
-      const record = this.pages.get(profileId);
       if (record && this.isCurrentMusePage(snapshot, record.page)) await record.draftSafety?.refresh?.();
       if (!this.isCurrentInventory(snapshot)) {
         this.snapshot = undefined;
@@ -103,7 +116,16 @@ export class OwnedBrowserGeneration<Page> {
       }
     }
     // During an open, inventory may contain an unacknowledged target. Do not expose it as owned.
-    const surface = !this.busy && snapshot ? this.surface(profileId, snapshot) : { status: 'unsafe' } satisfies ProfileSurface<Page>;
+    let surface: ProfileSurface<Page> = { status: 'unsafe' };
+    if (!this.busy && snapshot) surface = this.surface(profileId, snapshot);
+    else if (!this.busy && previous && record && !previous.picker &&
+        this.isCurrentMusePage(previous, record.page)) {
+      // This is only a hint to repeat inventory, never evidence that the surface is ready.
+      const lastSurface = this.surface(profileId, previous);
+      if (lastSurface.status === 'present' && lastSurface.url !== undefined) {
+        surface.inventoryGap = { page: record.page, url: lastSurface.url };
+      }
+    }
     return { surface, occupancy: this.inventory.occupancy(snapshot) };
   }
 
@@ -112,7 +134,8 @@ export class OwnedBrowserGeneration<Page> {
     if (this.busy || !snapshot || !this.isCurrentInventory(snapshot)) return false;
     const current = this.surface(profileId, snapshot);
     return expected.status === 'missing' ? current.status === 'missing' :
-      current.status === expected.status && current.page === expected.page && !snapshot.picker;
+      current.status === expected.status && current.page === expected.page && !snapshot.picker &&
+      (expected.status !== 'present' || expected.url === undefined || (current.status === 'present' && current.url === expected.url));
   }
 
   private surface(profileId: string, snapshot: WindowInventory): ProfileSurface<Page> {
@@ -138,7 +161,7 @@ export class OwnedBrowserGeneration<Page> {
       }
       return { status: 'unsafe' };
     }
-    return { status: 'present', page: record.page };
+    return { status: 'present', page: record.page, url: target.url };
   }
 
   private isCurrentInventory(snapshot: WindowInventory): boolean {
@@ -214,13 +237,93 @@ export class OwnedBrowserGeneration<Page> {
   }
 
   private async preparePage(record: WorkPage<Page>): Promise<void> {
-    const { page } = record;
-    await this.prepareInitialPage(record);
+    const alreadyMuse = await this.prepareInitialPage(record);
+    const deadline = performance.now() + WORKSPACE_SETTLE_TIMEOUT_MS;
     this.reportStage?.('muse-target-check');
-    const verified = await this.waitForWindowInventory(() => this.refresh(), (snapshot) =>
-      this.hasMusePage(snapshot, page));
-    if (!verified) throw new Error('Muse workspace is unverified');
-    await this.completePreparation(record, verified);
+    if (alreadyMuse) {
+      record.preparationUrl = alreadyMuse.url;
+      let problem = this.inspectMuseTarget(record, alreadyMuse.snapshot);
+      if (!problem && performance.now() < deadline) {
+        // WindowID can change without a target event. Recheck only the live work target for reuse.
+        const windowId = await readBeforeDeadline(this.browser.windowId(record.page.targetId).catch(() => undefined), deadline);
+        if (!this.isConnected()) problem = 'control-lost';
+        else if (windowId === 'deadline' || performance.now() >= deadline) {
+          this.reportStage?.('muse-target-deadline');
+          throw new Error('Muse workspace is unverified');
+        } else if (windowId !== record.windowId) problem = 'window-changed';
+        else problem = this.inspectMuseTarget(record, alreadyMuse.snapshot);
+
+        if (!problem && performance.now() < deadline) {
+          this.snapshot = alreadyMuse.snapshot;
+          this.reportStage?.('muse-target-reused');
+          await this.completePreparation(record, alreadyMuse.snapshot);
+          return;
+        }
+      }
+      if (problem) this.reportStage?.(`muse-target-${problem}`);
+      if (problem === 'control-lost' || problem === 'target-changed' || problem === 'window-changed') {
+        throw new Error('Muse workspace is unverified');
+      }
+    }
+    await this.prepareWithFreshMuseTarget(record, deadline, alreadyMuse?.url);
+  }
+
+  private inspectMuseTarget(record: WorkPage<Page>, snapshot: WindowInventory | undefined):
+    MuseTargetProblem | undefined {
+    const { page } = record;
+    if (!this.isConnected()) return 'control-lost';
+    if (this.pages.get(page.profileId) !== record || !this.browser.isLivePage(page)) return 'target-changed';
+    if (!snapshot) return 'no-inventory';
+    if (!this.isCurrentInventory(snapshot)) return 'inventory-changed';
+    const target = this.getPageTarget(snapshot, page.targetId);
+    if (!target) return 'target-changed';
+    if (snapshot.windowIds.get(page.targetId) !== record.windowId || !snapshot.windows.includes(record.xWindow)) {
+      return 'window-changed';
+    }
+    if (!this.hasKnownTargets(snapshot)) return 'target-changed';
+    if (!isMusePage(target.url) || target.url !== this.browser.pageUrl(page.page) ||
+        (record.preparationUrl !== undefined && target.url !== record.preparationUrl)) return 'url-unverified';
+  }
+
+  private async prepareWithFreshMuseTarget(record: WorkPage<Page>, deadline: number, expectedUrl?: string): Promise<void> {
+    let lastProblem: MuseTargetProblem | undefined;
+    this.snapshot = undefined;
+    while (this.isConnected() && performance.now() < deadline) {
+      // A single CDP inventory read can outlive the settle budget. Only a completed observation can arm a retry.
+      const snapshot = await readBeforeDeadline(this.inventory.read().catch(() => undefined), deadline);
+      if (snapshot === 'deadline') {
+        lastProblem = undefined;
+        break;
+      }
+      const problem = this.inspectMuseTarget(record, snapshot);
+      if (snapshot && !problem) {
+        if (performance.now() >= deadline) {
+          lastProblem = undefined;
+          break;
+        }
+        record.preparationUrl ??= this.getPageTarget(snapshot, record.page.targetId)?.url;
+        this.snapshot = snapshot;
+        this.reportStage?.('muse-target-fresh');
+        await this.completePreparation(record, snapshot);
+        return;
+      }
+      if (problem && problem !== lastProblem) this.reportStage?.(`muse-target-${problem}`);
+      lastProblem = problem;
+      const observationGap = problem === 'no-inventory' || problem === 'inventory-changed';
+      if (!observationGap && (problem !== 'url-unverified' || expectedUrl !== undefined)) {
+        throw new Error('Muse workspace is unverified');
+      }
+      await delay(Math.max(0, Math.min(WORKSPACE_POLL_MS, deadline - performance.now())));
+    }
+    if ((lastProblem === 'no-inventory' || lastProblem === 'inventory-changed') && expectedUrl &&
+        this.isConnected() && this.browser.isLivePage(record.page) && this.browser.pageUrl(record.page.page) === expectedUrl) {
+      // The open caller already makes one follow-up observation. Let it resume preparation only
+      // if it proves this same Muse URL, target and both window identities again.
+      record.pendingTargetUrl = expectedUrl;
+      record.pendingPreparation = 'prepare';
+    }
+    this.reportStage?.(this.isConnected() ? 'muse-target-deadline' : 'muse-target-control-lost');
+    throw new Error('Muse workspace is unverified');
   }
 
   private inspectInitialPage(record: WorkPage<Page>, snapshot: WindowInventory | undefined): InitialPageEvidence {
@@ -245,7 +348,7 @@ export class OwnedBrowserGeneration<Page> {
     return { stages: [...urls, 'initial-page-settling'], origin, needsNavigation: pageKind !== 'muse' };
   }
 
-  private async prepareInitialPage(record: WorkPage<Page>): Promise<void> {
+  private async prepareInitialPage(record: WorkPage<Page>): Promise<{ snapshot: WindowInventory; url: string } | undefined> {
     this.reportStage?.('initial-page-check');
     const deadline = performance.now() + WORKSPACE_SETTLE_TIMEOUT_MS;
     let previous: { snapshot: WindowInventory; origin: string } | undefined;
@@ -268,8 +371,9 @@ export class OwnedBrowserGeneration<Page> {
           if (evidence.needsNavigation) {
             this.reportStage?.('muse-navigation');
             await this.browser.navigate(record.page.page, evidence.origin);
+            return undefined;
           }
-          return;
+          return { snapshot, url: evidence.origin };
         }
         previous = { snapshot, origin: evidence.origin };
       } else {
@@ -283,18 +387,22 @@ export class OwnedBrowserGeneration<Page> {
   }
 
   private async resumePreparation(
-    record: WorkPage<Page>, verifyMuse: (page: ProfilePage<Page>) => Promise<boolean>,
+    record: WorkPage<Page>, verifyMuse: (page: ProfilePage<Page>, url?: string) => Promise<boolean>,
   ): Promise<Occupancy | undefined> {
     const { page } = record;
     if (this.busy || this.pages.get(page.profileId) !== record) return undefined;
     this.busy = true;
+    const recoveringTarget = record.pendingTargetUrl !== undefined;
+    let startedPreparation = false;
     try {
       let verified = await this.refresh();
       if (!verified || !this.canResumePreparation(record, verified)) throw new Error('Muse workspace is unverified');
       if (record.pendingPreparation !== 'verify') {
-        const museVerified = await verifyMuse(page);
+        const museVerified = await verifyMuse(page, this.getPageTarget(verified, page.targetId)?.url);
         if (!this.isCurrentMusePage(verified, page)) throw new Error('Muse workspace is no longer verified');
         if (!museVerified) return undefined;
+        if (recoveringTarget) this.reportStage?.('muse-target-fresh');
+        startedPreparation = true;
         await this.completePreparation(record, verified);
         if (record.pendingPreparation === 'prepare') return undefined;
         record.pendingPreparation = 'prepare';
@@ -316,22 +424,29 @@ export class OwnedBrowserGeneration<Page> {
           return undefined;
         }
       }
-      if (!await verifyMuse(page) || !record.draftSafety?.isSafe() || !this.isCurrentMusePage(verified, page)) {
+      if (!await verifyMuse(page, this.getPageTarget(verified, page.targetId)?.url) ||
+          !record.draftSafety?.isSafe() || !this.isCurrentMusePage(verified, page)) {
         record.draftSafety = undefined;
         return undefined;
       }
       record.pendingPreparation = undefined;
+      record.pendingTargetUrl = undefined;
+      record.preparationUrl = undefined;
       record.pickerCloseUnconfirmed = false;
       this.uncertainOpens.delete(page.profileId);
       return this.inventory.occupancy(verified);
     } finally {
+      if (recoveringTarget && !startedPreparation) {
+        record.pendingTargetUrl = undefined;
+        record.pendingPreparation = undefined;
+      }
       this.busy = false;
     }
   }
 
   private canResumePreparation(record: WorkPage<Page>, snapshot: WindowInventory): boolean {
     const canRetry = record.pickerCloseUnconfirmed ? this.hasOnlyWorkWindow(snapshot, record) : !!record.pendingPreparation;
-    return canRetry && this.isCurrentMusePage(snapshot, record.page);
+    return canRetry && !this.inspectMuseTarget(record, snapshot);
   }
 
   private isCurrentMusePage(snapshot: WindowInventory, page: ProfilePage<Page>): boolean {
@@ -342,7 +457,11 @@ export class OwnedBrowserGeneration<Page> {
     const { page } = record;
     let verified = initial;
     const stillCurrent = () => this.isCurrentMusePage(verified, page);
-    if (!stillCurrent()) throw new Error('Muse workspace is unverified');
+    const problem = this.inspectMuseTarget(record, verified);
+    if (problem) {
+      this.reportStage?.(`muse-target-${problem}`);
+      throw new Error('Muse workspace is unverified');
+    }
     this.reportStage?.('muse-draft-check');
     record.draftSafety = await this.prepareMuse(page, stillCurrent);
     if (!stillCurrent()) throw new Error('Muse workspace is no longer verified');
@@ -360,7 +479,9 @@ export class OwnedBrowserGeneration<Page> {
 
   private hasMusePage(inventory: WindowInventory, page: ProfilePage<Page>): boolean {
     const target = this.getPageTarget(inventory, page.targetId);
-    return !!target && isMusePage(target.url) && target.url === this.browser.pageUrl(page.page);
+    const pinned = this.pages.get(page.profileId)?.preparationUrl;
+    return !!target && isMusePage(target.url) && target.url === this.browser.pageUrl(page.page) &&
+      (pinned === undefined || target.url === pinned);
   }
 
   private getPageTarget(inventory: WindowInventory | undefined, targetId: string) {
@@ -402,13 +523,14 @@ export class OwnedBrowserGeneration<Page> {
     return current;
   }
 
-  async close(): Promise<void> {
+  async close(verifyWorkspace?: (page: ProfilePage<Page>) => Promise<boolean>): Promise<void> {
     if (!this.browser.guardedClose) throw new Error('Process-wide close is not enabled');
     if (this.busy || this.uncertainOpens.size) throw new Error('Browser has unresolved operations');
     this.busy = true;
     try {
       const snapshot = await this.refresh();
       if (!snapshot || !this.canClose(snapshot)) throw new Error('Browser close cannot be proven safe');
+      let workspaceVerified = !verifyWorkspace;
       await this.browser.guardedClose({
         targets: snapshot.targets,
         refreshDraft: async () => {
@@ -416,10 +538,16 @@ export class OwnedBrowserGeneration<Page> {
             if (!this.getPageTarget(snapshot, page.targetId)) continue;
             if (!this.isCurrentMusePage(snapshot, page)) throw new Error('Muse workspace changed before draft check');
             await draftSafety?.refresh?.();
+            if (verifyWorkspace) {
+              if (!this.isCurrentMusePage(snapshot, page) || !await verifyWorkspace(page)) {
+                throw new Error('Browser close workspace is unverified');
+              }
+              workspaceVerified = true;
+            }
           }
         },
         authorize: () => {
-          if (!this.canClose(snapshot)) return false;
+          if (!workspaceVerified || !this.canClose(snapshot)) return false;
           this.stopping = true;
           return true;
         },

@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { BrowserSession } from '../browser/browser-session.ts';
+import type { WorkspaceStage } from '../browser/local-browser-platform.ts';
 import type { BlockReason, ProfilePage } from '../browser/session-control.ts';
 import type { AgentProfile } from '../config/account-access.ts';
 import type { MuseEvaluationPage } from './muse-session.ts';
@@ -290,22 +291,39 @@ function waitForChatMutation(): Promise<void> {
 
 type Session = Pick<BrowserSession<ChatPage>, 'hasBinding' | 'captureManualLoginGuard' | 'ensureReady' |
   'recheckReadyPage' | 'recheckDraftPage'>;
-type ChatPreflight = { status: Exclude<UiStatus, 'ready'> } | { status: 'ready'; prepare(): Promise<MainChat> };
+type PreflightTarget = { recheck: () => ReturnType<Session['recheckReadyPage']>; isCurrent: () => boolean };
+type ChatPreflight = { status: Exclude<UiStatus, 'ready'> } | {
+  status: 'ready'; prepare(): Promise<MainChat>; verifyClose(page: ProfilePage<ChatPage>): Promise<boolean>;
+};
 
 export function prepareMainChat(session: Session, profile: AgentProfile, preflight?: false, reportSendProblem?: ReportSendProblem): Promise<MainChat>;
-export function prepareMainChat(session: Session, profile: AgentProfile, preflight: true, reportSendProblem?: ReportSendProblem): Promise<ChatPreflight>;
+export function prepareMainChat(session: Session, profile: AgentProfile, preflight: true, reportSendProblem?: ReportSendProblem,
+  reportStage?: (stage: WorkspaceStage) => void): Promise<ChatPreflight>;
 export async function prepareMainChat(session: Session, profile: AgentProfile, preflight = false,
-  reportSendProblem?: ReportSendProblem): Promise<MainChat | ChatPreflight> {
+  reportSendProblem?: ReportSendProblem, reportStage?: (stage: WorkspaceStage) => void): Promise<MainChat | ChatPreflight> {
   const { profileId, museAccountId } = profile;
   if (!session.hasBinding(profileId, museAccountId)) throw new Error('Profile mismatch');
   const active = session.captureManualLoginGuard(profileId);
-  const ready = await session.ensureReady(profileId);
-  if (ready.status === 'blocked') throw new WorkspaceBlocked(ready.reason, 'Muse unavailable');
-  if (ready.page.profileId !== profileId || !active()) throw new WorkspaceBlocked('control-unavailable', 'Muse unavailable');
+  let target: PreflightTarget | undefined;
+  if (preflight) reportStage?.('preflight-browser-readiness');
+  const ready = await session.ensureReady(profileId, preflight ? (recheck, isCurrent) => { target = { recheck, isCurrent }; } : undefined);
+  if (ready.status === 'blocked') {
+    reportStage?.(`preflight-browser-${ready.reason}`);
+    throw new WorkspaceBlocked(ready.reason, 'Muse unavailable');
+  }
+  if (ready.page.profileId !== profileId || !active()) {
+    reportStage?.('preflight-browser-control-unavailable');
+    throw new WorkspaceBlocked('control-unavailable', 'Muse unavailable');
+  }
   const chat = bindMainChat(session, ready.page, active, reportSendProblem);
   if (!preflight) return chat.prepare();
-  const status = await chat.preflight();
-  return status === 'ready' ? { status, prepare: chat.prepare } : { status };
+  reportStage?.('preflight-browser-ready');
+  const status = await chat.preflight(target, reportStage);
+  return status === 'ready' ? { status, prepare: chat.prepare, async verifyClose(page) {
+    // The close controller holds its own exact target proof while this read-only DOM check runs.
+    return page === ready.page && active() &&
+      await page.page.evaluate(inspectMainChat, { kind: 'preflight' }) === 'ready' && active();
+  } } : { status };
 }
 
 export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'recheckDraftPage'>,
@@ -315,20 +333,28 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
   const current = () => active() && !!targetId && workspace.targetId === targetId &&
     workspace.page === page && workspace.profileId === profileId;
 
-  async function recheckTarget(hasInsertedDraft = false) {
-    const checked = await (hasInsertedDraft ? session.recheckDraftPage(workspace) : session.recheckReadyPage(workspace));
+  async function recheckTarget(hasInsertedDraft = false, preflightTarget?: PreflightTarget) {
+    const checked = await (preflightTarget ? preflightTarget.recheck() :
+      hasInsertedDraft ? session.recheckDraftPage(workspace) : session.recheckReadyPage(workspace));
     if (checked.status === 'blocked') throw new WorkspaceBlocked(checked.reason, 'Workspace changed');
     if (checked.page.page !== page || checked.page.targetId !== targetId || checked.page.profileId !== profileId || !current()) {
       throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
     }
   }
 
-  async function preflight(): Promise<UiStatus> {
-    await recheckTarget();
-    const status = await page.evaluate(inspectMainChat, { kind: 'preflight' });
-    if (!current()) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
-    if (!UI_STATUSES.includes(status)) throw new Error('Preflight status unavailable');
-    return status;
+  async function preflight(target?: PreflightTarget, reportStage?: (stage: WorkspaceStage) => void): Promise<UiStatus> {
+    reportStage?.('preflight-dom-target-check');
+    try {
+      await recheckTarget(false, target);
+      reportStage?.('preflight-dom-target-verified');
+      const status = await page.evaluate(inspectMainChat, { kind: 'preflight' });
+      if (!current() || (target && !target.isCurrent())) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
+      if (!UI_STATUSES.includes(status)) throw new Error('Preflight status unavailable');
+      return status;
+    } catch (error) {
+      reportStage?.(error instanceof WorkspaceBlocked ? `preflight-dom-target-${error.reason}` : 'preflight-dom-probe-unavailable');
+      throw error;
+    }
   }
 
   async function readSnapshot(operation: ReadOperation): Promise<ChatSnapshot> {

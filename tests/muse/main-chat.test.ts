@@ -7,6 +7,9 @@ import { runInNewContext } from 'node:vm';
 import { AbortController } from 'abort-controller';
 import { runApp } from '../../src/app.ts';
 import { BrowserSession } from '../../src/browser/browser-session.ts';
+import { LocalBrowserControl, type WindowTarget } from '../../src/browser/local-browser-control.ts';
+import { closeVerifiedBrowser } from '../../src/browser/linux-browser-control.ts';
+import type { CloseCapableBrowser } from '../../src/browser/owned-browser-generation.ts';
 import type { OwnerAlert } from '../../src/browser/session-control.ts';
 import { parseTelegramConfig } from '../../src/config/telegram.ts';
 import { openBridgeStore } from '../../src/database/bridge-store.ts';
@@ -111,7 +114,10 @@ function composer(marked = false, rows: object[] = [], columns: MessageElement[]
   const editors = [editor];
   const location = { origin: 'https://muse.ai', pathname: '/', search: '', hash: '' };
   const document = {
-    querySelector(selector: string) { return state.busy && selector.includes('Stop task') ? {} : null; },
+    querySelector(selector: string) {
+      return (state.busy && selector.includes('Stop task')) ||
+        (state.hasAttachment && selector.includes('Remove attachment')) ? {} : null;
+    },
     querySelectorAll(selector: string) {
       if (selector === 'textarea') return editors;
       if (selector.startsWith('div[data-hatch-composer-chrome]')) return root ? [root] : [];
@@ -124,7 +130,7 @@ function composer(marked = false, rows: object[] = [], columns: MessageElement[]
       return [];
     },
   };
-  const state = { busy: false, timeOrigin: 1000 };
+  const state = { busy: false, hasAttachment: false, timeOrigin: 1000 };
   const scope = { location, document, performance: { get timeOrigin() { return state.timeOrigin; } } };
   Object.assign(scope, { top: scope });
   let draft: unknown;
@@ -216,6 +222,167 @@ test('same-document logout with retained composer vetoes reading, insertion and 
     }
   }
 });
+
+for (const mode of ['ready', 'draft-at-close', 'ui-failed', 'dead-at-start', 'bot-mismatch',
+  'busy', 'attachment', 'busy-at-close', 'attachment-at-close', 'transient-inventory',
+  'foreign', 'changed-target', 'changed-url', 'lost-control', 'logout', 'unsafe-draft'] as const) {
+  test(`app check-only uses guarded disposable workspace cleanup: ${mode}`, async () => {
+    const { inspect, editor, effects, state } = composer(false, restoredRows());
+    state.busy = mode === 'busy';
+    state.hasAttachment = mode === 'attachment';
+    const calls: string[] = [];
+    const reports: string[] = [];
+    const config = parseTelegramConfig(JSON.stringify({ token: '123:synthetic_secret', botId: '123',
+      ownerTelegramUserId: '456', museAccountId: 'sample' }), 'sample-profile');
+    const page: ChatPage = {
+      async evaluate(probe: unknown, operation?: unknown) {
+        assert.equal(probe, inspectMainChat);
+        assert.deepEqual(operation, { kind: 'preflight' });
+        calls.push('ui');
+        return mode === 'ui-failed' ? 'send-missing' : inspect({ kind: 'preflight' });
+      },
+      async evaluateHandle() { assert.fail('check-only must not insert a prompt'); },
+    };
+    const targets: WindowTarget[] = [];
+    let changed = () => {};
+    let exited = false;
+    let draftSafe = true;
+    let launched = false;
+    let sdkChecks = 0;
+    let recheckObservations = 0;
+    let recheckLoginProbes = 0;
+    const runtime: CloseCapableBrowser<ChatPage> = {
+      sdk: {
+        async authenticate() {
+          sdkChecks++;
+          return 'authenticated';
+        },
+        async hasExactProfile(id) { return id === config.binding.profileId; },
+        async openProfilePage(profileId) {
+          calls.push('open');
+          targets.push({ id: 'work', url: 'https://muse.ai/', kind: 'page' });
+          changed();
+          return { profileId, page, targetId: 'work' };
+        },
+      },
+      ownership: () => exited || (launched && mode === 'dead-at-start') ? 'dead' : 'owned',
+      isConnected: () => !exited && !(recheckObservations > 0 && mode === 'lost-control'),
+      isLivePage: (work) => work.page === page && targets.some(({ id }) => id === work.targetId),
+      pageUrl: () => targets[0]?.url ?? '',
+      targets: () => [...targets], windows: () => targets.length ? ['0x1'] : [],
+      async windowId() { return 1; },
+      async verifyTargets() { return mode !== 'transient-inventory' || recheckObservations !== 1; },
+      onTargetChange(listener) { changed = listener; },
+      async closePicker() { assert.fail('no picker'); },
+      async navigate() { assert.fail('already on Muse'); },
+      async closeNormally() { assert.fail('unguarded close'); },
+      async guardedClose(proof) {
+        calls.push('guard');
+        await closeVerifiedBrowser(true, proof, async () => {
+          if (mode === 'draft-at-close') editor.draft = 'synthetic draft';
+          if (mode === 'busy-at-close') state.busy = true;
+          if (mode === 'attachment-at-close') state.hasAttachment = true;
+          return targets.map(({ id, url }) => ({ targetId: id, url, type: 'page' }));
+        }, async () => {
+            calls.push('close');
+            targets.length = 0;
+            exited = true;
+          });
+      },
+      async waitForNormalClose() { assert.ok(exited); calls.push('normal exit'); },
+      async disconnect() { calls.push('disconnect'); },
+    };
+    const control = new LocalBrowserControl({
+      profileIds: [config.binding.profileId],
+      platform: {
+        directoryStatus: () => 'free',
+        async launch() { calls.push('launch'); return runtime; },
+      },
+      async prepareMuse() {
+        return { isSafe: () => draftSafe, async refresh() { draftSafe = !editor.value; } };
+      },
+    });
+    const result = await runApp(new AbortController().signal, {
+      preflight: 'check', readConfig: () => config, report: line => reports.push(line),
+      openStore: () => { calls.push('store'); return assert.fail('check-only must not open SQLite'); },
+      workspace(binding, alertOwner, reportStage, reportSendProblem, checkOnly) {
+        assert.equal(checkOnly, true);
+        assert.deepEqual(binding, config.binding);
+        return bindManagedChat(binding, {
+          start: async () => { await control.start(); launched = true; },
+          close: guard => control.close(guard), waitForNormalClose: () => control.waitForNormalClose(),
+          disconnect: () => control.disconnect(),
+          async observe(location, profileId) {
+            if (sdkChecks === 2 && calls.indexOf('ui') === -1) {
+              recheckObservations++;
+              if (mode === 'foreign') return { status: 'foreign' };
+              if (mode === 'changed-target') targets[0].id = 'other';
+              if (mode === 'changed-url') targets[0].url = 'https://muse.ai/?aymh_complete=1';
+              if (mode === 'unsafe-draft') editor.draft = 'synthetic draft';
+            }
+            return control.observe(location, profileId);
+          },
+          isCurrent: control.isCurrent.bind(control),
+          relaunchIfStillDead: control.relaunchIfStillDead.bind(control),
+        }, async () => {
+          await alertOwner(); // Even an attempted preflight notice must not reach Telegram.
+          if (sdkChecks === 2) {
+            recheckLoginProbes++;
+            if (mode === 'logout') return { login: 'logged-out' };
+          }
+          return { login: 'logged-in', editorReady: true };
+        }, alertOwner, reportSendProblem, checkOnly, reportStage);
+      },
+      transport: () => ({
+        async getMe() { calls.push('identity'); return { id: mode === 'bot-mismatch' ? 999 : 123, is_bot: true }; },
+        async getUpdates() { calls.push('poll'); return assert.fail('unexpected polling'); },
+        async sendMessage() { calls.push('send'); return assert.fail('unexpected Telegram send'); },
+        async sendChatAction() { calls.push('typing'); return assert.fail('unexpected Telegram typing'); },
+      }),
+    });
+    assert.equal(result, mode === 'ready' || mode === 'transient-inventory' ? 0 : 1);
+    assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
+    if (mode === 'bot-mismatch') {
+      assert.deepEqual(calls, ['identity']);
+      assert.deepEqual(reports, ['BridgeMuse preflight: configuration, bot identity or workspace unavailable.']);
+    } else if (mode === 'dead-at-start') {
+      assert.deepEqual(calls, ['identity', 'launch', 'disconnect']);
+      assert.ok(reports.includes('BridgeMuse preflight: stage preflight-browser-control-unavailable.'));
+      assert.ok(!reports.includes('BridgeMuse preflight: stage preflight-dom-target-check.'));
+      assert.ok(reports.includes('BridgeMuse preflight: blocked (control-unavailable).'));
+      assert.equal(reports.at(-1), 'BridgeMuse preflight cleanup: normal close held or unconfirmed.');
+    } else if (mode === 'draft-at-close' || mode === 'busy-at-close' || mode === 'attachment-at-close') {
+      assert.deepEqual(calls, ['identity', 'launch', 'open', 'ui', 'guard', 'ui', 'disconnect']);
+      assert.equal(editor.value, mode === 'draft-at-close' ? 'synthetic draft' : '');
+      assert.equal(targets.length, 1);
+      assert.equal(reports.at(-1), 'BridgeMuse preflight cleanup: normal close held or unconfirmed.');
+    } else if (mode === 'ready' || mode === 'transient-inventory') {
+      assert.deepEqual(calls, ['identity', 'launch', 'open', 'ui', 'guard', 'ui', 'close', 'normal exit', 'disconnect']);
+      assert.equal(sdkChecks, 2);
+      assert.equal(recheckObservations, mode === 'transient-inventory' ? 2 : 1);
+      assert.equal(recheckLoginProbes, 1);
+      assert.ok(reports.includes('BridgeMuse preflight: stage preflight-dom-target-verified.'));
+      assert.equal(reports.at(-2), 'BridgeMuse preflight: UI ready.');
+      assert.equal(reports.at(-1), 'BridgeMuse preflight cleanup: normal close verified.');
+    } else if (mode === 'foreign' || mode === 'changed-target' || mode === 'changed-url' || mode === 'lost-control' ||
+        mode === 'logout' || mode === 'unsafe-draft') {
+      assert.deepEqual(calls, ['identity', 'launch', 'open', 'disconnect']);
+      assert.equal(sdkChecks, 2);
+      assert.equal(recheckObservations, 1);
+      assert.equal(recheckLoginProbes, mode === 'logout' ? 1 : 0);
+      const reason = mode === 'foreign' ? 'foreign-process' : mode === 'lost-control' ? 'control-disconnected' :
+        mode === 'logout' ? 'muse-login-required' : 'surface-unsafe';
+      assert.ok(reports.includes('BridgeMuse preflight: stage preflight-browser-ready.'));
+      assert.ok(reports.includes(`BridgeMuse preflight: stage preflight-dom-target-${reason}.`));
+    } else {
+      assert.deepEqual(calls, ['identity', 'launch', 'open', 'ui', 'disconnect']);
+      assert.equal(targets.length, 1);
+      const status = mode === 'busy' ? 'busy' : mode === 'attachment' ? 'page-obstructed' : 'send-missing';
+      assert.equal(reports.at(-2), `BridgeMuse preflight: UI ${status}.`);
+      assert.equal(reports.at(-1), 'BridgeMuse preflight cleanup: normal close held or unconfirmed.');
+    }
+  });
+}
 
 test('managed preparation rechecks the same target and runs only the read-only preflight operation', async () => {
   const { execute, buttons, effects, Control } = composer(true);

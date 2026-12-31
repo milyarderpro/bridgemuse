@@ -1,5 +1,6 @@
 import type { InventorySource, WindowTarget } from './local-browser-inventory.ts';
 import type { BrowserProcessControl, ProfilePage, ProfileSdk } from './session-control.ts';
+import type { BlockReason } from './session-control.ts';
 
 export const LOCAL_BROWSER_LOCATION = Object.freeze({
   display: ':90',
@@ -73,6 +74,9 @@ export interface LocalBrowserOptions<Page> {
   prepareMuse(page: ProfilePage<Page>, stillCurrent: () => boolean): Promise<DraftSafety | undefined>;
 }
 
+export type MuseTargetProblem = 'control-lost' | 'no-inventory' | 'inventory-changed' |
+  'target-changed' | 'window-changed' | 'url-unverified';
+
 export type WorkspaceStage = 'startup-launch' | 'startup-child-identity' | 'startup-stderr-endpoint' |
   'startup-singleton-lock' | 'startup-puppeteer-connect' | 'startup-cdp-session' | 'startup-sdk-client' |
   'startup-sdk-auth' | 'startup-sdk-login-required' | 'startup-inventory' | 'startup-inventory-verified' |
@@ -83,4 +87,8 @@ export type WorkspaceStage = 'startup-launch' | 'startup-child-identity' | 'star
   'initial-page-url-unallowed' | 'initial-page-settling' | 'initial-page-verified' |
   `initial-page-target-url-${InitialUrlKind}` | `initial-page-page-url-${InitialUrlKind}` |
   'muse-navigation' | 'muse-target-check' | 'muse-draft-check' | 'picker-close-proof' |
+  `muse-target-${MuseTargetProblem}` | 'muse-target-deadline' | 'muse-target-reused' | 'muse-target-fresh' |
+  'preflight-browser-readiness' | 'preflight-browser-ready' | 'preflight-dom-target-check' | 'preflight-dom-target-verified' |
+  'preflight-dom-probe-unavailable' |
+  `preflight-browser-${BlockReason}` | `preflight-dom-target-${BlockReason}` |
   'picker-close-attempted' | 'picker-close-confirmation' | 'workspace-final-check';

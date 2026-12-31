@@ -17,14 +17,14 @@ export interface ProfileControlSdk<Page> extends Omit<ProfileSdk<Page>, 'openPro
 
 export type ProfileSurface<Page> =
   | { status: 'missing' }
-  | { status: 'unsafe' }
+  | { status: 'unsafe'; inventoryGap?: { page: ProfilePage<Page>; url: string } }
   | { status: 'draft-unsafe'; page: ProfilePage<Page> }
   | {
       status: 'preparation-pending';
       /** Use a read-only F01/editor probe; publish only after the final probe and current draft-safety proof. */
-      resumePreparation(verifyMuse: (page: ProfilePage<Page>) => Promise<boolean>): Promise<Occupancy | undefined>;
+      resumePreparation(verifyMuse: (page: ProfilePage<Page>, url?: string) => Promise<boolean>): Promise<Occupancy | undefined>;
     }
-  | { status: 'present'; page: ProfilePage<Page> };
+  | { status: 'present'; page: ProfilePage<Page>; url?: string };
 
 export interface Occupancy {
   // Current work windows/pages exclude the startup picker. Null means control is unproven.
@@ -94,6 +94,7 @@ export interface OwnerAlert {
 export interface BrowserSessionOptions<Page> {
   bindings: ReadonlyArray<{ profileId: string; museAccountId: string }>;
   processControl: BrowserProcessControl<Page>;
+  allowRelaunch?: boolean;
   /** Observe without navigating. A logout-only probe must not inspect the editor. */
   observeMuse(page: ProfilePage<Page>, mode?: MuseObservationMode): Promise<MuseReadiness>;
   /** Delivery may continue after the caller stops waiting for it. */

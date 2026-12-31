@@ -1,7 +1,7 @@
 import type { AccountBinding } from '../config/account-bindings.ts';
 import { PROVISIONED_PROFILE_LABEL } from '../config/browser-profile-bindings.ts';
 import { BrowserSession } from '../browser/browser-session.ts';
-import type { BlockReason, BrowserProcessControl, BrowserSessionOptions } from '../browser/session-control.ts';
+import type { BlockReason, BrowserProcessControl, BrowserSessionOptions, ProfilePage } from '../browser/session-control.ts';
 import { createLinuxBrowserControl } from '../browser/linux-browser-control.ts';
 import type { WorkspaceStage } from '../browser/local-browser-platform.ts';
 import type { Principal } from '../database/conversation-routes.ts';
@@ -22,34 +22,46 @@ export interface ManagedChat {
 interface PreflightWorkspace extends ManagedChat {
   prepare(): Promise<MainChat>;
   prepare(preflight: true): Promise<UiStatus>;
+  closePreflight?(): Promise<void>;
 }
 
 export function createManagedChat(binding: Readonly<AccountBinding>, alertOwner: () => Promise<void>,
-  reportStage?: (stage: WorkspaceStage) => void, reportSendProblem?: (reason: SendProblem) => void): PreflightWorkspace {
+  reportStage?: (stage: WorkspaceStage) => void, reportSendProblem?: (reason: SendProblem) => void,
+  checkOnly = false): PreflightWorkspace {
   const { profileId } = binding;
   const control = createLinuxBrowserControl({
     profileIds: [profileId], profileNames: new Map([[profileId, PROVISIONED_PROFILE_LABEL]]), reportStage,
+    allowProcessClose: checkOnly,
   });
-  return bindManagedChat(binding, control, observeMuse, alertOwner, reportSendProblem);
+  return bindManagedChat(binding, control, observeMuse, alertOwner, reportSendProblem, checkOnly, reportStage);
 }
 
 export function bindManagedChat(binding: Readonly<AccountBinding>, control: BrowserProcessControl<ChatPage> & {
   start(): Promise<void>;
   disconnect(): Promise<void>;
+  close?(verifyWorkspace: (page: ProfilePage<ChatPage>) => Promise<boolean>): Promise<void>;
+  waitForNormalClose?(): Promise<void>;
 }, observeMuse: BrowserSessionOptions<ChatPage>['observeMuse'], alertOwner: () => Promise<void>,
-  reportSendProblem?: (reason: SendProblem) => void): PreflightWorkspace {
+  reportSendProblem?: (reason: SendProblem) => void, checkOnly = false,
+  reportStage?: (stage: WorkspaceStage) => void): PreflightWorkspace {
   const { profileId } = binding;
-  const session = new BrowserSession<ChatPage>({ bindings: [binding], processControl: control, observeMuse, alertOwner });
+  const session = new BrowserSession<ChatPage>({ bindings: [binding], processControl: control, observeMuse, alertOwner,
+    allowRelaunch: !checkOnly });
   let startup: Promise<void> | undefined;
   let prepareCheckedPage: (() => Promise<MainChat>) | undefined;
+  let verifyClose: ((page: ProfilePage<ChatPage>) => Promise<boolean>) | undefined;
   function prepare(): Promise<MainChat>;
   function prepare(preflight: true): Promise<UiStatus>;
   async function prepare(preflight = false): Promise<MainChat | UiStatus> {
     startup ??= control.start();
     await startup;
     if (!preflight) return prepareCheckedPage ? prepareCheckedPage() : prepareMainChat(session, binding, false, reportSendProblem);
-    const checked = await prepareMainChat(session, binding, true, reportSendProblem);
-    if (checked.status === 'ready') prepareCheckedPage = checked.prepare;
+    verifyClose = undefined;
+    const checked = await prepareMainChat(session, binding, true, reportSendProblem, reportStage);
+    if (checked.status === 'ready') {
+      prepareCheckedPage = checked.prepare;
+      if (checkOnly) verifyClose = checked.verifyClose;
+    }
     return checked.status;
   }
   async function recover(store: RecoveryStore, principal: Principal, taskId: string): Promise<ChatObserver> {
@@ -82,5 +94,11 @@ export function bindManagedChat(binding: Readonly<AccountBinding>, control: Brow
     prepareCheckedPage = bindMainChat(session, resumed.page, session.captureManualLoginGuard(profileId), reportSendProblem).prepare;
     return 'ready';
   }
-  return { prepare, recover, recheckManualLogin, disconnect: () => control.disconnect() };
+  return { prepare, recover, recheckManualLogin, disconnect: () => control.disconnect(),
+    closePreflight: checkOnly ? async () => {
+      if (!verifyClose || !control.close || !control.waitForNormalClose) throw new Error('Guarded close unavailable');
+      await control.close(verifyClose);
+      await control.waitForNormalClose();
+    } : undefined,
+  };
 }

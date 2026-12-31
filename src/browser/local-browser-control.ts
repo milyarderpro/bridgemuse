@@ -1,7 +1,7 @@
 import { LOCAL_BROWSER_LOCATION } from './local-browser-platform.ts';
 import type { LocalBrowserLocation, LocalBrowserOptions } from './local-browser-platform.ts';
 import { OwnedBrowserGeneration } from './owned-browser-generation.ts';
-import type { BrowserObservation, BrowserProcessControl, ExpectedProfile } from './session-control.ts';
+import type { BrowserObservation, BrowserProcessControl, ExpectedProfile, ProfilePage } from './session-control.ts';
 
 export type { LocalBrowserPlatform, ManagedBrowser } from './local-browser-platform.ts';
 export type { WindowTarget } from './local-browser-inventory.ts';
@@ -68,9 +68,9 @@ export class LocalBrowserControl<Page> implements BrowserProcessControl<Page> {
   }
 
   /** Explicit graceful close only; an uncertain close never triggers a relaunch. */
-  async close(): Promise<void> {
+  async close(verifyWorkspace?: (page: ProfilePage<Page>) => Promise<boolean>): Promise<void> {
     if (this.launchUnresolved || !this.generation) throw new Error('No confirmed local browser to close');
-    await this.generation.close();
+    await this.generation.close(verifyWorkspace);
   }
 
   async waitForNormalClose(): Promise<void> {
