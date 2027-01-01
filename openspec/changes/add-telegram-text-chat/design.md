@@ -12,6 +12,12 @@ Lihat [motivasi](proposal.md) dan [kontrak percakapan](specs/telegram-text-chat/
 
 ## Decisions
 
+### Dasar keputusan VS2
+
+Sebelum mengubah kode, pisahkan fakta yang teramati pada Muse, jaminan dokumentasi resmi, hipotesis dan hal yang belum diketahui. Nilai kesiapan chat dan hubungan antarpesan secara terpisah. Urutan kedatangan saja tidak membuktikan bahwa pesan berikutnya menjawab instruksi terakhir: Muse bisa memulai percakapan atau menyelesaikan tugas lama. Jika bukti belum cukup, catat celahnya dan teliti sinyal yang diperlukan, bukan menebak dari pola teks.
+
+Pertahankan bagian yang sudah memenuhi kontrak. Jika bukti bertentangan dengan desain, revisi keputusan terkait sebelum implementasi. Pada verifikasi 2.5, Devo menguji perilaku Muse dan pengiriman lebih dulu; minta input biasa Owner hanya untuk membuktikan alur privat yang belum teruji.
+
 ### Stabilisasi FT01
 
 - Ikuti urutan dan dokumentasi versi terpasang di [rencana FT01](../../../docs/FT01.md). Bandingkan IPv4 khusus klien dengan default tanpa mengubah jaringan VPS. Ukur percobaan koneksi baru, penggunaan kembali dan polling secara terpisah. Pilih satu mekanisme retry terbatas per operasi; jangan memasang auto-retry global pada pengiriman.
