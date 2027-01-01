@@ -143,6 +143,85 @@ test('a cancelled first insert still pins the next prompt to the original transc
   }
 });
 
+for (const mode of ['mapped quote', 'regrouped mapped quote', 'relabeled legacy quote', 'ordinary input after legacy relabel'] as const) {
+  test(`a Telegram reply uses the recorded Muse identity (${mode})`, async () => {
+    using store = openBridgeStore(':memory:', trustedAccess());
+    const principal = owner('bot-a', { kind: 'main' });
+    const conversationId = 'general';
+    const targetId = 'same-target';
+    store.saveRoute(principal, { conversationId, profileId: 'profile-a', title: 'General' });
+    const original = store.admitGeneral(principal, { conversationId, updateId: 1, messageId: 1, text: 'Original' });
+    assert.ok(original.decision === 'accepted');
+    const { taskId } = original.task;
+    const outgoing: MessageIdentity = { id: 'original', turn: 'original-turn', role: 'user' };
+    const reply: MessageIdentity = { id: 'reply', turn: outgoing.turn, role: 'assistant' };
+    const regroups = mode === 'regrouped mapped quote';
+    const observed = mode === 'mapped quote' || regroups;
+    const firstReply: MessageIdentity = { ...reply, id: 'first-reply' };
+    const following = regroups ? [firstReply, reply] : [reply];
+    const prompt = store.claimAction(principal, { kind: 'prompt', taskId }, 'worker');
+    assert.ok(prompt.won);
+    store.confirmPrompt(principal, { actionId: prompt.action.actionId, claimToken: prompt.claimToken, outgoingId: outgoing.id }, {
+      expectedRevision: 0, problemCode: null, checkpoint: JSON.stringify({ history: [], outgoingId: outgoing.id, turn: outgoing.turn,
+        observation: observed ? { targetId, following } : undefined }),
+    });
+    store.saveMessage(principal, { taskId, museMessageId: reply.id, role: 'muse', position: 1, version: 1, content: 'Original reply' });
+    const delivery = store.prepareDelivery(principal, { taskId, deliveryId: 'delivery',
+      source: { kind: 'message', museMessageId: reply.id }, version: 1, part: 0, telegramTextPart: { kind: 'send', text: 'Original reply' } });
+    const sent = store.claimAction(principal, { kind: 'delivery', deliveryId: delivery.deliveryId }, 'worker');
+    assert.ok(sent.won);
+    store.recordOutcome(principal, sent.action.actionId, sent.claimToken, 'confirmed', '2');
+    store.finishTask(principal, taskId, 'completed');
+
+    let history = [outgoing, observed ? reply : { ...reply, turn: 'relabeled' }];
+    if (regroups) {
+      const intervening = store.admitGeneral(principal, { conversationId, updateId: 3, messageId: 3, text: 'Intervening' });
+      assert.ok(intervening.decision === 'accepted');
+      const { taskId } = intervening.task;
+      const request: MessageIdentity = { id: 'intervening', turn: 'intervening-turn', role: 'user' };
+      const answer: ChatMessage = { id: 'intervening-answer', turn: request.turn, role: 'assistant', text: 'Intervening reply' };
+      const claim = store.claimAction(principal, { kind: 'prompt', taskId }, 'worker');
+      assert.ok(claim.won);
+      store.confirmPrompt(principal, { actionId: claim.action.actionId, claimToken: claim.claimToken, outgoingId: request.id }, {
+        expectedRevision: 0, problemCode: null, checkpoint: JSON.stringify({ history: [outgoing, ...following], outgoingId: request.id,
+          turn: request.turn, observation: { targetId, following: [answer] } }),
+      });
+      store.saveMessage(principal, { taskId, museMessageId: answer.id, position: 1, version: 1, content: answer.text, role: 'muse' });
+      const part = store.prepareDelivery(principal, { taskId, deliveryId: 'intervening-delivery',
+        source: { kind: 'message', museMessageId: answer.id }, version: 1, part: 0, telegramTextPart: { kind: 'send', text: answer.text } });
+      const send = store.claimAction(principal, { kind: 'delivery', deliveryId: part.deliveryId }, 'worker');
+      assert.ok(send.won);
+      store.recordOutcome(principal, send.action.actionId, send.claimToken, 'confirmed', '4');
+      store.releaseGeneralSlot(principal, taskId, { expectedRevision: 1, targetId, replies: [answer] });
+      // Ordinary history accepts this regroup. The earlier Telegram receipt still maps to the original turn.
+      history = [{ ...reply, turn: reply.id }, request, answer];
+    }
+    const next = store.admitGeneral(principal, { conversationId, updateId: 5, messageId: 5, text: 'Next' });
+    assert.ok(next.decision === 'accepted');
+    const wantsQuote = mode !== 'ordinary input after legacy relabel';
+    const posted: ChatMessage = { id: 'next', turn: 'next-turn', role: 'user', text: 'Next', replyTo: observed ? reply : undefined };
+    let submissions = 0;
+    const result = submitPrompt({ store, principal, task: next.task, signal: { aborted: false }, replyToMessageId: wantsQuote ? 2 : undefined }, {
+      async prepare() {
+        return { targetId, baseline: { messages: history, busy: false, documentEpoch: 1 },
+          async submit(_text, _signal, _bodies, _timing, _conversation, _historyLength, parent) {
+            submissions++;
+            assert.deepEqual(parent, observed ? reply : undefined);
+          },
+          async read() { return { busy: false, messages: [...history, posted] }; },
+          async waitForChange() { assert.fail('Unexpected wait'); } };
+      }, async disconnect() {},
+    });
+    if (mode === 'relabeled legacy quote' || regroups) {
+      await assert.rejects(result, error => error instanceof PromptRejectedBeforeInsert && error.reason === 'quote-unverified');
+      assert.equal(submissions, 0);
+    } else {
+      assert.equal((await result)?.outgoing.id, posted.id);
+      assert.equal(submissions, 1);
+    }
+  });
+}
+
 test('an explicit insert rejection cancels its claimed prompt with no uncertain action', async () => {
   using store = openBridgeStore(':memory:', trustedAccess());
   const principal = owner('bot-a', { kind: 'main' });

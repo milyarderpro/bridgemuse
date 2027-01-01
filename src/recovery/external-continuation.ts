@@ -17,10 +17,8 @@ export async function proveExternalContinuation(store: Store, principal: Telegra
   if (!resumed?.targetId || resumed.targetId !== observer?.targetId || !resumed.proveHeldTranscript ||
       !resumed.baseline.documentEpoch || resumed.baseline.busy) throw new Error('Continuation workspace unverified');
   const history = resumed.baseline.messages;
-  const retained = retainedHistory(history, { history: proof.history, rows: [...proof.history, ...proof.pair],
-    confirmed: true, released: true }, resumed.targetId);
-  if (retained.trim !== 2 || retained.length !== 40 || history.length !== retained.length ||
-      !proof.bodies.every((row, index) => sameIdentity(row, history[history.length - proof.bodies.length + index]))) {
+  retainedHistory(history, { history: proof.history, rows: [...proof.history, ...proof.pair] }, resumed.targetId);
+  if (!proof.bodies.every((row, index) => sameIdentity(row, history[history.length - proof.bodies.length + index]))) {
     throw new Error('Continuation history unverified');
   }
   if (!await resumed.proveHeldTranscript(history, proof.bodies)) throw new Error('Continuation bodies unverified');

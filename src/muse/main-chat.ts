@@ -3,7 +3,8 @@ import type { BrowserSession } from '../browser/browser-session.ts';
 import type { WorkspaceStage } from '../browser/local-browser-platform.ts';
 import type { BlockReason, ProfilePage } from '../browser/session-control.ts';
 import type { AgentProfile } from '../config/account-access.ts';
-import { OBSERVED_HISTORY_WINDOW, readConversationAppend, retainedHistory, sameIdentity, type MessageBody, type MessageIdentity } from '../database/general-checkpoint.ts';
+import { KnownHistoryUnverified, matchHistoryOverlap, readConversationAppend, retainedHistory, sameIdentity,
+  type MessageBody, type MessageIdentity } from '../database/general-checkpoint.ts';
 import type { MuseEvaluationPage } from './muse-session.ts';
 
 export type { MessageIdentity } from '../database/general-checkpoint.ts';
@@ -52,7 +53,7 @@ export interface HeldQuotedPrompt {
   exclusions?: MessageExclusions;
 }
 type WriteOperation = { kind: 'insert' | 'send' | 'quote-menu' | 'quote-menu-ready' | 'quote-select' | 'quote-ready' | 'quote-cleanup'; baseline: ChatBaseline; text: string; heldBodies?: readonly ChatMessage[];
-  conversation?: 'check' | 'observe' | 'release'; rolloverWindow?: number; replyParent?: MessageIdentity };
+  conversation?: 'check' | 'observe' | 'release'; checkHistoryChange?: true; replyParent?: MessageIdentity };
 type UiProbe = { kind: 'preflight'; allowBusyObservation?: true; requireIdle?: true };
 const UI_STATUSES = ['ready', 'not-main', 'page-obstructed', 'editor-unsafe', 'login-conflict', 'busy',
   'composer-unverified', 'composer-changed', 'draft-mismatch', 'chat-changed', 'chats-unverified',
@@ -340,11 +341,12 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
     ...(operation.kind === 'read' && (operation.captureDocument || backgroundProgress) &&
     Number.isFinite(documentEpoch) && documentEpoch > 0 ? { documentEpoch } : {}) };
   if (!history) return snapshot;
-  if (operation.kind === 'insert' && operation.rolloverWindow === messages.length && history.length > messages.length &&
-      matchesPrefix(history.slice(-messages.length))) return 'idle-rollover-before-insert';
+  // Return identities before the setter, so the Node adapter can apply the shared overlap proof.
+  if (operation.kind === 'insert' && operation.checkHistoryChange &&
+      (changedPrefix || messages.length !== history.length)) return snapshot;
   if (operation.kind !== 'read' && (operation.conversation === 'observe' ||
       (operation.conversation === 'check' && (changedPrefix || messages.length !== history.length)))) {
-    // No click. Let the controller apply the same rollover proof used by recovery, without reading new bodies.
+    // No click. Let the controller prove overlap before reading new bodies.
     return snapshot;
   }
   if (changedPrefix) return blocked('chat-changed');
@@ -1001,32 +1003,47 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
     }
   }
 
-  async function inspectSnapshot(operation: ReadOperation) {
+  async function inspectSnapshot(operation: ReadOperation, olderRows?: Map<string, MessageIdentity>) {
+    if (olderRows?.size) {
+      operation = { ...operation, exclusions: { ...operation.exclusions,
+        ids: [...(operation.exclusions?.ids ?? []), ...olderRows.keys()],
+        turns: [...(operation.exclusions?.turns ?? []), ...Array.from(olderRows.values(), row => row.turn)] } };
+    }
+    function verifyTail(snapshot: ChatSnapshot | undefined, historyLength: number) {
+      if (snapshot?.messages.slice(historyLength).some(row => olderRows?.has(row.id))) throw new KnownHistoryUnverified();
+      return snapshot;
+    }
     const snapshot = await page.evaluate(inspectMainChat, operation);
-    const { history, anchor, outgoing, following } = operation;
-    if (snapshot || operation.quoteParent || !history || !anchor || !outgoing || !following?.length) return snapshot;
-    // Muse can drop the oldest rows. Prove the whole retained turn before reading bodies.
+    const { history, anchor, following } = operation;
+    const outgoing = operation.outgoing ?? operation.verifiedQuote?.outgoing;
+    if (snapshot || operation.quoteParent || !history || !anchor || (!history.length && !outgoing)) {
+      return verifyTail(snapshot, history?.length ?? 0);
+    }
+    // Align the live prefix before reading bodies. The original prompt and any observed replies stay protected.
     const currentRows = await page.evaluate(inspectMainChat, { kind: 'read', captureDocument: true });
     if (!currentRows || currentRows.documentEpoch !== anchor.documentEpoch) return;
-    const rows = [...history, outgoing, ...following];
-    const proof = { rows, history, confirmed: true, released: true };
-    const { trim } = retainedHistory(currentRows.messages, proof, targetId, true);
-    const visible = currentRows.messages.slice(0, history.length - trim);
+    const rows = outgoing ? [...history, outgoing, ...(following ?? [])] : history;
+    const align = (messages: MessageIdentity[]) => outgoing ? retainedHistory(messages, { rows, history }, targetId, true) :
+      matchHistoryOverlap(messages, rows, history.length, history.length, targetId);
+    const { trim, prefix } = align(currentRows.messages);
+    const visible = currentRows.messages.slice(0, prefix + history.length - trim);
+    const historical = [...history, ...visible];
     const checked = await page.evaluate(inspectMainChat, { ...operation, history: visible, exclusions: {
       ...operation.exclusions,
-      ids: [...(operation.exclusions?.ids ?? []), ...history.map(row => row.id)],
-      turns: [...(operation.exclusions?.turns ?? []), ...history.map(row => row.turn)],
+      ids: [...(operation.exclusions?.ids ?? []), ...historical.map(row => row.id)],
+      turns: [...(operation.exclusions?.turns ?? []), ...historical.map(row => row.turn)],
     } });
     if (!checked) return;
-    // The tail can change between DOM reads; prove the snapshot actually used by the caller.
-    retainedHistory(checked.messages, proof, targetId, true);
+    align(checked.messages);
+    verifyTail(checked, visible.length);
+    for (const row of visible.slice(0, prefix)) olderRows?.set(row.id, row);
     // Keep the caller's original identity-only prefix, never synthesize a body or receipt.
     return { ...checked, messages: [...history, ...checked.messages.slice(visible.length)] };
   }
 
-  async function readSnapshot(operation: ReadOperation): Promise<ChatSnapshot> {
+  async function readSnapshot(operation: ReadOperation, olderRows?: Map<string, MessageIdentity>): Promise<ChatSnapshot> {
     const guard = await recheckTarget();
-    const snapshot = await inspectSnapshot(operation);
+    const snapshot = await inspectSnapshot(operation, olderRows);
     if (operation.anchor && !guard) await recheckTarget();
     if (!snapshot || (guard && !await guard()) || !current()) throw new Error('Main chat unavailable');
     return snapshot;
@@ -1076,6 +1093,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
     let submittedText = confirmedText;
     let submittedQuote: { parent: MessageIdentity; signal: Pick<AbortSignal, 'aborted'> } | undefined;
     let verifiedQuote: ReadOperation['verifiedQuote'];
+    const olderRows = new Map<string, MessageIdentity>();
     function sendFailure(reason: SendProblem) {
       reportSendProblem?.(reason);
       return new Error(`Send ${reason === 'page-evaluation' ? 'unconfirmed' : 'blocked'}: ${reason}`);
@@ -1104,7 +1122,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       attempted = true;
       // Keep the actual DOM identities in the page, without mutating the composer to mark it.
       const operation = { baseline, text, heldBodies, conversation: conversationOnly ? 'check' as const : undefined, replyParent };
-      const rolloverWindow = !conversationOnly && !heldBodies && targetId && baseline.documentEpoch && !baseline.busy ? OBSERVED_HISTORY_WINDOW : undefined;
+      const checkHistoryChange = !conversationOnly && !heldBodies && !replyParent && targetId && baseline.documentEpoch && !baseline.busy ? true : undefined;
       let selection: DraftHandle | undefined;
       async function recheckQuoteTarget() {
         const guard = await recheckBeforeSend();
@@ -1159,7 +1177,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         }
       }
       const draft = await (selection ? page.evaluateHandle(inspectMainChat, { ...operation, kind: 'insert' }, selection) :
-        page.evaluateHandle(inspectMainChat, { ...operation, kind: 'insert', rolloverWindow })).catch(() => {
+        page.evaluateHandle(inspectMainChat, { ...operation, kind: 'insert', checkHistoryChange })).catch(() => {
         throw sendFailure('draft-unverified');
       }).catch(async error => {
         // Evaluation failure does not prove the setter never ran.
@@ -1232,7 +1250,20 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
           await cleanupQuote(selection);
         }
         if (inserted && typeof inserted === 'object') {
-          if (proveAppend(inserted).appended.length) throw new ConversationAppendedBeforeSend();
+          if (checkHistoryChange) {
+            let reason: 'idle-rollover-before-insert' | 'chat-changed' = 'idle-rollover-before-insert';
+            try {
+              retainedHistory(inserted.messages, { rows: baseline.messages, history: baseline.messages }, targetId);
+            } catch (error) {
+              if (!(error instanceof KnownHistoryUnverified)) throw error;
+              reason = 'chat-changed';
+            }
+            reportSendProblem?.(reason);
+            throw new PromptRejectedBeforeInsert(reason);
+          }
+          const { appended, trim, prefix } = proveAppend(inserted);
+          if (appended.length) throw new ConversationAppendedBeforeSend();
+          if (trim || prefix) throw new PromptRejectedBeforeInsert('idle-rollover-before-insert');
           throw new HeldTranscriptChanged();
         }
         if (heldBodies && inserted === 'chat-changed') throw new HeldTranscriptChanged();
@@ -1357,9 +1388,9 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       }
       return bindBaseline(refreshed);
     }
-    async function readReadySnapshot(operation: ReadOperation) {
+    async function readReadySnapshot(operation: ReadOperation, remembered?: Map<string, MessageIdentity>) {
       const guard = await recheckTarget();
-      const snapshot = await inspectSnapshot(operation);
+      const snapshot = await inspectSnapshot(operation, remembered);
       if (!guard) await recheckTarget();
       if ((guard && !await guard()) || !current()) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
       return snapshot;
@@ -1368,7 +1399,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       async read(history, outgoing, following, exclusions) {
         const operation: ReadOperation = { kind: 'read', history, outgoing, following, exclusions, anchor: submissionAnchor(),
           verifiedQuote };
-        if (!submittedQuote || verifiedQuote) return readSnapshot(operation);
+        if (!submittedQuote || verifiedQuote) return readSnapshot(operation, olderRows);
         if (history.length !== baseline.messages.length || !baseline.messages.every((row, index) => sameIdentity(row, history[index]))) {
           throw new Error('Main chat unavailable');
         }
@@ -1391,7 +1422,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         const anchor = submissionAnchor();
         if (!anchor || (submittedQuote && !verifiedQuote)) return;
         return readReadySnapshot({ kind: 'read', history, outgoing, following,
-          exclusions, anchor, checkReady: true, captureDocument: true, verifiedQuote });
+          exclusions, anchor, checkReady: true, captureDocument: true, verifiedQuote }, olderRows);
       },
       async proveHeldTranscript(history, bodies) {
         const { documentEpoch } = baseline;

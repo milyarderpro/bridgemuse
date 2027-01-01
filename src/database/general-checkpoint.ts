@@ -33,62 +33,53 @@ export class KnownHistoryUnverified extends Error {
   constructor(options?: ErrorOptions) { super(KNOWN_HISTORY_UNVERIFIED, options); }
 }
 
-export const OBSERVED_HISTORY_WINDOW = 40;
-const MAX_LEADING_ASSISTANT_TRIM = 2;
-const MAX_LEADING_ASSISTANT_RELABELS = 2;
-/** Admission and recovery share the same bounded rollover proof; never trim the prompt or its replies. */
-export function retainedHistory(current: MessageIdentity[], proof: {
-  rows: MessageIdentity[]; history: MessageIdentity[]; confirmed: boolean; released: boolean; trimThrough?: number;
-}, targetId?: string, allowAppendedReplies = false) {
-  const { rows: known, history: previousBaseline, confirmed, released } = proof;
-  const spansWindow = released ? known.length >= OBSERVED_HISTORY_WINDOW || (allowAppendedReplies && proof.trimThrough !== undefined) :
-    confirmed && previousBaseline.length === OBSERVED_HISTORY_WINDOW;
-  const rollover = !!targetId && spansWindow && current.length === OBSERVED_HISTORY_WINDOW;
-  const trim = known.findIndex(row => row.id === current[0]?.id);
-  const allowedTrim = released ? trim <= (proof.trimThrough ?? previousBaseline.length) : trim <= MAX_LEADING_ASSISTANT_TRIM &&
-    known.slice(0, trim).every(row => row.role === 'assistant');
-  // Muse can append after clipping to 40. Above 40, require a full retained window
-  // with exact turns and keep the prompt and every observed reply in that window.
-  const exactRetainedWindow = trim > 0 && !!targetId && confirmed && released && current.length > OBSERVED_HISTORY_WINDOW &&
-    trim <= previousBaseline.length && known.length - trim >= OBSERVED_HISTORY_WINDOW;
-  if (trim < 0 || (trim > 0 && (!(rollover || exactRetainedWindow) || !allowedTrim))) throw new KnownHistoryUnverified();
-  let canRelabel = rollover;
-  const retained = known.slice(trim);
-  for (const [index, row] of retained.entries()) {
-    const visible = current[index];
-    if (visible?.id !== row.id || visible.role !== row.role) throw new KnownHistoryUnverified();
-    canRelabel = canRelabel && row.role === 'assistant' && index < MAX_LEADING_ASSISTANT_RELABELS && trim + index < previousBaseline.length;
-    // When a group is clipped, Muse can regroup the entire leading assistant fragment
-    // under its first remaining ID. Only history may regroup, never a prompt or its reply.
-    const regrouped = rollover && trim > 0 && trim + index < previousBaseline.length &&
-      visible.turn === current[0].id && retained.slice(0, index + 1).every((prior, i) =>
-        prior.role === 'assistant' && prior.turn === row.turn && current[i].turn === visible.turn);
-    if (visible.turn !== row.turn && !canRelabel && !regrouped) throw new KnownHistoryUnverified();
+/** All known rows from the first common identity onward must survive in order. */
+export function matchHistoryOverlap(current: MessageIdentity[], known: MessageIdentity[], historyLength: number,
+  trimThrough: number, targetId?: string) {
+  if (!hasHistory({ history: current }) || !hasHistory({ history: known })) throw new KnownHistoryUnverified();
+  if (!known.length && !current.length) return { trim: 0, prefix: 0, end: 0 };
+  const positions = new Map(known.map((row, index) => [row.id, index]));
+  const prefix = current.findIndex(row => positions.has(row.id));
+  const trim = positions.get(current[prefix]?.id);
+  if (trim === undefined || trim > trimThrough || ((trim || prefix) && !targetId) || (trim && prefix)) {
+    throw new KnownHistoryUnverified();
   }
-  const tail = current.slice(retained.length);
-  if (allowAppendedReplies) {
-    if (tail.some(row => row.role !== 'assistant')) throw new KnownHistoryUnverified();
-    if (exactRetainedWindow) {
-      const trimmedIds = new Set(known.slice(0, trim).map(row => row.id));
-      if (!hasHistory({ history: current }) || tail.some(row => trimmedIds.has(row.id))) throw new KnownHistoryUnverified();
-    }
-  } else {
-    if (released && tail.length) throw new KnownHistoryUnverified();
-    if ((trim || (rollover && retained[0].turn !== current[0].turn)) &&
-        (tail.length > 1 || tail.some(row => row.role !== 'assistant'))) throw new KnownHistoryUnverified();
+  const leading = known[trim];
+  const visibleLeading = current[prefix];
+  const clipped = known[trim - 1];
+  const expanded = current[prefix - 1];
+  // A clipped assistant group is labelled by the first retained ID. Expansion can restore its original turn.
+  const regrouped = leading.turn !== visibleLeading.turn && leading.role === 'assistant' && visibleLeading.role === 'assistant' &&
+    ((clipped?.role === 'assistant' && clipped.turn === leading.turn && visibleLeading.turn === leading.id) ||
+      (expanded?.role === 'assistant' && expanded.turn === visibleLeading.turn && leading.turn === leading.id));
+  let inLeadingGroup = regrouped;
+  for (let index = trim; index < known.length; index++) {
+    const row = known[index];
+    const visible = current[prefix + index - trim];
+    inLeadingGroup = inLeadingGroup && row.role === 'assistant' && row.turn === leading.turn && index < historyLength;
+    const expectedTurn = inLeadingGroup ? visibleLeading.turn : row.turn;
+    if (visible?.id !== row.id || visible.role !== row.role || visible.turn !== expectedTurn) throw new KnownHistoryUnverified();
   }
-  return { trim, length: retained.length };
+  const end = prefix + known.length - trim;
+  if (current.slice(end).some(row => positions.has(row.id))) throw new KnownHistoryUnverified();
+  return { trim, prefix, end };
 }
 
-/** Only the established leading history rollover can change retained identities. */
+/** Only observation may classify fresh assistants; admission requires a previously verified tail. */
+export function retainedHistory(current: MessageIdentity[], proof: {
+  rows: MessageIdentity[]; history: MessageIdentity[]; trimThrough?: number;
+}, targetId?: string, allowAppendedReplies = false) {
+  const match = matchHistoryOverlap(current, proof.rows, proof.history.length, proof.trimThrough ?? proof.history.length, targetId);
+  const appended = current.slice(match.end);
+  if (appended.some(row => !allowAppendedReplies || row.role !== 'assistant')) throw new KnownHistoryUnverified();
+  return { ...match, appended };
+}
+
+/** Conversation observation also proves the unclassified assistant tail after known history. */
 export function readConversationAppend(current: MessageIdentity[], proof: {
   rows: MessageIdentity[]; history: MessageIdentity[]; trimThrough: number;
 }, targetId: string) {
-  const { trim, length } = retainedHistory(current, { ...proof, confirmed: true, released: true }, targetId, true);
-  const appended = current.slice(length);
-  const knownIds = new Set(proof.rows.map(row => row.id));
-  if (!hasHistory({ history: current }) || appended.some(row => knownIds.has(row.id))) throw new KnownHistoryUnverified();
-  return { trim, appended };
+  return retainedHistory(current, proof, targetId, true);
 }
 
 export interface ChatObservation {
@@ -118,6 +109,20 @@ export function excludeTurnsWithOldIds(turns: ReadonlySet<string>, ids: Readonly
 export function hasHistory(value: unknown): value is { history: MessageIdentity[] } {
   return !!value && typeof value === 'object' && 'history' in value && Array.isArray(value.history) &&
     value.history.every(isMessageIdentity) && new Set(value.history.map(row => row.id)).size === value.history.length;
+}
+
+export interface ChatWorkspaceIdentity {
+  targetId: string;
+  documentEpoch: number;
+}
+
+export function readCheckpointWorkspace(value: { history: MessageIdentity[] }): ChatWorkspaceIdentity | undefined {
+  if (!('workspace' in value)) return;
+  const { workspace } = value;
+  if (!workspace || typeof workspace !== 'object' || !('targetId' in workspace) || !isIdentifier(workspace.targetId) ||
+      !('documentEpoch' in workspace) || typeof workspace.documentEpoch !== 'number' ||
+      !Number.isFinite(workspace.documentEpoch) || workspace.documentEpoch <= 0) throw new KnownHistoryUnverified();
+  return { targetId: workspace.targetId, documentEpoch: workspace.documentEpoch };
 }
 
 function isChatObservation(value: unknown): value is ChatObservation {

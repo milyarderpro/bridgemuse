@@ -44,7 +44,8 @@ export function createMessaging(options: {
   const { store, access, muse, signal, notify, report } = options;
   const workers = new Set<Promise<void>>();
   let manualLogin: { original?: PromptContext; checking: boolean } | undefined;
-  let idle: { stop: AbortController; done: Promise<void>; unchanged: () => Promise<boolean>; restart: () => void } | undefined;
+  let idle: { stop: AbortController; done: Promise<void>; unchanged: () => Promise<boolean>; restart: () => void;
+    workspace?: PromptContext['verifiedHandoff'] } | undefined;
   let restoringRelease: Promise<void> | undefined;
   let restoringConversation: Promise<void> | undefined;
   let conversationWatch: NodeJS.Timeout | undefined;
@@ -99,7 +100,7 @@ export function createMessaging(options: {
       }
       try {
         await recoverGeneralTask(context, muse, options.send,
-          (observe, unchanged) => observeIdle(context, observe, unchanged));
+          (observe, unchanged, workspace) => observeIdle(context, observe, unchanged, workspace));
         return;
       } catch (error) {
         if (needsManualLogin(error)) {
@@ -254,7 +255,8 @@ export function createMessaging(options: {
     return true;
   }
 
-  function observeIdle(context: PromptContext, observe: Parameters<IdleObserver>[0], unchanged: () => Promise<boolean>, immediate = false) {
+  function observeIdle(context: PromptContext, observe: Parameters<IdleObserver>[0], unchanged: () => Promise<boolean>,
+    workspace?: PromptContext['verifiedHandoff'], immediate = false) {
     const stop = new AbortController();
     const idleSignal = AbortSignal.any([signal, stop.signal]);
     const done = observe(idleSignal, immediate).catch(async () => {
@@ -273,7 +275,7 @@ export function createMessaging(options: {
       hold(context);
       await notifyHold(context);
     }).catch(() => report('messaging: idle observation held'));
-    idle = { stop, done, unchanged, restart: () => observeIdle(context, observe, unchanged, true) };
+    idle = { stop, done, unchanged, workspace, restart: () => observeIdle(context, observe, unchanged, workspace, true) };
   }
 
   async function processText(context: PromptContext, previous?: typeof idle) {
@@ -285,9 +287,9 @@ export function createMessaging(options: {
         // Recheck bodies and stable readiness after stopping the idle reader, including marker-only changes.
         if (signal.aborted || !await previous.unchanged()) throw new KnownHistoryUnverified();
       }
-      const accepted = await submitPrompt(context, muse, options.send);
+      const accepted = await submitPrompt({ ...context, verifiedHandoff: previous?.workspace }, muse, options.send);
       if (accepted) await mirrorReplies(context, { ...accepted, live: true }, options.send,
-        (observe, unchanged) => observeIdle(context, observe, unchanged), options.typing ? typing.setActive : undefined);
+        (observe, unchanged, workspace) => observeIdle(context, observe, unchanged, workspace), options.typing ? typing.setActive : undefined);
     } catch (error) {
       typing.setActive(false);
       if (error instanceof MuseResponseFailed) {
@@ -377,7 +379,7 @@ export function createMessaging(options: {
       await notify(RESUMED_UNSENT).catch(() => report('messaging: notice unavailable'));
       try {
         await recoverGeneralTask(original, muse, options.send,
-          (observe, unchanged) => observeIdle(original, observe, unchanged));
+          (observe, unchanged, workspace) => observeIdle(original, observe, unchanged, workspace));
         if (store.isProvenanceSlotReleased(original.principal, original.task.taskId)) {
           needsReleaseProof = false;
           watchConversation(original.principal, original.task.taskId);

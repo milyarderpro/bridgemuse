@@ -50,7 +50,8 @@ export async function mirrorMessage(context: PromptContext, message: ChatMessage
   await deliverStoredReply(context, saved, send, replyToMessageId);
 }
 
-export type IdleObserver = (observe: (signal: AbortSignal, immediate?: boolean) => Promise<void>, unchanged: () => Promise<boolean>) => void;
+export type IdleObserver = (observe: (signal: AbortSignal, immediate?: boolean) => Promise<void>, unchanged: () => Promise<boolean>,
+  workspace?: PromptContext['verifiedHandoff']) => void;
 
 export async function mirrorReplies(context: PromptContext, accepted: {
   chat: ChatObserver; snapshot: ChatSnapshot; outgoing: ChatMessage; observedAt?: number;
@@ -365,8 +366,10 @@ export async function mirrorReplies(context: PromptContext, accepted: {
     }
   }
   function watchReleased() {
+    const { targetId } = chat;
+    const { documentEpoch } = baseline;
     onIdle?.((nextSignal, immediate) => observe(nextSignal, nextSignal, immediate), async () =>
-      confirmReleasedReadiness(await readReady()));
+      confirmReleasedReadiness(await readReady()), targetId && documentEpoch ? { targetId, documentEpoch } : undefined);
   }
   try {
     await observe(context.signal);

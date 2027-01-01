@@ -165,6 +165,7 @@ test('General observes idle edits and replies, hands off in order, and verifies 
 
   function start(store: ReturnType<typeof openBridgeStore>, targetId: string) {
     const stop = new AbortController();
+    const documentEpoch = targetId === 'restart-target' ? 2 : 1;
     const messaging = createMessaging({ store, access, signal: stop.signal,
       report() {}, async notify(text) { notices.push(text); },
       async send(destination, text, change) {
@@ -180,12 +181,8 @@ test('General observes idle edits and replies, hands off in order, and verifies 
       muse: {
         async prepare() {
           rows.splice(0, Math.max(0, rows.length - 40));
-          for (const [index, row] of rows.slice(0, 2).entries()) {
-            if (row.role !== 'assistant') break;
-            rows[index] = { ...row, turn: `${targetId}-alias-${submissions}-${index}` };
-          }
           const snapshot = (): ChatSnapshot => ({ busy: false, messages: rows.map(row => ({ ...row })) });
-          return { baseline: { ...snapshot(), documentEpoch: 1 }, targetId,
+          return { baseline: { ...snapshot(), documentEpoch }, targetId,
             async submit(text) {
               await maySubmit.promise;
               const index = ++submissions;
@@ -204,7 +201,7 @@ test('General observes idle edits and replies, hands off in order, and verifies 
         async recover() {
           recoveries++;
           if (targetId === 'restart-target') await restartMayRead.promise;
-          const snapshot = () => ({ messages: rows.map(row => ({ ...row })), busy: false, documentEpoch: 2 });
+          const snapshot = () => ({ messages: rows.map(row => ({ ...row })), busy: false, documentEpoch });
           const reader = { targetId, async read() { return snapshot(); }, async readReady() { return snapshot(); },
             async waitForChange() { assert.fail('unexpected wait'); } };
           return { ...reader, async resume() { return { ...reader, baseline: snapshot() }; } };
@@ -306,7 +303,7 @@ test('idle observation survives repeated errors; startup follows delivered chang
   const access = trustedAccess();
   const principal = owner('bot-a', { kind: 'main' });
   const rows: ChatMessage[] = Array.from({ length: 40 }, (_, index) => ({
-    role: 'assistant', id: `old-${index}`, turn: `turn-${index}`, text: 'previous',
+    role: 'assistant', id: `old-${index}`, turn: index === 1 || index === 2 ? 'leading-turn' : `turn-${index}`, text: 'previous',
   }));
   const idleFailure = Promise.withResolvers<void>();
   const edits: string[] = [];
@@ -395,7 +392,7 @@ test('idle observation survives repeated errors; startup follows delivered chang
       checkpoint: latest.checkpoint, problemCode: 'observation-held' });
   }
   rows.splice(0, 2);
-  rows[0].turn = 'leading-alias';
+  rows[0].turn = rows[0].id;
   using store = openBridgeStore(path, access);
   const route = store.findTelegramRoute(principal);
   assert.ok(route);

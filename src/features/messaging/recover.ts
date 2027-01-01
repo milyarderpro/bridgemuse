@@ -181,8 +181,8 @@ export async function recoverGeneralTask(context: PromptContext, muse: ManagedCh
       throw new Error('Recovery composer unverified');
     }
     const known = [...history, identity, ...observation.following];
-    const { trim } = retainedHistory(baseline.messages, { rows: known, history, confirmed: true, released: true }, targetId, true);
-    const visible = baseline.messages.slice(0, history.length - trim).map(({ id, role, turn }) => ({ id, role, turn }));
+    const { trim, prefix } = retainedHistory(baseline.messages, { rows: known, history }, targetId, true);
+    const visible = baseline.messages.slice(0, prefix + history.length - trim).map(({ id, role, turn }) => ({ id, role, turn }));
     const priorTurns = new Set([...exclusions.turns, ...history.map(row => row.turn)]);
     const priorIds = new Set([...exclusions.ids, ...history.map(row => row.id)]);
     // Preserve even rows outside the visible window for late-reply exclusions.

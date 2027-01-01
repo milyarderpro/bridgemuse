@@ -7,7 +7,8 @@ import { createMessaging } from '../../../src/features/messaging/service.ts';
 import { ConversationAppendedBeforeSend, type ChatMessage, type ChatSnapshot, type MainChat, type MessageIdentity } from '../../../src/muse/main-chat.ts';
 import { databaseFile, owner, trustedAccess } from '../../database/fixtures.ts';
 
-for (const mode of ['verified', 'idle append', 'append at Send', 'leading relabel at Send', 'interior relabel at Send',
+for (const mode of ['verified', 'idle append', 'expanded idle append', 'expanded history moves to tail after reopen',
+  'append at Send', 'leading relabel at Send', 'interior relabel at Send',
   'rollover after reopen', 'target changed', 'row changed', 'late body edit',
   'changed after release', 'unknown user', 'unknown body', 'unconfirmed', 'ambiguous delivery', 'live late rows'] as const) {
   test(`General refreshes the held conversation and preserves the next input (${mode})`, { timeout: 6_000 }, async t => {
@@ -17,7 +18,8 @@ for (const mode of ['verified', 'idle append', 'append at Send', 'leading relabe
     const conversationId = 'general';
     const targetId = 'original-target';
     const history = Array.from({ length: 46 }, (_, index): MessageIdentity => ({
-      id: `old-${index}`, turn: `old-turn-${index}`, role: index % 2 || (index >= 10 && index <= 13) ? 'assistant' : 'user',
+      id: `old-${index}`, turn: index >= 11 && index <= 13 ? 'leading-turn' : `old-turn-${index}`,
+      role: index % 2 || (index >= 10 && index <= 13) ? 'assistant' : 'user',
     }));
     const outgoing: ChatMessage = { id: 'outgoing', turn: 'request-turn', role: 'user', text: 'First prompt' };
     const answer: ChatMessage = { id: 'answer', turn: 'conversation-turn', role: 'assistant', text: '0123456789' };
@@ -57,6 +59,8 @@ for (const mode of ['verified', 'idle append', 'append at Send', 'leading relabe
     const priorDeliveries = store.listDeliveries(principal, originalTaskId);
     const complete: (MessageIdentity | ChatMessage)[] = [...history, outgoing, answer, lateText, widget];
     const rows = complete.slice(-40);
+    const revealed = { ...answer, id: 'revealed', text: 'Previously hidden history' };
+    const movesRevealedRow = mode === 'expanded history moves to tail after reopen';
     if (mode === 'row changed') rows[39] = { ...widget, id: 'different-widget' };
     const stop = new AbortController();
     const readyRead = Promise.withResolvers<void>();
@@ -68,6 +72,8 @@ for (const mode of ['verified', 'idle append', 'append at Send', 'leading relabe
     let appendedAtSend = false;
     const spontaneous: ChatMessage = { id: 'spontaneous', turn: outgoing.turn, role: 'assistant', text: 'Daily message' };
     const another: ChatMessage = { ...spontaneous, id: 'another', turn: 'different-turn', text: 'Another daily message' };
+    const expandsWhileIdle = mode === 'expanded idle append';
+    const appendsWhileIdle = mode === 'idle append' || expandsWhileIdle;
     function appendSpontaneous() {
       rows.splice(0, 2);
       rows.push(spontaneous, another);
@@ -80,7 +86,7 @@ for (const mode of ['verified', 'idle append', 'append at Send', 'leading relabe
           readyRead.resolve();
           await mayFinish.promise;
         }
-        if (mode === 'idle append' && candidates.some(row => row.id === spontaneous.id)) {
+        if (appendsWhileIdle && candidates.some(row => row.id === spontaneous.id)) {
           idleReading.resolve();
           await finishIdleRead.promise;
         }
@@ -100,8 +106,8 @@ for (const mode of ['verified', 'idle append', 'append at Send', 'leading relabe
           appendedAtSend = true;
           appendSpontaneous();
           if (mode === 'leading relabel at Send') {
-            rows[0] = { ...rows[0], turn: 'leading-fragment-one' };
-            rows[1] = { ...rows[1], turn: 'leading-fragment-two' };
+            rows[0] = { ...rows[0], turn: rows[0].id };
+            rows[1] = { ...rows[1], turn: rows[0].id };
           }
           if (mode === 'interior relabel at Send') rows[3] = { ...rows[3], turn: 'unrelated-interior' };
           throw new ConversationAppendedBeforeSend();
@@ -138,7 +144,7 @@ for (const mode of ['verified', 'idle append', 'append at Send', 'leading relabe
       assert.equal(polling, false);
       mayFinish.resolve();
     }
-    const restored = ['verified', 'live late rows', 'changed after release', 'unknown user', 'idle append', 'append at Send',
+    const restored = appendsWhileIdle || movesRevealedRow || ['verified', 'live late rows', 'changed after release', 'unknown user', 'append at Send',
       'leading relabel at Send', 'interior relabel at Send',
       'rollover after reopen'].some(value => value === mode);
     assert.equal(await startup, restored);
@@ -152,6 +158,32 @@ for (const mode of ['verified', 'idle append', 'append at Send', 'leading relabe
     const expected = restored || mode === 'ambiguous delivery' ? [lateText.text] : [];
     assert.deepEqual(sent, expected);
     assert.equal(notices.length, restored ? 0 : 1);
+    if (movesRevealedRow) {
+      stop.abort();
+      await service.drain();
+      store.close();
+      rows.unshift(revealed, ...complete.slice(0, -40));
+      {
+        using expandedStore = openBridgeStore(path, access);
+        const expanded = new AbortController();
+        t.after(() => expanded.abort());
+        const observation = serviceFor(expandedStore, expanded.signal);
+        assert.equal(await observation.prepareToPoll(principal), true);
+        assert.deepEqual(sent, expected);
+        expanded.abort();
+        await observation.drain();
+      }
+      assert.equal(rows.shift(), revealed);
+      rows.push(revealed);
+      using reopened = openBridgeStore(path, access);
+      const restarted = new AbortController();
+      t.after(() => restarted.abort());
+      const next = serviceFor(reopened, restarted.signal);
+      assert.equal(await next.prepareToPoll(principal), false);
+      assert.deepEqual(sent, expected);
+      assert.equal(submits, 0);
+      return;
+    }
     const rollover = Array.from({ length: 38 }, (_, index) => ({ ...spontaneous, id: `spontaneous-${index}`,
       text: `Daily message ${index}`, turn: index % 2 ? 'day-one' : outgoing.turn }));
     if (mode === 'rollover after reopen') {
@@ -173,8 +205,11 @@ for (const mode of ['verified', 'idle append', 'append at Send', 'leading relabe
     if (mode === 'changed after release') rows[39] = { ...widget, turn: 'different-turn' };
     if (mode === 'unknown user') rows.push({ id: 'unknown', turn: 'other-user', role: 'user' });
     const input = { principal, updateId: 3, messageId: 3, text: 'Next ordinary input' };
-    if (mode === 'idle append') {
-      appendSpontaneous();
+    if (appendsWhileIdle) {
+      if (expandsWhileIdle) {
+        rows.unshift(revealed, ...complete.slice(0, -40));
+        rows.push(spontaneous);
+      } else appendSpontaneous();
       await idleReading.promise;
       const receiving = service.receive(input);
       assert.equal(submits, 0);
@@ -183,7 +218,8 @@ for (const mode of ['verified', 'idle append', 'append at Send', 'leading relabe
     } else await service.receive(input);
     await service.drain();
     const safe = restored && mode !== 'changed after release' && mode !== 'unknown user' && mode !== 'interior relabel at Send';
-    if (mode === 'idle append' || mode === 'append at Send' || mode === 'leading relabel at Send') expected.push(spontaneous.text, another.text);
+    if (appendsWhileIdle || mode === 'append at Send' || mode === 'leading relabel at Send') expected.push(spontaneous.text);
+    if (mode === 'idle append' || mode === 'append at Send' || mode === 'leading relabel at Send') expected.push(another.text);
     if (safe) expected.push('New answer');
     assert.equal(submits, Number(safe));
     assert.deepEqual(sent, expected);

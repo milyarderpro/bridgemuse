@@ -47,8 +47,8 @@ export async function refreshConversation(context: PromptContext, chat: Pick<Mai
   if (targetId !== proof.targetId || !chat.readConversation || !baseline.documentEpoch || baseline.busy || signal.aborted) {
     throw new KnownHistoryUnverified();
   }
-  const { trim, appended } = readConversationAppend(baseline.messages, proof, targetId);
-  const historyLength = Math.max(0, proof.history.length - trim);
+  const { trim, prefix, appended } = readConversationAppend(baseline.messages, proof, targetId);
+  const historyLength = prefix + Math.max(0, proof.history.length - trim);
   if (appended.length) {
     const knownIds = new Set(store.readEarlierGeneralHistory(principal, task.taskId).exclusions.ids);
     if (appended.some(row => knownIds.has(row.id))) throw new KnownHistoryUnverified();
@@ -63,20 +63,20 @@ export async function refreshConversation(context: PromptContext, chat: Pick<Mai
   const first = await chat.readConversation(history, bodies, unclassified);
   if (!first || first.busy || signal.aborted) throw new ConversationObservationChanged(baseline, targetId, historyLength);
   // In the unchanged case there are no new bodies to authorize. The Send guard repeats this proof.
-  if (unclassified.length || !store.isProvenanceSlotReleased(principal, task.taskId)) {
+  if (prefix || unclassified.length || !store.isProvenanceSlotReleased(principal, task.taskId)) {
     await delay(READY_STABILITY_MS, undefined, { signal: signal instanceof AbortSignal ? signal : undefined });
     if (signal.aborted) throw new ConversationObservationChanged(baseline, targetId, historyLength);
     const repeated = await chat.readConversation(history, bodies, unclassified);
     if (signal.aborted || !isDeepStrictEqual(first, repeated)) throw new ConversationObservationChanged(baseline, targetId, historyLength);
   }
-  if (unclassified.length || !proof.classified) {
+  if (prefix || unclassified.length || !proof.classified) {
     const observed = new Map(first.messages.map(row => [row.id, row]));
     const classified = unclassified.map(row => {
       const result = observed.get(row.id);
       if (!result) throw new KnownHistoryUnverified();
       return result;
     });
-    store.stageProvenanceAppend(principal, proof, appended, classified, successorId);
+    store.stageProvenanceAppend(principal, proof, history, classified, successorId);
   }
   if (!store.isProvenanceSlotReleased(principal, task.taskId)) {
     const staged = store.readProvenanceAnchor(principal, task.taskId);

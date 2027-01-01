@@ -5,7 +5,7 @@ import { actionClaims } from './action-claims.ts';
 import { conversationRoutes, type ConversationRoute, type Principal, type TelegramPrincipal } from './conversation-routes.ts';
 import { deliveryRecords } from './deliveries.ts';
 import { fileRecords } from './files.ts';
-import { eligibleGeneralReplies, hasHistory, readConfirmedCheckpoint, readExternalSuccessor, retainedHistory, sameIdentity,
+import { eligibleGeneralReplies, hasHistory, readCheckpointWorkspace, readConfirmedCheckpoint, readConversationAppend, readExternalSuccessor, retainedHistory, sameIdentity,
   type ChatObservation, type MessageBody, type MessageIdentity } from './general-checkpoint.ts';
 import { messageRecords } from './messages.ts';
 import { migrate } from './migrations.ts';
@@ -45,7 +45,7 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
     /** Only a live, confirmed part (or an admitted Owner message with a confirmed prompt) is a parent. */
     function listGeneralReplyMappings(principal: TelegramPrincipal, conversationId: string) {
       if (routes.getRoute(principal, conversationId).navigation.kind !== 'main') conflict();
-      const mappings: { messageId: number; museMessageId: string; part: number }[] = [];
+      const mappings: { taskId: string; messageId: number; museMessageId: string; part: number }[] = [];
       for (const task of tasks.listTasks(principal, conversationId)) {
         if (!tasks.isGeneralTextTask(principal, task.taskId)) continue;
         const taskActions = actions.listTaskActions(principal, task.taskId);
@@ -55,7 +55,7 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
           .get(task.taskId, principal.botId);
         if (update && messages.listMessages(principal, task.taskId).some(row =>
           row.role === 'requester' && row.museMessageId === prompt.evidence)) {
-          mappings.push({ messageId: integer(update, 'message_id'), museMessageId: prompt.evidence, part: 0 });
+          mappings.push({ taskId: task.taskId, messageId: integer(update, 'message_id'), museMessageId: prompt.evidence, part: 0 });
         }
         const receipts = new Map(taskActions.filter(action => action.kind === 'delivery').map(action => [action.deliveryId, action]));
         const taskDeliveries = deliveries.listDeliveries(principal, task.taskId);
@@ -69,11 +69,23 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
           const action = receipts.get(delivery.deliveryId);
           const id = Number(action?.evidence);
           if (action?.status === 'confirmed' && Number.isSafeInteger(id) && id > 0 && String(id) === action.evidence && !removed.has(action.evidence)) {
-            mappings.push({ messageId: id, museMessageId: source.museMessageId, part: delivery.part });
+            mappings.push({ taskId: task.taskId, messageId: id, museMessageId: source.museMessageId, part: delivery.part });
           }
         }
       }
       return mappings;
+    }
+
+    function readGeneralReplyIdentity(principal: TelegramPrincipal, taskId: string, museMessageId: string): MessageIdentity | undefined {
+      const task = tasks.getTask(principal, taskId);
+      if (!task.checkpoint) return;
+      const { outgoingId, turn, observation } = readGeneralTurn(principal, task);
+      if (outgoingId === museMessageId) return { id: outgoingId, turn, role: 'user' };
+      const observed = observation?.following.find(row => row.id === museMessageId);
+      if (observed) return observed;
+      const late = database.prepare('SELECT DISTINCT turn_id FROM general_late_replies WHERE owner_id = ? AND message_id = ?')
+        .all(taskId, museMessageId);
+      if (late.length === 1) return { id: museMessageId, turn: text(late[0], 'turn_id'), role: 'assistant' };
     }
 
     function writePromptMapping(principal: Principal, task: Task, outgoingId: string, checkpoint: CheckpointUpdate) {
@@ -145,8 +157,9 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
       if (routes.getRoute(principal, task.conversationId).navigation.kind !== 'main') conflict();
       const ids = new Set<string>();
       const turns = new Set<string>();
-      const checkpoints: { rows: MessageIdentity[]; history: MessageIdentity[]; released: boolean; confirmed: boolean; trimThrough?: number;
-        cancelledUnsent?: true }[] = [];
+      const checkpoints: { rows: MessageIdentity[]; history: MessageIdentity[]; released: boolean; trimThrough?: number;
+        observation?: ChatObservation; cancelledUnsent?: true; workspace?: ReturnType<typeof readCheckpointWorkspace>;
+        completedReplyIds?: string[]; hasConfirmedDelivery?: true }[] = [];
       let heldHandoff: { taskId: string; targetId: string; outgoingId: string; turn: string;
         exactBodies?: MessageBody[]; conversationOnly?: true } | undefined;
       const conversationTasks = tasks.listTasks(principal, task.conversationId);
@@ -167,15 +180,15 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
         if (!previous.checkpoint && !prompt && !durableIds.length) continue;
         const saved: unknown = JSON.parse(previous.checkpoint ?? 'null');
         if (!hasHistory(saved)) conflict();
-        // Only discard a redundant baseline. A failed first prompt may still be our only transcript anchor.
+        // A failed first prompt may still be our only transcript anchor.
         const prior = checkpoints.at(-1);
         const cancelledUnsent = previous.status === 'cancelled' && (prior?.released || prior?.cancelledUnsent) &&
           isCancelledUnsentPrompt(principal, previous.taskId);
-        if (cancelledUnsent && prior?.released &&
-            prior.rows.length === saved.history.length && prior.rows.every((row, i) => sameIdentity(row, saved.history[i]))) continue;
         const rows = [...saved.history];
-        if (prompt) {
-          const { outgoingId, turn, observation } = readConfirmedCheckpoint(saved, prompt.evidence);
+        const checkpoint = prompt && readConfirmedCheckpoint(saved, prompt.evidence);
+        const observation = checkpoint?.observation;
+        if (checkpoint) {
+          const { outgoingId, turn } = checkpoint;
           if (heldDelivery && !observation) conflict();
           heldHandoff = heldDelivery && observation ? { taskId: previous.taskId, targetId: observation.targetId, outgoingId, turn } : undefined;
           rows.push({ id: outgoingId, turn, role: 'user' }, ...(observation?.following ?? []));
@@ -185,8 +198,13 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
           turns.add(row.turn);
         }
         const anchor = provenanceReleased ? readProvenanceAnchor(principal, previous.taskId) : undefined;
-        if (rows.length) checkpoints.push({ rows, history: saved.history, released, confirmed: !!prompt, trimThrough: anchor?.trimThrough,
-          cancelledUnsent: cancelledUnsent ? true : undefined });
+        // Older completed tasks can have stored replies but no following identities in their checkpoint.
+        const completedReplyIds = previous.status === 'completed' && checkpoint ? durableIds.filter(id => id !== checkpoint.outgoingId) : undefined;
+        const hasConfirmedDelivery = completedReplyIds && earlierActions.some(action => action.kind === 'delivery') &&
+          earlierActions.every(action => action.status === 'confirmed');
+        if (rows.length) checkpoints.push({ rows, history: saved.history, released, observation, trimThrough: anchor?.trimThrough,
+          cancelledUnsent: cancelledUnsent ? true : undefined, workspace: cancelledUnsent ? readCheckpointWorkspace(saved) : undefined,
+          completedReplyIds, hasConfirmedDelivery: hasConfirmedDelivery ? true : undefined });
         const external = heldDelivery && readExternalContinuation(principal, previous.taskId);
         if (external) {
           if (!heldHandoff) conflict();
@@ -196,7 +214,7 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
             ids.add(row.id);
             turns.add(row.turn);
           }
-          checkpoints.push({ rows: externalRows, history: external.history, released: true, confirmed: true });
+          checkpoints.push({ rows: externalRows, history: external.history, released: true });
         }
         if (anchor) {
           const [request] = anchor.bodies;
@@ -524,10 +542,14 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
     }
 
     function stageProvenanceAppend(principal: Principal, proof: ReturnType<typeof readProvenanceAnchor>,
-      appended: MessageIdentity[], observed: (MessageIdentity | MessageBody)[], successorId?: string) {
+      current: MessageIdentity[], observed: (MessageIdentity | MessageBody)[], successorId?: string) {
       transaction(database, () => {
         const { task, history, outgoing, following, replies, targetId } = proof;
         const knownIds = new Set(verifyProvenanceReservation(principal, proof, successorId).ids);
+        const { prefix, appended } = readConversationAppend(current, proof, targetId);
+        // Keep newly verified older IDs in the checkpoint even when they are subsequently clipped.
+        const updatedHistory = prefix ? current.slice(0, prefix + history.length).map(({ id, role, turn }) => ({ id, role, turn })) : history;
+        if (prefix && updatedHistory.some(row => row.turn === outgoing.turn)) conflict();
         if ([outgoing, ...following, ...appended].some(row => knownIds.has(row.id))) conflict();
         const next = [...following, ...appended];
         const expected = [...(proof.classified ? [] : following.filter(row => !replies.has(row.id))), ...appended];
@@ -542,7 +564,7 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
             position: ++position, version: 1, content: row.text });
         }
         writeTaskCheckpoint(principal, task.taskId, { expectedRevision: task.checkpointRevision, problemCode: REPLY_PROVENANCE_HELD,
-          checkpoint: JSON.stringify({ history, outgoingId: outgoing.id, turn: outgoing.turn,
+          checkpoint: JSON.stringify({ history: updatedHistory, outgoingId: outgoing.id, turn: outgoing.turn,
             observation: { targetId, following: next, conversationCount: next.length } }) });
       });
     }
@@ -642,9 +664,7 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
       const turns = new Set([...exclusions.turns, ...originalRows.map(row => row.turn)]);
       if (original.pair.some(row => exclusions.ids.includes(row.id) || exclusions.turns.includes(row.turn)) ||
           external.pair.some(row => ids.has(row.id) || turns.has(row.turn))) conflict();
-      const { trim, length } = retainedHistory(external.history,
-        { history: original.history, rows: originalRows, released: true, confirmed: true }, original.targetId);
-      if (trim !== 2 || length !== 40 || external.history.length !== length) conflict();
+      retainedHistory(external.history, { history: original.history, rows: originalRows }, original.targetId);
       return original;
     }
 
@@ -706,7 +726,7 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
       });
     }
 
-    return { ...records, ...actions, listGeneralReplyMappings, listReleasedGeneralTurns, hasReleasedBackgroundProgress, saveLateGeneralReply,
+    return { ...records, ...actions, listGeneralReplyMappings, readGeneralReplyIdentity, listReleasedGeneralTurns, hasReleasedBackgroundProgress, saveLateGeneralReply,
       readReleasedLateProgress,
       confirmLateGeneralReplyDelivery, readLateGeneralReplies, readPendingLateGeneralReply, claimLateGeneralHoldNotice, readTaskRecoverySnapshot,
       readEarlierGeneralHistory, confirmPrompt, reconcileObservedPrompt,

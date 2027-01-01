@@ -280,7 +280,7 @@ function composer(marked = false, rows: object[] = [], columns: MessageElement[]
   return { execute, inspect, editor, editors, location, buttons, links, send, chats, effects, Control, Editor, replaceRoot, state, quoteDom, backgroundDom, commitMutation, documentEvents, highlightRows };
 }
 
-test('General recovers a confirmed operator turn after a 46-to-40 rollover and an assistant append', async () => {
+for (const mode of ['clipped', 'expanded'] as const) test(`General recovers a confirmed operator turn with ${mode} history and one assistant append`, async () => {
   using store = openBridgeStore(':memory:', trustedAccess());
   const principal = owner('bot-a', { kind: 'main' });
   const conversationId = 'general';
@@ -344,21 +344,23 @@ test('General recovers a confirmed operator turn after a 46-to-40 rollover and a
 
   const resumed = await observer.resume(text, outgoing);
   assert.equal(resumed.baseline.messages.length, 46);
-  rows.splice(0, 6);
-  assert.equal(rows.length, 40);
+  if (mode === 'clipped') rows.splice(0, 13);
+  else rows.unshift(message('older-from-scroll', 'assistant', 'older-turn', 'Do not mirror this history'));
+  const retainedStart = mode === 'clipped' ? 0 : 1;
+  const retainedIdentity = history[mode === 'clipped' ? 13 : 0];
   rows.push(appendedRow);
   const expectedRows = rows.slice();
   const read = () => resumed.read(history, outgoing, [first]);
   for (const changed of [
-    [...expectedRows.slice(1), replyRow({ ...appended, id: 'extra' }, 'Extra')],
     [...expectedRows.slice(0, 5), message('foreign', 'assistant', 'foreign-turn'), ...expectedRows.slice(6)],
-    [message(history[6].id, history[6].role, 'conflicting-turn'), ...expectedRows.slice(1)],
+    [...expectedRows.slice(0, retainedStart), message(retainedIdentity.id, retainedIdentity.role, 'conflicting-turn'),
+      ...expectedRows.slice(retainedStart + 1)],
     [...expectedRows.slice(0, -2), appendedRow, replyRow({ ...appended, id: 'extra' }, 'Extra')],
     [...expectedRows.slice(0, -1), message('foreign-user', 'user', 'unknown-turn')],
     [...expectedRows.slice(0, -1), historyRows[1]],
   ]) {
     rows.splice(0, rows.length, ...changed);
-    await assert.rejects(read, /known-history-unverified/u);
+    await assert.rejects(read, /known-history-unverified|Main chat unavailable/u);
   }
   rows.splice(0, rows.length, ...expectedRows);
   const snapshot = await read();
@@ -368,6 +370,12 @@ test('General recovers a confirmed operator turn after a 46-to-40 rollover and a
   assert.equal(readyWithAppend?.busy, false);
   assert.deepEqual(structuredClone(readyWithAppend?.messages.slice(history.length)),
     [{ ...outgoing, text }, { ...first, text: firstText }, { ...appended, text: appendedText }]);
+  if (mode === 'expanded') {
+    const [older] = rows.splice(0, 1);
+    rows.push(older);
+    await assert.rejects(read, /known-history-unverified/u);
+    rows.splice(0, rows.length, ...expectedRows);
+  }
 
   const sent: string[] = [];
   let unchanged: (() => Promise<boolean>) | undefined;
@@ -565,12 +573,13 @@ for (const scenario of ['exact parent', 'recovered split reply', 'held split del
   });
 }
 
-for (const scenario of ['valid', 'hydrated UUID', 'staggered visibility', 'swapped hidden menu', 'swapped hidden preview',
+for (const scenario of ['valid', 'verified quote after clipping', 'hydrated UUID', 'staggered visibility', 'swapped hidden menu', 'swapped hidden preview',
   'missing ownership', 'swapped menu', 'own cleanup', 'foreign draft', 'unknown outgoing shape',
   'foreign', 'wrong preview', 'replaced preview', 'duplicate row menu', 'duplicate Reply', 'document changed'] as const) {
   test(`native Muse quote guards the exact row, preview and composer: ${scenario}`, async () => {
     const text = 'same source\nline';
-    const liveSplit = scenario === 'valid' || scenario === 'hydrated UUID';
+    const clipsAfterVerification = scenario === 'verified quote after clipping';
+    const liveSplit = scenario === 'valid' || clipsAfterVerification || scenario === 'hydrated UUID';
     const parent: MessageIdentity = { id: 'parent', turn: 'turn-parent', role: liveSplit ? 'user' : 'assistant' };
     const other: MessageIdentity = { id: 'other', turn: liveSplit ? parent.turn : 'turn-other', role: 'assistant' };
     const rows = [message(parent.id, parent.role, parent.turn), message(other.id, other.role, other.turn)];
@@ -761,6 +770,16 @@ for (const scenario of ['valid', 'hydrated UUID', 'staggered visibility', 'swapp
         assert.equal(waits, scenario === 'hydrated UUID' ? 2 : 1);
         assert.equal(jumped, 1);
         assert.deepEqual(guards.slice(0, 5), ['read', 'insert', 'insert', 'insert', 'send']);
+        if (clipsAfterVerification) {
+          rows.shift();
+          const read = await chat.read(accepted.baseline.messages, accepted.outgoing, [splitReply]);
+          assert.deepEqual(structuredClone(read.messages[accepted.baseline.messages.length]), structuredClone(accepted.outgoing));
+          const replyRow = rows.at(-1);
+          assert.ok(replyRow);
+          replyRow.dataset.messageTurnId = 'changed-after-quote';
+          await assert.rejects(chat.read(accepted.baseline.messages, accepted.outgoing, [splitReply]), /known-history-unverified/u);
+          replyRow.dataset.messageTurnId = splitReply.turn;
+        }
         const sent: string[] = [];
         await mirrorReplies(context, { ...accepted, live: true }, async (_, reply, action) => {
           assert.equal(action, undefined);
@@ -1494,25 +1513,63 @@ test('managed conversation stages only the presentation text and proves the save
   assert.deepEqual(effects, { writes: 1, inputs: 1, clicks: 1 });
 });
 
-for (const mode of ['exact rollover', 'changed row', 'changed after guard', 'changed target', 'changed document', 'lost insert receipt', 'lost click receipt',
-  'persisted cancellation', 'persisted cancellation with changed row'] as const) {
+for (const mode of ['exact rollover', 'clipped assistant', 'wake clips assistant', 'wake expands prefix', 'insert sees expanded prefix',
+  'post-send clip', 'post-send expansion', 'post-send gap', 'interior relabel', 'unrelated leading assistant', 'new user at insert',
+  'changed row', 'changed after guard', 'changed protected reply', 'changed target', 'changed document', 'lost insert receipt', 'lost click receipt',
+  'persisted cancellation', 'persisted cancellation with clipped assistant', 'persisted cancellation with redundant baseline',
+  'persisted cancellation with expanded prefix', 'persisted cancellation with changed row', 'persisted cancellation with changed target',
+  'persisted cancellation with changed document', 'persisted rebind then cancellation'] as const) {
   test(`ordinary General submission after a released turn handles late rollover (${mode})`, async t => {
     const access = trustedAccess();
     const principal = owner('bot-a', { kind: 'main' });
-    using store = openBridgeStore(':memory:', access);
+    const persisted = mode.startsWith('persisted');
+    const rebindThenCancel = mode === 'persisted rebind then cancellation';
+    using directory = persisted ? mkdtempDisposableSync(join(tmpdir(), 'bridge-rollover-')) : undefined;
+    const database = directory ? join(directory.path, 'bridge.sqlite') : ':memory:';
+    using initialStore = openBridgeStore(database, access);
+    let store = initialStore;
     const { conversationId } = store.saveRoute(principal, { conversationId: 'general', profileId: 'profile-a', title: 'General' });
-    const rows = Array.from({ length: 40 }, (_, index) => message(`history-${index}`, 'assistant', `old-${index}`));
+    const expands = mode.includes('expand') || mode === 'post-send expansion';
+    const clippedLengths: Partial<Record<typeof mode, number>> = {
+      'clipped assistant': 31, 'wake clips assistant': 44, 'persisted cancellation with clipped assistant': 35,
+    };
+    const windowLength = rebindThenCancel ? 57 : expands ? 59 : clippedLengths[mode] ?? 40;
+    const trim = 57 - windowLength;
+    const rows = Array.from({ length: 55 }, (_, index) => message(`history-${index}`, index === trim + 1 ? 'user' : 'assistant',
+      index === trim && mode !== 'unrelated leading assistant' ? `old-${trim - 1}` : `old-${index}`));
     const { inspect, state, editor, effects } = composer(false, rows);
     const stop = new globalThis.AbortController();
-    t.after(() => stop.abort());
+    const firstStop = persisted ? new globalThis.AbortController() : stop;
+    t.after(() => { firstStop.abort(); stop.abort(); });
     const sent: string[] = [], notices: string[] = [], diagnostics: string[] = [], dispatched: string[] = [];
     const insertionClaims: { id: string; historyLength: number }[] = [];
-    const persisted = mode.startsWith('persisted');
+    const clipsAssistant = mode !== 'exact rollover' && mode !== 'persisted cancellation';
+    const duringWake = mode.startsWith('wake');
+    const afterSend = mode.startsWith('post-send');
+    function changeHistory() {
+      assert.equal(rows.length, afterSend ? 59 : 57);
+      if (expands) {
+        rows.unshift(message('scroll-user', 'user', 'scroll-turn', 'Old prompt'), message('scroll-answer', 'assistant', 'scroll-turn', 'Old reply'));
+        return;
+      }
+      rows.splice(0, trim);
+      if (clipsAssistant) rows[0].dataset.messageTurnId = rows[0].dataset.messageId;
+      if (mode === 'interior relabel') rows[2].dataset.messageTurnId = rows[2].dataset.messageId;
+      if (mode === 'changed row' || mode === 'post-send gap') rows[5] = message('unknown', 'user', 'unrelated');
+      if (mode === 'new user at insert') rows.push(message('unexpected-user', 'user', 'other-turn'));
+    }
     let rolloverSeen = false;
     let woke = false;
     let draft: ReturnType<typeof inspectMainChat>;
     const page: ChatPage = {
+      mouse: {
+        async move() { woke = true; if (duringWake) changeHistory(); },
+        async wheel() { assert.fail('Mouse movement is enough to wake this fixture'); },
+      },
       async evaluate(probe: unknown, operation?: unknown, handle?: unknown) {
+        if (probe === inspectMuseConnection) {
+          return rows.length === 57 && !woke ? { status: 'idle', wheel: { x: 20, y: 40, deltaY: 112 } } : { status: 'connected' };
+        }
         assert.equal(probe, inspectMainChat);
         assert.ok(operation && typeof operation === 'object' && 'kind' in operation && typeof operation.kind === 'string');
         const result = inspect({ ...operation, kind: operation.kind }, handle ? draft : undefined);
@@ -1521,6 +1578,7 @@ for (const mode of ['exact rollover', 'changed row', 'changed after guard', 'cha
           rows.push(message(`owner-${index}`, 'user', `turn-${index}`, editor.value),
             message(`reply-${index}`, 'assistant', `turn-${index}`, `Answer ${index}`));
           editor.draft = '';
+          if (index === 2 && afterSend) changeHistory();
           if (index === 2 && mode === 'lost click receipt') throw new Error('Synthetic lost click response');
         }
         return structuredClone(result);
@@ -1533,18 +1591,21 @@ for (const mode of ['exact rollover', 'changed row', 'changed after guard', 'cha
         assert.equal(action.status, 'claimed');
         if (operation.text === 'Next owner input') {
           insertionClaims.push({ id: action.actionId, historyLength: operation.baseline.messages.length });
-          if (!persisted && !rolloverSeen) {
+          if (!persisted && !duringWake && !afterSend && !rolloverSeen) {
             assert.equal(woke, true);
-            assert.equal(rows.length, 42);
-            rows.splice(0, 2); // After wake's refreshed snapshot, before the actual DOM insertion guard.
-            if (mode === 'changed row') rows[5] = message('unknown', 'user', 'unrelated');
+            changeHistory(); // After wake's refreshed snapshot, before the DOM insertion guard.
             rolloverSeen = true;
           }
         }
-        draft = inspect(operation);
-        if (draft === 'idle-rollover-before-insert') {
+        if (rebindThenCancel && operation.text === 'Rejected after rebind') {
+          rows.push(message('unexpected-user', 'user', 'new-turn'));
+          draft = inspect(operation);
+          rows.pop();
+        } else draft = inspect(operation);
+        if (draft && typeof draft === 'object' && 'messages' in draft) {
           assert.deepEqual(effects, { writes: 1, inputs: 1, clicks: 1 });
           if (mode === 'changed after guard') rows[0].dataset.messageTurnId = 'changed-visible-label';
+          if (mode === 'changed protected reply') rows[rows.length - 1].dataset.messageTurnId = 'changed-reply-label';
           if (mode === 'changed target') workspace = { ...workspace, targetId: 'replacement' };
           if (mode === 'changed document') state.timeOrigin++;
           if (mode === 'lost insert receipt') throw new Error('Synthetic lost insert response');
@@ -1554,66 +1615,101 @@ for (const mode of ['exact rollover', 'changed row', 'changed after guard', 'cha
     };
     let workspace = { page, profileId: 'profile-a', targetId: 'original' };
     const ready = async () => ({ status: 'ready' as const, page: workspace });
-    const service = createMessaging({ store, access, signal: stop.signal, report() {}, async notify(text) { notices.push(text); },
+    const bind = () => bindMainChat({ recheckReadyPage: ready, recheckDraftPage: ready }, workspace, () => true,
+      code => diagnostics.push(code));
+    const createService = (signal: AbortSignal) => createMessaging({ store, access, signal, report() {}, async notify(text) { notices.push(text); },
       async send(_, text) { sent.push(text); return String(sent.length); },
       muse: {
-        async prepare() {
-          const bound = bindMainChat({ recheckReadyPage: ready, recheckDraftPage: ready }, workspace, () => true, code => diagnostics.push(code));
-          const chat = await bound.prepare();
-          return { ...chat, async wakeIfIdle() {
-            if (rows.length !== 42 || woke) return;
-            woke = true;
-            return bound.prepare();
-          } };
-        },
+        async prepare() { return bind().prepare(); },
+        async recover() { return bind(); },
         async disconnect() {},
       },
     });
+    const firstService = createService(firstStop.signal);
     const input = (id: number, text: string) => ({ principal, updateId: id, messageId: id, text });
-    await service.receive(input(1, 'First owner input'));
-    await service.drain();
+    await firstService.receive(input(1, 'First owner input'));
+    await firstService.drain();
     const [first] = store.listTasks(principal, conversationId);
     assert.ok(store.isGeneralSlotReleased(principal, first.taskId));
     assert.deepEqual(sent, ['Answer 1']);
     let cancelledId: string | undefined;
-    if (persisted) {
+    if (rebindThenCancel) {
+      firstStop.abort();
+      await firstService.drain();
+      workspace = { ...workspace, targetId: 'replacement' };
+      state.timeOrigin++;
+      initialStore.close();
+    } else if (persisted) {
       const cancelled = store.admitGeneral(principal, { conversationId, updateId: 2, messageId: 2, text: 'Stale cancelled input' });
       assert.equal(cancelled.decision, 'accepted');
       cancelledId = cancelled.task.taskId;
       const history = rows.map(({ dataset }) => ({ id: dataset.messageId, turn: dataset.messageTurnId, role: dataset.messageRole }));
-      history[0].turn = 'retired-label'; // Nonredundant checkpoint; the old leading row is no longer rendered.
+      // Exercise both a redundant baseline and a cancelled baseline from a different viewport.
+      if (mode === 'persisted cancellation with expanded prefix') history.shift();
+      else if (mode !== 'persisted cancellation with redundant baseline') history[0].turn = 'retired-label';
       store.recordTaskCheckpoint(principal, cancelledId, { expectedRevision: 0, checkpoint: JSON.stringify({ history }), problemCode: null });
       const claim = store.claimAction(principal, { kind: 'prompt', taskId: cancelledId }, 'old-worker');
       assert.ok(claim.won);
       store.cancelUnsentPrompt(principal, claim.action.actionId, claim.claimToken, 'muse-rejected-before-insert');
       assert.equal(store.latestGeneralTurn(principal, conversationId)?.taskId, first.taskId);
-      rows.splice(0, 2);
+      firstStop.abort();
+      await firstService.drain();
+      changeHistory();
       if (mode === 'persisted cancellation with changed row') rows[0].dataset.messageTurnId = 'changed-visible-label';
-      await service.receive(input(2, 'Stale cancelled input'));
+      if (mode === 'persisted cancellation with changed target') workspace = { ...workspace, targetId: 'replacement' };
+      if (mode === 'persisted cancellation with changed document') state.timeOrigin++;
+      initialStore.close();
+    }
+    using reopened = persisted ? openBridgeStore(database, access) : undefined;
+    store = reopened ?? initialStore;
+    const service = persisted ? createService(stop.signal) : firstService;
+    if (persisted) {
+      const pollingReady = await service.prepareToPoll(principal);
+      assert.equal(pollingReady, mode !== 'persisted cancellation with changed row');
+      await service.receive(input(2, rebindThenCancel ? 'Rejected after rebind' : 'Stale cancelled input'));
+      if (rebindThenCancel) {
+        await service.drain();
+        const rejected = store.listTasks(principal, conversationId).find(row => row.instruction === 'Rejected after rebind');
+        assert.ok(rejected);
+        cancelledId = rejected.taskId;
+        assert.equal(rejected.status, 'cancelled');
+      }
+      assert.deepEqual(dispatched, ['First owner input']);
+      assert.deepEqual(sent, ['Answer 1']);
     }
     const next = input(3, 'Next owner input');
     await service.receive(next);
     await service.drain();
     await service.receive(next);
-    const task = store.listTasks(principal, conversationId).at(-1);
-    assert.ok(task);
-    assert.equal(task.instruction, next.text);
-    const matches = mode === 'exact rollover' || mode === 'persisted cancellation';
-    const uncertain = mode === 'lost insert receipt' || mode === 'lost click receipt';
-    const actions = store.listTaskActions(principal, task.taskId).filter(row => row.kind === 'prompt');
-    assert.deepEqual(actions.map(({ status, attempt }) => [status, attempt]), mode === 'persisted cancellation with changed row' ? [] :
+    const task = store.listTasks(principal, conversationId).find(row => row.instruction === next.text);
+    const matches = ['exact rollover', 'clipped assistant', 'wake clips assistant', 'wake expands prefix', 'insert sees expanded prefix',
+      'post-send clip', 'post-send expansion',
+      'persisted cancellation', 'persisted cancellation with clipped assistant', 'persisted cancellation with redundant baseline',
+      'persisted cancellation with expanded prefix', 'persisted rebind then cancellation'].includes(mode);
+    const uncertain = mode === 'lost insert receipt' || mode === 'lost click receipt' || mode === 'post-send gap';
+    const blockedOnPrepare = persisted && !matches;
+    if (mode === 'persisted cancellation with changed row') assert.equal(task, undefined);
+    else assert.ok(task);
+    const actions = task ? store.listTaskActions(principal, task.taskId).filter(row => row.kind === 'prompt') : [];
+    assert.deepEqual(actions.map(({ status, attempt }) => [status, attempt]), blockedOnPrepare ? [] :
       [[matches ? 'confirmed' : uncertain ? 'uncertain' : 'failed', 1]]);
-    assert.deepEqual(dispatched, matches || mode === 'lost click receipt' ? ['First owner input', next.text] : ['First owner input']);
+    assert.deepEqual(dispatched, matches || mode === 'lost click receipt' || mode === 'post-send gap' ?
+      ['First owner input', next.text] : ['First owner input']);
     assert.deepEqual(sent, matches ? ['Answer 1', 'Answer 2'] : ['Answer 1']);
-    assert.deepEqual(insertionClaims.map(row => row.historyLength), mode === 'persisted cancellation with changed row' ? [] :
-      mode === 'persisted cancellation' ? [40] : mode === 'exact rollover' || mode === 'lost click receipt' ? [42, 40] : [42]);
+    const effectCount = dispatched.length;
+    assert.deepEqual(effects, { writes: effectCount, inputs: effectCount, clicks: effectCount });
+    assert.deepEqual(insertionClaims.map(row => row.historyLength), blockedOnPrepare ? [] :
+      persisted || duringWake ? [windowLength] : !afterSend && (matches || mode === 'lost click receipt') ? [57, windowLength] : [57]);
     assert.ok(insertionClaims.every(({ id }) => id === actions[0]?.actionId));
-    assert.deepEqual(diagnostics, mode === 'changed row' ? ['chat-changed'] : mode === 'lost insert receipt' ? ['draft-unverified'] :
-      persisted ? [] : mode === 'lost click receipt' ? ['idle-rollover-before-insert', 'page-evaluation'] : ['idle-rollover-before-insert']);
+    assert.deepEqual(diagnostics, ['changed row', 'interior relabel', 'unrelated leading assistant', 'new user at insert',
+      'persisted rebind then cancellation'].includes(mode) ? ['chat-changed'] :
+      mode === 'lost insert receipt' ? ['draft-unverified'] : persisted || duringWake || afterSend ? [] :
+      mode === 'lost click receipt' ? ['idle-rollover-before-insert', 'page-evaluation'] : ['idle-rollover-before-insert']);
     if (matches) {
+      assert.ok(task);
       assert.ok(store.isGeneralSlotReleased(principal, task.taskId));
-      assert.deepEqual(notices, []);
-    } else assert.equal(notices.length, 1);
+      assert.equal(notices.length, rebindThenCancel ? 1 : 0);
+    } else assert.ok(notices.length >= 1);
     if (cancelledId) {
       assert.equal(store.getTask(principal, cancelledId).status, 'cancelled');
       assert.equal(store.listTaskActions(principal, cancelledId)[0].evidence, 'muse-rejected-before-insert');
@@ -1625,7 +1721,7 @@ for (const mode of ['exact rollover', 'changed row', 'changed after guard', 'cha
 
 for (const mode of ['verified', 'foreign draft', 'document changed', 'interior relabel', 'unknown user', 'lost evaluation'] as const) {
   test(`conversation Send rechecks the owned draft after Stop (${mode})`, async () => {
-    const rows = Array.from({ length: 40 }, (_, index) => message(`old-${index}`, 'assistant', `turn-${index}`));
+    const rows = Array.from({ length: 40 }, (_, index) => message(`old-${index}`, 'assistant', index >= 1 && index <= 3 ? 'leading-turn' : `turn-${index}`));
     const { inspect, state, buttons, send, effects, editor } = composer(true, rows);
     const text = 'Owner input';
     let draft: ReturnType<typeof inspectMainChat>;
@@ -1655,8 +1751,8 @@ for (const mode of ['verified', 'foreign draft', 'document changed', 'interior r
         if (++insertions === 1) {
           state.busy = true;
           rows.splice(0, 2);
-          rows[0].dataset.messageTurnId = 'leading-one';
-          rows[1].dataset.messageTurnId = 'leading-two';
+          rows[0].dataset.messageTurnId = rows[0].dataset.messageId;
+          rows[1].dataset.messageTurnId = rows[0].dataset.messageId;
           if (mode === 'interior relabel') rows[3].dataset.messageTurnId = 'interior';
           rows.push(message('first-append', mode === 'unknown user' ? 'user' : 'assistant', 'independent'),
             message('second-append', 'assistant', 'another-turn'));
@@ -2372,12 +2468,12 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
     const { principal } = input;
     const bounded = mode === 'bounded history' || mode === 'bounded history with internal gap';
     const checkpointHistory = Array.from({ length: 40 }, (_, index) => ({
-      id: `saved-${index}`, turn: `saved-turn-${index}`, role: index < 4 || index % 2 ? 'assistant' : 'user',
+      id: `saved-${index}`, turn: index >= 1 && index <= 3 ? 'saved-turn-2' : `saved-turn-${index}`, role: index < 4 || index % 2 ? 'assistant' : 'user',
     }));
     const previousOutgoing = { id: 'prior-out', turn: 'prior-turn', role: 'user' };
     const history = bounded ? [...checkpointHistory.slice(2), previousOutgoing,
       { id: 'new-to-checkpoint', turn: 'prior-turn', role: 'assistant' }].map(({ id, turn, role }, index) =>
-      message(id, role, index < 2 ? `alias-${index}` : turn)) : restoredRows();
+      message(id, role, index < 2 ? 'saved-2' : turn)) : restoredRows();
     if (mode === 'bounded history with internal gap') history[8] = message('replacement', 'assistant', 'replacement-turn');
     const rows = [...history];
     const { inspect, editor, effects } = composer(false, rows);
@@ -2400,7 +2496,7 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
       mode === 'lost receipt' || mode === 'bounded history';
     const priorRows = [message('late-retired-turn', 'assistant', 'saved-turn-0'),
       message('late-retired-alias-turn', 'assistant', 'saved-turn-2'),
-      message('late-visible-alias-turn', 'assistant', 'alias-0'),
+      message('late-visible-alias-turn', 'assistant', 'saved-2'),
       message('fresh-sibling', 'assistant', 'previously-unseen-label'),
       message('durable-only-id', 'assistant', 'previously-unseen-label'),
       message('fresh-sibling-on-outgoing', 'assistant', 'current'), message('saved-1', 'assistant', 'current')];
