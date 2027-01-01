@@ -42,7 +42,7 @@ Gunakan satu aturan untuk semua kanal yang membutuhkannya. Misalnya, Telegram da
 
 [Chat Telegram](../BRIDGEMUSE.md#ft01) · [Peta persyaratan](PRD.md#peta-persyaratan) · **VS1 lulus pada baseline, terbuka kembali pada kandidat saat ini.** Mandat [add-telegram-text-chat](../openspec/changes/add-telegram-text-chat/tasks.md) dan uji nonproduksi terbatas oleh Devo; bukan izin publikasi atau deploy.
 
-**Fokus:** [Rencana lengkap FT01, hasil A–D dan rujukan resmi](FT01.md). Mulai dari koneksi Telegram → recovery pengiriman → startup browser → latensi → penerimaan live. Devo menangani uji operator; Owner hanya untuk input asli di akhir. `puppeteer-core@25.3.0` kini dependensi runtime langsung selain SDK 1Browser. npm boleh berbagi satu salinan versi identik.
+**Fokus:** [Sederhanakan FT01 menjadi mirror pesan sebelum menutup VS3](FT01.md#rencana-aktif-mirror-pesan-sebelum-menutup-vs3). Langkah berikutnya: selaraskan change OpenSpec aktif, bukan menambah pengecualian untuk pola tugas Muse. Devo menangani uji operator; Owner hanya untuk input asli di akhir. `puppeteer-core@25.3.0` kini dependensi runtime langsung selain SDK 1Browser. npm boleh berbagi satu salinan versi identik.
 
 **Diagnostik 31 Desember 2026, sesi 21:02 WIB:** Ada timeout koneksi Telegram yang dapat direproduksi, bukan bukti sebab pasti insiden lama. D berhasil menerima input asli, mengirim satu prompt dan satu balasan terkonfirmasi (ID 39), lalu melepas slot. Pengujian memakai store terpisah, tab lama terverifikasi dan opsi jaringan sementara setelah startup biasa gagal. Receiver uji berhenti. Store lama masih tertahan. Belum lulus melalui `npm start` standar; jangan menandai 1.7 selesai.
 
