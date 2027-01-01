@@ -32,12 +32,15 @@ export class TelegramRateLimited extends Error {
 }
 
 export function generalSender(api: TelegramApi, botId: string, ownerId: string) {
-  return async (destination: Task['destination'], text: string, change?: TextPartChange) => {
+  return async (destination: Task['destination'], text: string, change?: TextPartChange, replyToMessageId?: number) => {
     if (destination.kind !== 'telegram' || destination.botId !== botId || destination.chatId !== ownerId ||
         destination.location.kind !== 'main') throw new TelegramDeliveryFailure('destination-mismatch');
     const { chatId } = destination;
     const options = { link_preview_options: { is_disabled: true } };
     const messageId = Number(change?.messageId);
+    if (replyToMessageId !== undefined && (change || !Number.isSafeInteger(replyToMessageId) || replyToMessageId <= 0)) {
+      throw new TelegramDeliveryFailure('mapping-invalid');
+    }
     if (change && (!Number.isSafeInteger(messageId) || messageId <= 0 || String(messageId) !== change.messageId)) {
       throw new TelegramDeliveryFailure('mapping-invalid');
     }
@@ -47,7 +50,8 @@ export function generalSender(api: TelegramApi, botId: string, ownerId: string) 
         throw new TelegramDeliveryFailure('receipt-invalid');
       }
       const sent = change ? await api.editMessageText?.(chatId, messageId, text, options) :
-        await api.sendMessage(chatId, text, options);
+        await api.sendMessage(chatId, text, replyToMessageId === undefined ? options : { ...options,
+          reply_parameters: { message_id: replyToMessageId, allow_sending_without_reply: false } });
       if (!sent || sent === true || !Number.isSafeInteger(sent.message_id) || sent.message_id <= 0 || sent.chat?.type !== 'private' ||
           String(sent.chat.id) !== chatId || (change && sent.message_id !== messageId)) {
         throw new TelegramDeliveryFailure('receipt-invalid');

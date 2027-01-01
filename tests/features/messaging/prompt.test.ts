@@ -26,7 +26,8 @@ test('an idle workspace that cannot wake stops before claiming or submitting the
   assert.equal(store.getTask(principal, task.taskId).checkpoint, null);
 });
 
-for (const mode of ['released', 'held delivery', 'changed turn', 'new row', 'unknown failure'] as const) {
+for (const mode of ['released', 'held delivery', 'changed turn', 'new row', 'unknown failure',
+  'quoted parent proved', 'quoted parent wrong', 'quoted parent absent'] as const) {
   test(`post-wake 44-to-40 rollover after a cancelled attempt (${mode})`, async () => {
     using store = openBridgeStore(':memory:', trustedAccess());
     const principal = owner('bot-a', { kind: 'main' });
@@ -34,6 +35,7 @@ for (const mode of ['released', 'held delivery', 'changed turn', 'new row', 'unk
     const targetId = 'original-target';
     const signal = { aborted: false };
     const held = mode === 'held delivery';
+    const isQuoted = mode.startsWith('quoted parent');
     store.saveRoute(principal, { conversationId, profileId: 'profile-a', title: 'General' });
     const original = store.admitGeneral(principal, { conversationId, updateId: 1, messageId: 1, text: 'Original' });
     assert.equal(original.decision, 'accepted');
@@ -77,21 +79,24 @@ for (const mode of ['released', 'held delivery', 'changed turn', 'new row', 'unk
     const fresh = stale.slice(4);
     if (mode === 'changed turn') fresh[0] = { ...fresh[0], turn: 'different' };
     if (mode === 'new row') fresh[1] = { ...fresh[1], id: 'unexpected' };
+    const parent: MessageIdentity = { id: request.id, turn: request.turn, role: request.role };
+    const replyTo = mode === 'quoted parent proved' ? parent : mode === 'quoted parent wrong' ? reply : undefined;
     const outgoing: ChatMessage = { id: 'next', turn: 'next-turn', role: 'user', text: next.task.instruction };
     let submits = 0;
     const refreshed: MainChat = {
       targetId, baseline: { messages: fresh, documentEpoch: 1, busy: false },
-      async submit(_text, _signal, bodies) {
+      async submit(_text, _signal, bodies, _timing, _conversationOnly, _historyLength, replyParent) {
         assert.deepEqual(bodies, held ? [request, reply] : undefined);
+        assert.deepEqual(replyParent, isQuoted ? parent : undefined);
         assert.deepEqual(JSON.parse(store.getTask(principal, next.task.taskId).checkpoint ?? 'null').history,
           fresh.map(({ id, turn, role }) => ({ id, turn, role })));
         submits++;
       },
-      async read() { return { busy: true, messages: [...fresh, outgoing] }; },
+      async read() { return { busy: true, messages: [...fresh, { ...outgoing, replyTo }] }; },
       async readReady() { return this.baseline; },
       async waitForChange() { assert.fail('Unexpected wait'); },
     };
-    const result = submitPrompt({ store, principal, task: next.task, signal }, {
+    const result = submitPrompt({ store, principal, task: next.task, signal, replyToMessageId: isQuoted ? 1 : undefined }, {
       async prepare() {
         return { ...refreshed, baseline: { ...refreshed.baseline, messages: stale },
           async wakeIfIdle() { return refreshed; }, async submit() { assert.fail('Stale submit closure'); } };
@@ -99,9 +104,14 @@ for (const mode of ['released', 'held delivery', 'changed turn', 'new row', 'unk
       async recover() { return { ...refreshed, async resume() { return refreshed; } }; },
       async disconnect() {},
     });
-    if (mode === 'released' || held) {
+    if (mode === 'released' || held || mode === 'quoted parent proved') {
       assert.equal((await result)?.outgoing.id, outgoing.id);
       assert.equal(submits, 1);
+      assert.equal(store.listTaskActions(principal, next.task.taskId)[0]?.status, 'confirmed');
+    } else if (isQuoted) {
+      await assert.rejects(result, /Prompt unconfirmed/u);
+      assert.equal(submits, 1);
+      assert.equal(store.listTaskActions(principal, next.task.taskId)[0]?.status, 'uncertain');
     } else {
       await assert.rejects(result, /known-history-unverified/);
       assert.deepEqual(store.listTaskActions(principal, next.task.taskId), []);

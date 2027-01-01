@@ -5,6 +5,7 @@ export interface GeneralText {
   updateId: number;
   messageId: number;
   text: string;
+  replyToMessageId?: number;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -27,8 +28,14 @@ export function readGeneralText(botId: string, update: unknown): GeneralText | u
       'edit_date' in message || typeof text !== 'string' || !text.trim() || text.trimStart().startsWith('/')) return;
   if (entities !== undefined && (!Array.isArray(entities) || entities.some(entity =>
     !isObject(entity) || entity.type === 'bot_command'))) return;
+  const parent = message.reply_to_message;
+  const replyToMessageId = !('external_reply' in message) && isObject(parent) && isObject(parent.chat) &&
+    parent.chat.id === chat.id && parent.chat.type === 'private' && positiveId(parent.message_id) &&
+    parent.message_id < message.message_id && !('message_thread_id' in parent) && !('is_topic_message' in parent) &&
+    !('direct_messages_topic' in parent) && !('business_connection_id' in parent) ? parent.message_id : undefined;
   return {
     updateId: update.update_id, messageId: message.message_id, text,
+    ...(replyToMessageId === undefined ? {} : { replyToMessageId }),
     principal: { kind: 'telegram', botId, senderUserId: String(from.id), chatId: String(chat.id),
       chatType: chat.type, location: { kind: 'main' } },
   };

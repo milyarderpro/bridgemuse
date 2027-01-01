@@ -24,8 +24,13 @@ type Destination = { kind: 'agent'; agentId: string } & AgentOrigin
 
 export type TaskStatus = 'queued' | 'running' | 'waiting-input' | 'completed' | 'failed' | 'cancelled';
 
+// Correlated with the task row; an ID prefix alone cannot grant General execution rights.
+const GENERAL_TEXT_ORIGIN = `(EXISTS (SELECT 1 FROM telegram_updates WHERE task_id = tasks.task_id
+  AND conversation_id = tasks.conversation_id) OR EXISTS (SELECT 1 FROM general_operator_probes WHERE task_id = tasks.task_id))`;
+
 // A changed checkpoint, message set or delivery set invalidates the release proof.
-const GENERAL_RELEASE_SNAPSHOT = `status = 'running' AND EXISTS (
+const GENERAL_RELEASE_SNAPSHOT = `status = 'running' AND ${GENERAL_TEXT_ORIGIN}
+  AND EXISTS (SELECT 1 FROM action_claims WHERE task_id = tasks.task_id AND kind = 'prompt' AND status = 'confirmed') AND EXISTS (
   SELECT 1 FROM general_slot_releases AS release WHERE release.task_id = tasks.task_id
     AND release.checkpoint_revision = tasks.checkpoint_revision
     AND release.message_versions = (SELECT count(*) FROM message_versions WHERE task_id = tasks.task_id)
@@ -43,13 +48,10 @@ export const GENERAL_CHAT_RELEASED = `(${GENERAL_SLOT_RELEASED}) OR (${GENERAL_P
 
 export const GENERAL_DELIVERY_HELD = 'telegram-delivery-held';
 export const GENERAL_HELD_DELIVERY_RELEASED = `${GENERAL_RELEASE_SNAPSHOT} AND problem_code IS '${GENERAL_DELIVERY_HELD}'
-  AND EXISTS (SELECT 1 FROM action_claims WHERE task_id = tasks.task_id AND kind = 'prompt' AND status = 'confirmed')
   AND NOT EXISTS (SELECT 1 FROM action_claims WHERE task_id = tasks.task_id AND status <> 'confirmed'
     AND NOT (kind = 'delivery' AND status = 'uncertain'))`;
 
-// Correlated with the task row; an ID prefix alone cannot grant General execution rights.
-const GENERAL_TEXT_ORIGIN = `(EXISTS (SELECT 1 FROM telegram_updates WHERE task_id = tasks.task_id
-  AND conversation_id = tasks.conversation_id) OR EXISTS (SELECT 1 FROM general_operator_probes WHERE task_id = tasks.task_id))`;
+export const GENERAL_PROMPT_SLOT_RELEASED = `(${GENERAL_CHAT_RELEASED}) OR (${GENERAL_HELD_DELIVERY_RELEASED})`;
 
 const CANCELLED_WITHOUT_PROMPT_EFFECT = `status = 'cancelled' AND NOT EXISTS (
   SELECT 1 FROM action_claims WHERE task_id = tasks.task_id AND NOT (kind = 'prompt' AND status = 'failed'
@@ -141,7 +143,7 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
   function listActiveGeneralTasks(principal: TelegramPrincipal, conversationId: string): Task[] {
     if (principal.kind !== 'telegram' || routes.getRoute(principal, conversationId).navigation.kind !== 'main') denied();
     return database.prepare(`${selectTask} WHERE conversation_id = ? AND status IN ('queued', 'running', 'waiting-input')
-      AND NOT (${GENERAL_CHAT_RELEASED}) AND NOT (${GENERAL_HELD_DELIVERY_RELEASED})
+      AND NOT (${GENERAL_PROMPT_SLOT_RELEASED})
       AND ${GENERAL_TEXT_ORIGIN} ORDER BY queue_position`).all(conversationId).map(readTask);
   }
 
@@ -191,7 +193,8 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
   }
 
   function occupiedGeneralSlot(conversationId: string, allowHeldDelivery: 'none' | 'external' | 'all') {
-    return database.prepare(`SELECT problem_code FROM tasks WHERE conversation_id = ?
+    return database.prepare(`SELECT problem_code, EXISTS (SELECT 1 FROM action_claims WHERE task_id = tasks.task_id
+      AND status = 'uncertain') AS uncertain FROM tasks WHERE conversation_id = ?
       AND status NOT IN ('completed', 'failed', 'cancelled') AND NOT (${GENERAL_CHAT_RELEASED})
       AND NOT ((${GENERAL_HELD_DELIVERY_RELEASED}) AND (? = 'all' OR (? = 'external' AND EXISTS (
         SELECT 1 FROM general_external_successors WHERE task_id = tasks.task_id)))) LIMIT 1`)
@@ -210,7 +213,7 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
       const request: TaskInput = { taskId: id, requestId: id, instruction: input.text, conversationId, inputCount: 0, mode: 'manual' };
       validateTask(principal, request);
       const active = occupiedGeneralSlot(conversationId, 'external');
-      if (active) return { decision: active.problem_code ? 'held' : 'busy' };
+      if (active) return { decision: active.problem_code || active.uncertain ? 'held' : 'busy' };
       const task = insertTask(principal, request);
       database.prepare('INSERT INTO general_operator_probes (task_id) VALUES (?)').run(task.taskId);
       return { decision: 'accepted', task };
@@ -261,7 +264,7 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
       if (task && task.taskId !== taskId) conflict();
       database.prepare(`INSERT INTO telegram_updates (bot_id, update_id, conversation_id, message_id, task_id)
         VALUES (?, ?, ?, ?, ?)`).run(principal.botId, updateId, conversationId, messageId, task?.taskId ?? null);
-      if (!task) return { decision: holdForLogin || active?.problem_code ? 'held' : 'busy' };
+      if (!task) return { decision: holdForLogin || active?.problem_code || active?.uncertain ? 'held' : 'busy' };
       return { decision: 'accepted', task };
     });
   }

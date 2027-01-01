@@ -3,7 +3,7 @@ import type { BrowserSession } from '../browser/browser-session.ts';
 import type { WorkspaceStage } from '../browser/local-browser-platform.ts';
 import type { BlockReason, ProfilePage } from '../browser/session-control.ts';
 import type { AgentProfile } from '../config/account-access.ts';
-import { OBSERVED_HISTORY_WINDOW, readConversationAppend, retainedHistory, type MessageBody, type MessageIdentity } from '../database/general-checkpoint.ts';
+import { OBSERVED_HISTORY_WINDOW, readConversationAppend, retainedHistory, sameIdentity, type MessageBody, type MessageIdentity } from '../database/general-checkpoint.ts';
 import type { MuseEvaluationPage } from './muse-session.ts';
 
 export type { MessageIdentity } from '../database/general-checkpoint.ts';
@@ -13,17 +13,21 @@ export type ChatMessage = MessageBody;
 export interface MessageExclusions {
   ids: string[];
   turns: string[];
+  allowReusedAssistantTurns?: true;
 }
 
 export interface ChatBaseline {
   messages: MessageIdentity[];
   busy: boolean;
   documentEpoch?: number;
+  /** The committed body that accompanied the verified background composer; no task provenance. */
+  backgroundProgress?: ChatMessage;
 }
 
 export interface ChatSnapshot extends ChatBaseline {
   messages: (MessageIdentity | ChatMessage)[];
   pendingOutgoing?: true;
+  activity?: 'responding' | 'background' | 'waiting-owner' | 'failed';
 }
 
 export class BusyChat extends Error {}
@@ -35,15 +39,25 @@ const CONVERSATION_BUSY_POLL_MS = 250;
 
 type ReadOperation = { kind: 'read'; history?: MessageIdentity[]; outgoing?: MessageIdentity;
   following?: MessageIdentity[]; exclusions?: MessageExclusions; captureDocument?: boolean;
-  anchor?: { documentEpoch: number; text: string }; checkReady?: true;
+  anchor?: { documentEpoch: number; text: string; confirmedOutgoing?: MessageIdentity }; checkReady?: true;
+  quoteParent?: MessageIdentity; verifiedQuote?: { outgoing: MessageIdentity; parent: MessageIdentity };
   heldTranscript?: { documentEpoch: number; bodies: readonly ChatMessage[]; conversationRows?: MessageIdentity[] } };
-type WriteOperation = { kind: 'insert' | 'send'; baseline: ChatBaseline; text: string; heldBodies?: readonly ChatMessage[];
-  conversation?: 'check' | 'observe' | 'release'; rolloverWindow?: number };
-type UiProbe = { kind: 'preflight'; allowBusyObservation?: true };
+export interface HeldQuotedPrompt {
+  documentEpoch: number;
+  history: MessageIdentity[];
+  outgoing: MessageIdentity;
+  text: string;
+  parent: MessageIdentity;
+  following?: MessageIdentity[];
+  exclusions?: MessageExclusions;
+}
+type WriteOperation = { kind: 'insert' | 'send' | 'quote-menu' | 'quote-menu-ready' | 'quote-select' | 'quote-ready' | 'quote-cleanup'; baseline: ChatBaseline; text: string; heldBodies?: readonly ChatMessage[];
+  conversation?: 'check' | 'observe' | 'release'; rolloverWindow?: number; replyParent?: MessageIdentity };
+type UiProbe = { kind: 'preflight'; allowBusyObservation?: true; requireIdle?: true };
 const UI_STATUSES = ['ready', 'not-main', 'page-obstructed', 'editor-unsafe', 'login-conflict', 'busy',
   'composer-unverified', 'composer-changed', 'draft-mismatch', 'chat-changed', 'chats-unverified',
   'send-missing', 'send-ambiguous', 'send-disabled', 'send-unbound', 'input-unavailable', 'conversation-busy', 'conversation-released',
-  'idle-rollover-before-insert'] as const;
+  'idle-rollover-before-insert', 'quote-unverified', 'quote-menu-open', 'quote-selected'] as const;
 export type UiStatus = typeof UI_STATUSES[number];
 export type SendProblem = Exclude<UiStatus, 'ready'> | BlockReason | 'workspace-changed' | 'workspace-unverified' |
   'draft-unverified' | 'send-unverified' | 'page-evaluation';
@@ -53,8 +67,35 @@ interface InsertedDraft {
   root: Element;
   editor: HTMLTextAreaElement;
   used: boolean;
+  backgroundStop?: HTMLElement;
+  quote?: QuoteSelection;
 }
-type ChatInspection = ChatSnapshot | UiStatus | InsertedDraft | undefined;
+interface QuoteSelection {
+  source: HTMLElement;
+  button: HTMLElement;
+  sourceText: string;
+  composer: Element;
+  editor: HTMLTextAreaElement;
+  menu?: HTMLElement;
+  selected?: true;
+  preview?: { dismiss: HTMLElement; ancestors: Element[]; body?: HTMLElement };
+  interrupted?: boolean;
+  capture?: () => void;
+  stopCapture?: () => void;
+  stopWatching?: () => void;
+}
+interface NativeUserQuote {
+  header: Element;
+  button: HTMLButtonElement;
+  body: Element;
+  paragraph: HTMLElement;
+}
+interface NativeJumpEvidence extends NativeUserQuote {
+  sourceRow: HTMLElement;
+  rows: HTMLElement[];
+  identities: MessageIdentity[];
+}
+type ChatInspection = ChatSnapshot | UiStatus | InsertedDraft | QuoteSelection | undefined;
 interface DraftHandle {
   evaluate(inspect: (result: ChatInspection) => UiStatus | ChatSnapshot | undefined |
     Promise<UiStatus | ChatSnapshot | undefined>): Promise<UiStatus | ChatSnapshot | undefined>;
@@ -87,8 +128,11 @@ export class PromptRejectedBeforeInsert extends Error {
 export class ConversationAppendedBeforeSend extends Error {}
 
 /** Runs inside the managed page. Never navigate, alter a foreign draft or guess a control. */
-export function inspectMainChat(operation: ReadOperation | WriteOperation | UiProbe, draft?: ChatInspection,
-  scope: Window = window): ChatInspection {
+export function inspectMainChat(operation: ReadOperation, draft?: NativeJumpEvidence,
+  scope?: Window): ChatSnapshot | Promise<ChatSnapshot | undefined> | undefined;
+export function inspectMainChat(operation: WriteOperation | UiProbe, draft?: ChatInspection, scope?: Window): ChatInspection;
+export function inspectMainChat(operation: ReadOperation | WriteOperation | UiProbe, draft?: ChatInspection | NativeJumpEvidence,
+  scope: Window = window): ChatInspection | Promise<ChatSnapshot | undefined> {
   const { document, location } = scope;
   const blocked = (status: UiStatus) => operation.kind === 'read' ? undefined : status;
   if (scope.top !== scope || location.origin !== 'https://muse.ai' || location.pathname !== '/' ||
@@ -102,6 +146,11 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   }
   const visible = (element: Element) => element.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
     element.getClientRects().length > 0;
+  const quoteSelector = '[aria-label="Dismiss quote"]';
+  const quoteButtons = () => Array.from(document.querySelectorAll<HTMLElement>(quoteSelector));
+  const needsOwnQuote = operation.kind !== 'read' && operation.kind !== 'preflight' && operation.replyParent &&
+    (operation.kind === 'insert' || operation.kind === 'send' || operation.kind === 'quote-ready' || operation.kind === 'quote-cleanup');
+  if (!needsOwnQuote && quoteButtons().length) return blocked('quote-unverified');
   const editors = Array.from(document.querySelectorAll('textarea')).filter(visible);
   const [editor] = editors;
   if (editors.length !== 1 || !editor.matches('textarea[data-hatch-composer-prehydration-input]:enabled') ||
@@ -111,6 +160,17 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   }
   // Never inspect labels inside a restored message, or a control wrapping the transcript.
   const messageSelector = '[data-message-id], [data-message-role="user"], [data-message-role="assistant"]';
+  const unsafeRoot = 'button, a, input, textarea, select, form, [role], [contenteditable], [tabindex], [onclick], ' +
+    'nav, aside, menu, details, summary, img, svg, canvas, audio, video, iframe, object, embed, script, style, template, ' +
+    '[hidden], [aria-hidden="true"], [data-activity-id], [data-hatch-activity], [data-hatch-surrogate]';
+  const unsafe = `${unsafeRoot}, [data-message-id]`;
+  if (operation.kind === 'quote-cleanup') {
+    const selection = draft && typeof draft === 'object' && 'source' in draft ? draft : undefined;
+    if (!operation.replyParent || expectedEpoch === undefined || !selection || selection.interrupted || selection.editor !== editor ||
+        editor.closest('[data-hatch-composer-root]') !== selection.composer) return 'quote-unverified';
+    verifiedQuotePreview(selection)?.dismiss.click();
+    return 'quote-unverified';
+  }
   const presentationItem = 'div[data-message-item][data-message-has-presentation]';
   const presentationUnsafe = '[role], [contenteditable], [onclick], [formaction], [data-message-id], ' +
     '[data-hatch-plain-text], [data-hatch-markdown-streaming]';
@@ -129,19 +189,58 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   if (chats.length !== 1 || chats[0].closest('[inert], [aria-disabled="true"], :disabled, [data-message-id]')) {
     return blocked('chats-unverified');
   }
-  const busy = !!document.querySelector('[aria-label="Stop"], [aria-label="Stop task"]');
-  const observesBusy = operation.kind === 'preflight' && operation.allowBusyObservation && busy;
+  const composerStop = controls.some(control => control.getAttribute('aria-label') === 'Stop' &&
+    control.closest('[data-hatch-composer-root], [data-hatch-composer-chrome], form')?.contains(editor));
+  const streamingRows = Array.from(document.querySelectorAll('[data-hatch-markdown-streaming="true"]')).flatMap(body => {
+    const row = body.closest('[data-message-role="assistant"]');
+    return row && visible(body) && !body.closest('aside, nav, [role="menu"]') ? [row] : [];
+  });
+  const foregroundBusy = composerStop || !!document.querySelector(
+    '[aria-label="Stop"], [data-hatch-composer-action="stop"], [data-pel-click="chat_stop_response"], [data-hatch-markdown-streaming="true"]');
+  const taskStops = document.querySelectorAll<HTMLElement>('[aria-label="Stop task"], [data-pel-click="status_activity_stop_click"]');
+  const [taskStop] = taskStops;
+  const busySignal = foregroundBusy || taskStops.length > 0;
+  if (operation.kind === 'preflight' && operation.requireIdle && busySignal) return 'busy';
+  const observesBusy = operation.kind === 'preflight' && operation.allowBusyObservation && busySignal;
   const checksOwnedConversation = operation.kind === 'send' && operation.conversation !== undefined;
   const cannotClick = checksOwnedConversation && operation.conversation !== 'check';
-  const checksComposer = operation.kind !== 'read' || operation.checkReady;
+  const composerSelector = 'div[data-hatch-composer-chrome][data-hatch-composer-variant]';
+  const backgroundComposer = editor.closest('[data-hatch-composer-root="true"]');
+  const backgroundChrome = editor.closest('div[data-hatch-composer-chrome="true"][data-hatch-composer-variant="default"]');
+  const taskPanel = taskStop?.closest('div[data-slot="collapsible-content"][data-state="open"]');
+  const timeline = taskPanel?.parentElement?.closest('[data-pel-impression="timeline_impression"]');
+  // Muse hides the timeline cancel affordance under an opacity-zero wrapper. It is only
+  // a task marker, never a click target. Require its open, visible panel and laid-out button.
+  const taskWrapper = taskStop?.parentElement?.parentElement;
+  const passiveTaskMarker = taskWrapper && taskPanel && visible(taskPanel) &&
+    taskWrapper.matches('div') && taskStop.parentElement?.matches('span') &&
+    taskPanel.contains(taskWrapper) && scope.getComputedStyle(taskWrapper).opacity === '0' &&
+    taskStop.checkVisibility({ visibilityProperty: true }) && taskStop.getClientRects().length > 0 &&
+    !taskStop.closest('[inert], [aria-disabled="true"], :disabled');
+  const isBackgroundCandidate = !foregroundBusy && taskStops.length === 1 &&
+    taskStop.matches('button[aria-label="Stop task"][data-pel-click="status_activity_stop_click"]') && (isActionable(taskStop) || passiveTaskMarker) &&
+    !!timeline &&
+    !taskStop.closest('[data-hatch-composer-root], [data-hatch-composer-chrome], form, [data-hatch-markdown-streaming], ' +
+      '[data-hatch-plain-text], [aria-hidden="true"], aside, nav, [role="menu"]') &&
+    !!backgroundComposer && !!backgroundChrome &&
+    !backgroundComposer.closest('[inert], [aria-disabled="true"], [aria-hidden="true"], [data-message-id]') &&
+    !backgroundComposer.contains(timeline) && !backgroundChrome.contains(timeline) &&
+    document.querySelectorAll('[data-hatch-composer-root]').length === 1 &&
+    editor.matches('textarea[data-hatch-composer-prehydration-input="true"]') &&
+    (operation.kind === 'send' || ['chat_tap_attachment', 'chat_tap_dictation'].every(action => {
+      const buttons = document.querySelectorAll<HTMLElement>(`[data-pel-click="${action}"]`);
+      return buttons.length === 1 && buttons[0].matches('button') && isActionable(buttons[0]) &&
+        !buttons[0].closest('[aria-hidden="true"]') &&
+        backgroundComposer.contains(buttons[0]);
+    }));
+  const checksComposer = operation.kind !== 'read' || operation.checkReady || isBackgroundCandidate;
   const sends = !checksComposer || observesBusy ? controls.filter(control => control.getAttribute('aria-label') === 'Send') :
     allControls.filter(control => labels(control).some(label => label && /^send$/iu.test(label.trim())));
   const [send] = sends;
   let root: Element | null = null;
   if (checksComposer) {
     if (!checksOwnedConversation && sends.length > 1) return blocked('send-ambiguous');
-    if (busy && !observesBusy && !checksOwnedConversation) return blocked('busy');
-    const composerSelector = 'div[data-hatch-composer-chrome][data-hatch-composer-variant]';
+    if (busySignal && !isBackgroundCandidate && !observesBusy && !checksOwnedConversation) return blocked('busy');
     const markedRoots = Array.from(document.querySelectorAll(composerSelector)).filter(visible);
     const markedRoot = editor.closest(composerSelector);
     const form = editor.form;
@@ -155,7 +254,14 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
         root.closest('[inert], [aria-disabled="true"], [data-message-id]')) return blocked('composer-unverified');
     if (operation.kind === 'send' && (!draft || typeof draft !== 'object' || !('root' in draft) ||
         draft.used || draft.root !== root || draft.editor !== editor)) return blocked('composer-changed');
-    if (busy && checksOwnedConversation) return 'conversation-busy';
+    if (busySignal && !isBackgroundCandidate && checksOwnedConversation) return 'conversation-busy';
+    if (isBackgroundCandidate && !observesBusy && operation.kind !== 'send' && send) return blocked('busy');
+    if (isBackgroundCandidate && operation.kind === 'send' && !cannotClick) {
+      const exactSends = document.querySelectorAll('[aria-label="Send"]');
+      if (exactSends.length > 1) return 'send-ambiguous';
+      if (!send) return 'send-missing';
+      if (exactSends[0] !== send || !backgroundComposer.contains(send) || send.closest('[aria-hidden="true"]')) return 'send-unbound';
+    }
     if (sends.length > 1) return blocked('send-ambiguous');
     const composer = root;
     if (controls.some(control => control !== send && composer.contains(control) &&
@@ -196,16 +302,44 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
       lane.contains(editor) || lane.contains(chats[0]) || rows.some(row => row.parentElement !== lane))) {
     return blocked('chat-changed');
   }
-  if (operation.kind === 'preflight') return 'ready';
-  const snapshot = { messages, busy, ...(operation.kind === 'read' && operation.captureDocument &&
-    Number.isFinite(documentEpoch) && documentEpoch > 0 ? { documentEpoch } : {}) };
-  const history = operation.kind === 'read' ? operation.history : operation.baseline.messages;
-  if (!history) return snapshot;
+  const history = operation.kind === 'read' ? operation.history :
+    operation.kind === 'preflight' ? undefined : operation.baseline.messages;
   const matchesPrefix = (expected: MessageIdentity[]) => expected.every((row, index) => {
     const current = messages[index];
     return current?.id === row.id && current.turn === row.turn && current.role === row.role;
   });
-  const changedPrefix = !matchesPrefix(history);
+  const changedPrefix = !!history && !matchesPrefix(history);
+  let backgroundProgress: ChatMessage | undefined;
+  if (isBackgroundCandidate && !changedPrefix && root === backgroundChrome && Number.isFinite(documentEpoch) && documentEpoch > 0 &&
+      (operation.kind === 'read' || !history || messages.length === history.length)) {
+    const latest = messages.at(-1);
+    const row = rows.at(-1);
+    if (latest?.role === 'assistant' && row &&
+        (row.matches('[data-hatch-markdown-streaming="false"]') || row.querySelector('[data-hatch-markdown-streaming="false"]'))) {
+      const text = readMessageText(row, true);
+      if (text?.trim() && !text.includes('\0')) backgroundProgress = { ...latest, text };
+    }
+  }
+  const busy = busySignal && !backgroundProgress;
+  if (operation.kind === 'preflight') return busy && !observesBusy ? 'busy' : 'ready';
+  if (operation.kind === 'read' && operation.checkReady && busy) return;
+  if (operation.kind === 'read' && operation.heldTranscript && backgroundProgress) return;
+  if (operation.kind !== 'read') {
+    if (busy) return checksOwnedConversation ? 'conversation-busy' : 'busy';
+    const expected = operation.baseline.backgroundProgress;
+    if (backgroundProgress || expected) {
+      if (!expected || !backgroundProgress || !expectedEpoch || operation.replyParent ||
+          expected.id !== backgroundProgress.id || expected.turn !== backgroundProgress.turn ||
+          expected.role !== backgroundProgress.role || expected.text !== backgroundProgress.text) return 'chat-changed';
+      if (operation.kind === 'send' && (!draft || typeof draft !== 'object' || !('root' in draft) ||
+          draft.backgroundStop !== taskStop)) return 'chat-changed';
+    }
+  }
+  const activity = composerStop ? 'responding' : backgroundProgress ? 'background' : undefined;
+  const snapshot: ChatSnapshot = { messages, busy, ...(activity ? { activity } : {}), ...(backgroundProgress ? { backgroundProgress } : {}),
+    ...(operation.kind === 'read' && (operation.captureDocument || backgroundProgress) &&
+    Number.isFinite(documentEpoch) && documentEpoch > 0 ? { documentEpoch } : {}) };
+  if (!history) return snapshot;
   if (operation.kind === 'insert' && operation.rolloverWindow === messages.length && history.length > messages.length &&
       matchesPrefix(history.slice(-messages.length))) return 'idle-rollover-before-insert';
   if (operation.kind !== 'read' && (operation.conversation === 'observe' ||
@@ -228,8 +362,10 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
       }
       return snapshot;
     }
+    const verified = operation.verifiedQuote;
+    const trusted = verified?.outgoing ?? operation.anchor?.confirmedOutgoing;
     const request = messages[history.length];
-    if (!request) return operation.outgoing ? undefined : snapshot;
+    if (!request) return operation.outgoing || trusted ? undefined : snapshot;
     const priorTurns = new Set(operation.exclusions?.turns);
     for (const row of history) priorTurns.add(row.turn);
     const priorIds = new Set(operation.exclusions?.ids);
@@ -242,38 +378,140 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
       return current?.id !== previous.id || current.turn !== previous.turn || current.role !== previous.role;
     })) return;
     const requestRow = rows[history.length];
-    const prompt = readMessageText(requestRow);
+    const nativeQuote = readNativeUserQuote(requestRow);
+    if (trusted && (trusted.id !== request.id || trusted.turn !== request.turn || trusted.role !== request.role)) return;
+    if (operation.quoteParent && (!nativeQuote || !operation.anchor)) return;
+    if (verified && !nativeQuote) return;
+    if (nativeQuote && !operation.quoteParent && !trusted) return;
+    const prompt = readMessageText(requestRow, false, nativeQuote);
     // An empty, structurally readable row can precede hydration. Malformed content still fails closed.
     if (prompt === '' && operation.anchor && !operation.checkReady && requestRow.matches('[data-message-item]')) {
       return { ...snapshot, pendingOutgoing: true };
     }
     if (prompt === undefined || (operation.anchor && operation.anchor.text !== prompt)) return;
-    messages[history.length] = { ...request, text: prompt };
+    // Only a live jump proves a parent. Durable requester evidence authorizes the body alone.
+    messages[history.length] = { ...request, text: prompt, ...(verified ? { replyTo: verified.parent } : {}) };
     // A known old ID also disqualifies every assistant sibling under its current label.
-    for (const row of tail) if (priorIds.has(row.id)) priorTurns.add(row.turn);
+    const taintedTurns = new Set<string>();
+    for (const row of tail) if (priorIds.has(row.id)) taintedTurns.add(row.turn);
     for (let index = history.length + 1; index < messages.length; index++) {
       const identity = messages[index];
-      if (priorTurns.has(identity.turn) || priorIds.has(identity.id)) continue;
-      const unlinked = identity.turn !== request.turn;
-      // A different turn has no task provenance. Read its body only after a confirmed prompt and a second identity check.
-      if (unlinked && (!operation.anchor || !operation.outgoing || !operation.following?.[index - history.length - 1])) continue;
+      const overlap = operation.exclusions?.allowReusedAssistantTurns || backgroundProgress;
+      if ((priorTurns.has(identity.turn) && !overlap) || taintedTurns.has(identity.turn) || priorIds.has(identity.id)) continue;
+      const needsAnchor = !!overlap || identity.turn !== request.turn;
+      // During overlap even a row sharing the request's label needs the anchored identity check.
+      if (needsAnchor && (!operation.anchor || !operation.outgoing || !operation.following?.[index - history.length - 1])) continue;
       const row = rows[index];
-      const text = readMessageText(row, unlinked || row.matches('[data-message-item]'));
+      const text = readMessageText(row, needsAnchor || row.matches('[data-message-item]'));
       // Preserve the observed identity even if a new unlinked row fails the text boundary.
-      if (unlinked && (text === undefined || text.includes('\0'))) continue;
+      if (needsAnchor && (text === undefined || text.includes('\0'))) continue;
       if (text === undefined) return;
       messages[index] = { ...identity, text };
+      if ((!needsAnchor || overlap) && operation.anchor && streamingRows.includes(row)) snapshot.activity = 'responding';
+    }
+    if (operation.quoteParent && nativeQuote && operation.anchor && prompt) {
+      // The normal submit loop can observe a provisional client row, but it cannot prove its quote or confirm it.
+      if (messages.length === history.length + 1 && request.turn === request.id && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu.test(request.id)) {
+        return snapshot;
+      }
+      const parent = operation.quoteParent;
+      const sourceIndex = history.findIndex(row => row.id === parent.id && row.turn === parent.turn && row.role === parent.role);
+      const sourceRow = rows[sourceIndex];
+      const sourceIdentity = messages[sourceIndex];
+      if (!sourceIdentity || !sourceRow?.matches('div[data-message-id]') || !isActionable(nativeQuote.button) ||
+          !isUniqueRow(sourceRow) || !isUniqueRow(requestRow)) return;
+      if (draft && typeof draft === 'object' && 'sourceRow' in draft) {
+        if (draft.sourceRow !== sourceRow || draft.button !== nativeQuote.button || draft.header !== nativeQuote.header ||
+            draft.body !== nativeQuote.body || draft.paragraph !== nativeQuote.paragraph ||
+            !draft.rows.every((row, index) => row === rows[index]) || !matchesPrefix(draft.identities) ||
+            !hasUniqueHighlight(sourceRow)) return;
+        const { id, turn, role } = sourceIdentity;
+        messages[history.length] = { ...request, text: prompt, replyTo: { id, turn, role } };
+      } else {
+        return verifyNativeJump(operation, { ...nativeQuote, sourceRow, rows, identities: messages });
+      }
     }
     return snapshot;
   }
   if (messages.length !== history.length || busy !== operation.baseline.busy) return blocked('chat-changed');
   if (operation.heldBodies && !matchesHeldBodies(operation.heldBodies)) return blocked('chat-changed');
+  let quote: QuoteSelection | undefined;
+  if (operation.replyParent) {
+    // The source row must be in the exact verified baseline on this document, not located by text.
+    if (expectedEpoch === undefined || !root || busy) return 'quote-unverified';
+    const parent = operation.replyParent;
+    const index = messages.findIndex(row => row.id === parent.id && row.role === parent.role && row.turn === parent.turn);
+    const source = rows[index];
+    if (!source) return 'quote-unverified';
+    const sourceText = readMessageText(source, source.matches('[data-message-item]') && parent.role === 'assistant');
+    const buttons = Array.from(source.querySelectorAll<HTMLElement>('button[aria-label="More options"][aria-haspopup="menu"]'));
+    const [button] = buttons;
+    if (!sourceText?.trim() || buttons.length !== 1 || !isActionable(button)) return 'quote-unverified';
+    const menuNodes = () => Array.from(document.querySelectorAll<HTMLElement>('[role="menu"]'));
+    const ownsMenu = (menu: HTMLElement) => !!button.id.trim() && !!menu.id.trim() &&
+      button.getAttribute('aria-expanded') === 'true' && button.getAttribute('aria-controls') === menu.id &&
+      menu.getAttribute('aria-labelledby') === button.id &&
+      Array.from(document.querySelectorAll('[id]')).filter(node => node.id === menu.id || node.id === button.id).length === 2 &&
+      button.id !== menu.id;
+    const composer = editor.closest('[data-hatch-composer-root]');
+    if (!composer || document.querySelectorAll('[data-hatch-composer-root]').length !== 1 ||
+        (!composer.contains(root) && !root.contains(composer))) return 'quote-unverified';
+    if (operation.kind === 'quote-menu') {
+      if (menuNodes().length || button.getAttribute('aria-expanded') === 'true') return 'quote-unverified';
+      const selection: QuoteSelection = { source, button, sourceText, composer, editor };
+      if (typeof document.addEventListener === 'function') {
+        const stop = new AbortController();
+        const interrupt = (event: Event) => { if (event.isTrusted) selection.interrupted = true; };
+        const options = { capture: true, signal: stop.signal };
+        document.addEventListener('pointerdown', interrupt, options);
+        document.addEventListener('keydown', interrupt, options);
+        const timeout = setTimeout(() => { selection.interrupted = true; selection.stopWatching?.(); }, 5_000);
+        selection.stopWatching = () => { clearTimeout(timeout); stop.abort(); selection.stopCapture?.(); };
+      }
+      watchQuoteCandidate(selection, menuNodes, () => selection.menu, node => { selection.menu = node; });
+      button.dispatchEvent(new PointerEvent('pointerdown', {
+        bubbles: true, cancelable: true, pointerType: 'mouse', button: 0, buttons: 1, isPrimary: true,
+      }));
+      selection.capture?.();
+      return selection;
+    }
+    quote = draft && typeof draft === 'object' ? ('source' in draft ? draft : 'root' in draft ? draft.quote : undefined) : undefined;
+    if (!quote || quote.interrupted || quote.source !== source || quote.button !== button || quote.sourceText !== sourceText ||
+        quote.composer !== composer || quote.editor !== editor) return 'quote-unverified';
+    if (operation.kind === 'quote-menu-ready' || operation.kind === 'quote-select') {
+      quote.capture?.();
+      const menu = quote.menu;
+      const items = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'))
+        .filter(item => visible(item) && item.innerText.trim() === 'Reply');
+      if (quote.interrupted || quote.selected || !menu || !visible(menu) || !ownsMenu(menu) ||
+          items.length !== 1 || !menu.contains(items[0]) || !isActionable(items[0])) {
+        return 'quote-unverified';
+      }
+      if (operation.kind === 'quote-menu-ready') return 'ready';
+      const selection = quote;
+      selection.stopCapture?.();
+      watchQuoteCandidate(selection, quoteButtons, () => selection.preview?.dismiss, dismiss => {
+        const ancestors: Element[] = [];
+        for (let body = dismiss.parentElement; body && body !== composer && !body.contains(editor); body = body.parentElement) {
+          ancestors.push(body);
+        }
+        selection.preview = { dismiss, ancestors };
+      });
+      selection.selected = true;
+      items[0].click();
+      selection.capture?.();
+      return 'quote-selected';
+    }
+    if (menuNodes().some(visible) || !verifiedQuotePreview(quote, send)) return 'quote-unverified';
+    if (operation.kind === 'quote-ready') return 'ready';
+  }
+  if (operation.kind === 'quote-menu' || operation.kind === 'quote-menu-ready' || operation.kind === 'quote-select' || operation.kind === 'quote-ready') return 'quote-unverified';
   if (operation.kind === 'insert') {
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
     if (!setter || !root) return blocked('input-unavailable');
     setter.call(editor, operation.text);
     editor.dispatchEvent(new Event('input', { bubbles: true }));
-    return { root, editor, used: false };
+    return { root, editor, used: false, ...(backgroundProgress ? { backgroundStop: taskStop } : {}), ...(quote ? { quote } : {}) };
   }
   if (!draft || typeof draft !== 'object' || !('used' in draft)) return blocked('composer-changed');
   if (operation.conversation === 'release') {
@@ -286,8 +524,123 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   }
   if (!send) return blocked('composer-changed');
   draft.used = true;
+  quote?.stopWatching?.();
   send.click();
   return 'ready';
+
+  function isActionable(control: HTMLElement) {
+    return visible(control) && !control.closest('[inert], [aria-disabled="true"], :disabled');
+  }
+
+  function isUniqueRow(row: HTMLElement) {
+    return Array.from(document.querySelectorAll<HTMLElement>('[data-message-id]'))
+      .filter(candidate => candidate.dataset.messageId === row.dataset.messageId).length === 1;
+  }
+
+  function hasUniqueHighlight(source: HTMLElement) {
+    const highlighted = document.querySelectorAll('.hatch-reply-highlight');
+    return highlighted.length === 1 && highlighted[0] === source;
+  }
+
+  async function verifyNativeJump(read: ReadOperation, evidence: NativeJumpEvidence): Promise<ChatSnapshot | undefined> {
+    const failure = () => new Error('Native quote parent unverified');
+    if (document.querySelectorAll('.hatch-reply-highlight').length || document.visibilityState !== 'visible') throw failure();
+    const { button, sourceRow, header, body, paragraph, rows } = evidence;
+    const boundNodes = [...rows, button, header, body, paragraph];
+    const controller = new AbortController();
+    const options = { capture: true, signal: controller.signal };
+    let interrupted = false;
+    let sawSourceHighlight = false;
+    const interrupt = (event: Event) => { if (event.isTrusted) interrupted = true; };
+    document.addEventListener('pointerdown', interrupt, options);
+    document.addEventListener('keydown', interrupt, options);
+    document.addEventListener('visibilitychange', interrupt, options);
+    scope.addEventListener('pagehide', interrupt, options);
+    const hasHighlight = (classes: string | null) => classes?.split(/\s+/u).includes('hatch-reply-highlight') ?? false;
+    function observe(records: MutationRecord[]) {
+      // Work backwards to see class transitions even if multiple changes landed in one batch.
+      const nextClasses = new Map<Node, string | null>();
+      for (const record of records.reverse()) {
+        if (record.type === 'attributes' && record.attributeName === 'class' && record.target instanceof Element) {
+          const next = nextClasses.has(record.target) ? nextClasses.get(record.target) ?? null : record.target.getAttribute('class');
+          if (hasHighlight(next) !== hasHighlight(record.oldValue)) {
+            if (record.target === sourceRow && hasHighlight(next)) sawSourceHighlight = true;
+            else interrupted = true;
+          }
+          nextClasses.set(record.target, record.oldValue);
+        } else if (record.type === 'attributes' && boundNodes.some(node => node === record.target)) {
+          interrupted = true;
+        }
+        if (Array.from(record.removedNodes).some(node => boundNodes.some(bound => node.contains(bound)))) interrupted = true;
+        if ([...record.addedNodes, ...record.removedNodes].some(node => node instanceof Element &&
+            (node.matches('.hatch-reply-highlight') || node.querySelector('.hatch-reply-highlight')))) interrupted = true;
+      }
+      if (document.querySelectorAll('.hatch-reply-highlight').length && !hasUniqueHighlight(sourceRow)) interrupted = true;
+    }
+    const observer = new MutationObserver(observe);
+    try {
+      observer.observe(document, { childList: true, subtree: true, attributes: true, attributeOldValue: true,
+        attributeFilter: ['class', 'data-message-id', 'data-message-role', 'data-message-turn-id', 'data-pel-click', 'type', 'title'] });
+      button.click();
+      // The jump can commit asynchronously. Leave a bounded window for conflicting highlights or replacements.
+      await new Promise<void>(resolve => setTimeout(resolve, 350));
+      observe(observer.takeRecords());
+      if (interrupted || !sawSourceHighlight || document.visibilityState !== 'visible' || !hasUniqueHighlight(sourceRow)) throw failure();
+      const checked = inspectMainChat(read, evidence, scope);
+      if (!checked || typeof checked !== 'object' || !('messages' in checked)) throw failure();
+      return checked;
+    } finally {
+      observer.disconnect();
+      controller.abort();
+    }
+  }
+
+  function watchQuoteCandidate(selection: QuoteSelection, candidates: () => HTMLElement[],
+    bound: () => HTMLElement | undefined, bind: (node: HTMLElement) => void) {
+    const capture = () => {
+      if (selection.interrupted) return;
+      const nodes = candidates();
+      const original = bound();
+      if (nodes.length > 1 || (original && nodes[0] !== original)) selection.interrupted = true;
+      else if (!original && nodes[0]) bind(nodes[0]);
+    };
+    // Bind the first UI commit, even at opacity zero. The caller polls readiness on these same nodes.
+    const observer = typeof MutationObserver === 'undefined' ? undefined : new MutationObserver(capture);
+    observer?.observe(document, { childList: true, subtree: true, attributes: true });
+    const timeout = observer && setTimeout(() => observer.disconnect(), 5_000);
+    selection.capture = capture;
+    selection.stopCapture = () => { clearTimeout(timeout); observer?.disconnect(); };
+  }
+
+  function verifiedQuotePreview(selection: QuoteSelection, send?: HTMLElement) {
+    selection.capture?.();
+    if (!selection.selected || selection.interrupted || !selection.preview) return;
+    const preview = readQuotePreview(selection.composer, selection.sourceText, selection.editor, send);
+    if (preview?.dismiss !== selection.preview.dismiss || !selection.preview.ancestors.includes(preview.body) ||
+        (selection.preview.body && selection.preview.body !== preview.body)) return;
+    selection.preview.body = preview.body;
+    return preview;
+  }
+
+  function readQuotePreview(composer: Element, sourceText: string, editor: HTMLTextAreaElement, send?: HTMLElement) {
+    const buttons = quoteButtons();
+    const [dismiss] = buttons;
+    if (buttons.length !== 1 || !dismiss.matches('button') ||
+        !composer.contains(dismiss) || !isActionable(dismiss)) return;
+    const normalize = (text: string) => text.replace(/\s+/gu, ' ').trim();
+    const expected = normalize(sourceText);
+    for (let body = dismiss.parentElement; body && body !== composer && !body.contains(editor); body = body.parentElement) {
+      if (!body.matches('div') || !visible(body) || body.querySelector(messageSelector) || (send && body.contains(send))) continue;
+      const actual = body.innerText.trim();
+      const headingEnd = actual.indexOf('\n');
+      if (normalize(actual) === expected || (headingEnd > 0 && normalize(actual.slice(headingEnd + 1)) === expected)) {
+        return { dismiss, body };
+      }
+      const content = Array.from(body.children).filter((child): child is HTMLElement =>
+        child instanceof HTMLElement && visible(child) && !child.contains(dismiss));
+      if (content.length === 2 && normalize(content[0].innerText) && normalize(content[1].innerText) === expected) return { dismiss, body };
+    }
+  }
 
   function matchesHeldBodies(bodies: readonly ChatMessage[]) {
     let userTurn: string | undefined;
@@ -393,7 +746,51 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
       !row.textContent?.trim() && !row.innerText.trim();
   }
 
-  function readMessageText(row: HTMLElement, requireMarkedItem = false): string | undefined {
+  function readNativeUserQuote(row: HTMLElement): NativeUserQuote | undefined {
+    if (!row.matches('div[data-message-item][data-message-role="user"][data-message-id]')) return;
+    let shell = soleChild(row);
+    while (shell?.matches('div') && !shell.matches('div[data-state][data-slot]')) {
+      if (shell.matches(unsafe)) return;
+      shell = soleChild(shell);
+    }
+    if (!shell?.matches('div[data-state][data-slot]') || shell.matches(unsafe)) return;
+    const parts = elementChildren(shell);
+    if (parts?.length !== 2 || parts.some(part => !part.matches('div') || part.matches(unsafe))) return;
+    const [header, content] = parts;
+    const heading = elementChildren(header);
+    if (heading?.length !== 2) return;
+    const [icon, label] = heading;
+    const svg = soleChild(icon);
+    function isSvgIcon(element: Element): boolean {
+      return element.matches('svg, g, path, circle, line, polyline, polygon, rect, ellipse') &&
+        !element.matches('[role], [tabindex], [onclick], [contenteditable], [data-message-id]') &&
+        elementChildren(element)?.every(isSvgIcon) === true;
+    }
+    function isPlainSpan(element: Element) {
+      return element.matches('span') && !element.matches(unsafe) && element.childNodes.length === 1 &&
+        element.firstChild?.nodeType === 3;
+    }
+    if (!icon.matches('span[aria-hidden="true"]') || icon.matches('[role], [tabindex], [onclick], [contenteditable], [data-message-id]') ||
+        !svg?.matches('svg') || !isSvgIcon(svg) || icon.textContent?.trim() ||
+        !isPlainSpan(label) || !/^You replied to\s+\S/u.test(label.textContent?.trim() ?? '')) return;
+    const children = elementChildren(content);
+    if (children?.length !== 2) return;
+    const [button, body] = children;
+    const jumpSelector = '[data-pel-click="chat_jump_to_reply"]';
+    const excerpt = soleChild(button);
+    const normalize = (text: string) => text.replace(/\s+/gu, ' ').trim();
+    const title = normalize(excerpt?.getAttribute('title') ?? '');
+    if (!(button instanceof HTMLButtonElement) || !button.matches(`button[type="button"]${jumpSelector}`) ||
+        button.matches('[role], [contenteditable], [onclick], [form], [formaction], [popovertarget], [command], [commandfor], ' +
+          '[hidden], [aria-hidden="true"], [data-message-id]') ||
+        button.parentElement?.closest('button, a, [role="button"], [role="link"], [contenteditable], [inert], [hidden], [aria-hidden="true"]') ||
+        row.querySelectorAll(jumpSelector).length !== 1 || !excerpt?.matches('span[dir="auto"][title]') || !isPlainSpan(excerpt) ||
+        !title || normalize(excerpt.textContent ?? '') !== title || !body.matches('div') || body.matches(unsafe)) return;
+    const paragraphs = body.querySelectorAll<HTMLElement>('p');
+    if (paragraphs.length === 1) return { header, button, body, paragraph: paragraphs[0] };
+  }
+
+  function readMessageText(row: HTMLElement, requireMarkedItem = false, nativeQuote = readNativeUserQuote(row)): string | undefined {
     const boundary = '[data-hatch-plain-text], [data-hatch-markdown-streaming]';
     const candidates = row.querySelectorAll<HTMLElement>(boundary);
     if (candidates.length > 1 || (row.matches(boundary) && candidates.length)) return;
@@ -402,22 +799,21 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
       !candidates.length && !row.matches(boundary);
     const paragraphs = isUnmarkedUserItem ? row.querySelectorAll<HTMLElement>('p') : [];
     const [paragraph] = paragraphs;
-    if (paragraphs.length > 1 || (paragraph && paragraph.childElementCount !== 0)) return;
+    if (paragraphs.length > 1 || (paragraph && paragraph.childElementCount !== 0) ||
+        (nativeQuote && paragraph !== nativeQuote.paragraph)) return;
     const content = candidates[0] ?? paragraph ?? row;
-    const unsafeRoot = 'button, a, input, textarea, select, form, [role], [contenteditable], [tabindex], [onclick], ' +
-      'nav, aside, menu, details, summary, img, svg, canvas, audio, video, iframe, object, embed, script, style, template, ' +
-      '[hidden], [aria-hidden="true"], [data-activity-id], [data-hatch-activity], [data-hatch-surrogate]';
-    const unsafe = `${unsafeRoot}, [data-message-id]`;
     if (!visible(content) || content.querySelector(unsafe) || row.matches(unsafeRoot)) return;
     if (content !== row) {
       // Read only the marked body. Recognized presentation controls can sit beside it, never inside it.
       let hasOptions = false;
+      let hasUserLabel = false;
       let hasPresentationAction = false;
       const presentationBody = row.dataset.messageRole === 'assistant' && row.matches(presentationItem) &&
         content.matches('div[dir][data-hatch-markdown-streaming]') && row.querySelector('div[data-hatch-assistant-message-body]');
       function isolated(parent: Element): boolean {
         for (const child of parent.childNodes) {
           if (child === content || child.nodeType === 8) continue;
+          if (child === nativeQuote?.header || child === nativeQuote?.button) continue;
           if (child.nodeType === 3 && !child.textContent?.trim()) continue;
           if (!(child instanceof HTMLElement)) return false;
           // Muse prefixes the user's plain paragraph with a clipped screen-reader label.
@@ -428,7 +824,10 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
               child.firstChild?.nodeType === 3 && child.textContent?.trim() === 'You:') {
             const style = scope.getComputedStyle(child);
             if (style.position === 'absolute' && style.clipPath === 'inset(50%)' && style.overflow === 'hidden' &&
-                style.width === '1px' && style.height === '1px') continue;
+                style.width === '1px' && style.height === '1px') {
+              hasUserLabel = true;
+              continue;
+            }
           }
           if (!hasPresentationAction && presentationBody && presentationBody.contains(content) && parent.contains(content) &&
               isPresentationAction(child)) {
@@ -441,7 +840,7 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
         }
         return true;
       }
-      if (content.matches(unsafe) || !isolated(row)) return;
+      if (content.matches(unsafe) || !isolated(row) || (nativeQuote && (!hasUserLabel || !hasOptions))) return;
     }
     const text = content.innerText;
     return !paragraph || text === content.textContent ? text : undefined;
@@ -493,6 +892,7 @@ export interface ChatPage extends MuseEvaluationPage {
   evaluate(inspect: typeof inspectMainChat, operation: UiProbe): Promise<UiStatus>;
   evaluate(inspect: typeof inspectMainChat, operation: WriteOperation, draft: DraftHandle): Promise<UiStatus | ChatSnapshot>;
   evaluateHandle(inspect: typeof inspectMainChat, operation: WriteOperation): Promise<DraftHandle>;
+  evaluateHandle(inspect: typeof inspectMainChat, operation: WriteOperation, draft: DraftHandle): Promise<DraftHandle>;
   evaluate(...args: Parameters<MuseEvaluationPage['evaluate']>): ReturnType<MuseEvaluationPage['evaluate']>;
 }
 
@@ -503,7 +903,7 @@ export interface MainChat {
   targetId?: string;
   wakeIfIdle?(signal: Pick<AbortSignal, 'aborted'>, timing?: ChatTiming): Promise<MainChat | void>;
   submit(text: string, signal: Pick<AbortSignal, 'aborted'>, heldBodies?: readonly ChatMessage[], timing?: ChatTiming,
-    conversationOnly?: true, conversationHistoryLength?: number): Promise<void>;
+    conversationOnly?: true, conversationHistoryLength?: number, replyParent?: MessageIdentity): Promise<void>;
   read(history: MessageIdentity[], outgoing?: MessageIdentity, following?: MessageIdentity[],
     exclusions?: MessageExclusions): Promise<ChatSnapshot>;
   readReady?(history: MessageIdentity[], outgoing: MessageIdentity, following: MessageIdentity[],
@@ -523,7 +923,7 @@ function waitForChatMutation(timeoutMs = 350): Promise<void> {
       resolve();
     }
     observer.observe(document, { subtree: true, childList: true, characterData: true, attributes: true,
-      attributeFilter: ['data-message-id', 'data-message-turn-id', 'data-message-role'] });
+      attributeFilter: ['data-message-id', 'data-message-turn-id', 'data-message-role', 'aria-label', 'data-hatch-markdown-streaming'] });
   });
 }
 
@@ -564,7 +964,7 @@ export async function prepareMainChat(session: Session, profile: AgentProfile, p
   return status === 'ready' ? { status, prepare: chat.prepare, async verifyClose(page) {
     // The close controller holds its own exact target proof while this read-only DOM check runs.
     return page === ready.page && active() &&
-      await page.page.evaluate(inspectMainChat, { kind: 'preflight' }) === 'ready' && active();
+      await page.page.evaluate(inspectMainChat, { kind: 'preflight', requireIdle: true }) === 'ready' && active();
   } } : { status };
 }
 
@@ -604,19 +1004,24 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
   async function inspectSnapshot(operation: ReadOperation) {
     const snapshot = await page.evaluate(inspectMainChat, operation);
     const { history, anchor, outgoing, following } = operation;
-    if (snapshot || !history || !anchor || !outgoing || !following?.length) return snapshot;
-    // Muse can drop the oldest rows while idle. Prove the whole retained turn before reading bodies.
+    if (snapshot || operation.quoteParent || !history || !anchor || !outgoing || !following?.length) return snapshot;
+    // Muse can drop the oldest rows. Prove the whole retained turn before reading bodies.
     const currentRows = await page.evaluate(inspectMainChat, { kind: 'read', captureDocument: true });
     if (!currentRows || currentRows.documentEpoch !== anchor.documentEpoch) return;
     const rows = [...history, outgoing, ...following];
-    const { trim } = retainedHistory(currentRows.messages, { rows, history, confirmed: true, released: true }, targetId, true);
+    const proof = { rows, history, confirmed: true, released: true };
+    const { trim } = retainedHistory(currentRows.messages, proof, targetId, true);
     const visible = currentRows.messages.slice(0, history.length - trim);
     const checked = await page.evaluate(inspectMainChat, { ...operation, history: visible, exclusions: {
+      ...operation.exclusions,
       ids: [...(operation.exclusions?.ids ?? []), ...history.map(row => row.id)],
       turns: [...(operation.exclusions?.turns ?? []), ...history.map(row => row.turn)],
     } });
+    if (!checked) return;
+    // The tail can change between DOM reads; prove the snapshot actually used by the caller.
+    retainedHistory(checked.messages, proof, targetId, true);
     // Keep the caller's original identity-only prefix, never synthesize a body or receipt.
-    if (checked) return { ...checked, messages: [...history, ...checked.messages.slice(visible.length)] };
+    return { ...checked, messages: [...history, ...checked.messages.slice(visible.length)] };
   }
 
   async function readSnapshot(operation: ReadOperation): Promise<ChatSnapshot> {
@@ -631,6 +1036,25 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
     return readSnapshot({ kind: 'read', history, outgoing, following, exclusions });
   }
 
+  /** Re-observe an exact held outgoing row on the original document, without resuming submission. */
+  async function readHeldQuotedPrompt({ documentEpoch, history, outgoing, text, parent, following, exclusions }: HeldQuotedPrompt) {
+    if (!Number.isFinite(documentEpoch) || documentEpoch <= 0 || outgoing.role !== 'user' || !text.trim()) return;
+    const snapshot = await readRecheckedSnapshot({ kind: 'read', history, outgoing, following, exclusions,
+      anchor: { documentEpoch, text }, quoteParent: parent });
+    const prompt = snapshot?.messages[history.length];
+    if (prompt && 'text' in prompt && prompt.text === text && sameIdentity(parent, prompt.replyTo)) return snapshot;
+  }
+
+  async function readRecheckedSnapshot(operation: ReadOperation, signal?: Pick<AbortSignal, 'aborted'>) {
+    const guard = await recheckTarget();
+    if ((guard && !await guard()) || !current()) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
+    if (signal?.aborted) return;
+    const snapshot = await inspectSnapshot(operation);
+    if (!guard) await recheckTarget();
+    if ((guard && !await guard()) || !current()) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
+    return snapshot;
+  }
+
   async function waitForChange(timeoutMs?: number) {
     try {
       if (timeoutMs === undefined) await page.evaluate(waitForChatMutation);
@@ -641,15 +1065,17 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
     }
   }
 
-  async function prepare(confirmedText?: string): Promise<MainChat> {
+  async function prepare(confirmedText?: string, confirmedOutgoing?: MessageIdentity): Promise<MainChat> {
     const baseline = await readSnapshot({ kind: 'read', captureDocument: true });
-    return bindBaseline(baseline, confirmedText);
+    return bindBaseline(baseline, confirmedText, confirmedOutgoing);
   }
 
-  function bindBaseline(baseline: ChatBaseline, confirmedText?: string): MainChat {
+  function bindBaseline(baseline: ChatBaseline, confirmedText?: string, confirmedOutgoing?: MessageIdentity): MainChat {
     if (baseline.busy && confirmedText === undefined) throw new BusyChat('Chat locked');
     let attempted = confirmedText !== undefined;
     let submittedText = confirmedText;
+    let submittedQuote: { parent: MessageIdentity; signal: Pick<AbortSignal, 'aborted'> } | undefined;
+    let verifiedQuote: ReadOperation['verifiedQuote'];
     function sendFailure(reason: SendProblem) {
       reportSendProblem?.(reason);
       return new Error(`Send ${reason === 'page-evaluation' ? 'unconfirmed' : 'blocked'}: ${reason}`);
@@ -667,7 +1093,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       }
     }
     async function submit(text: string, signal: Pick<AbortSignal, 'aborted'>, heldBodies?: readonly ChatMessage[], timing?: ChatTiming,
-      conversationOnly?: true, conversationHistoryLength?: number) {
+      conversationOnly?: true, conversationHistoryLength?: number, replyParent?: MessageIdentity) {
       let stageStarted = timing ? performance.now() : 0;
       const canInsert = await recheckBeforeSend();
       if ((canInsert && !await canInsert()) || signal.aborted || !current() || attempted || !text.trim()) throw new Error('Editor changed');
@@ -677,10 +1103,69 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       if (timing) stageStarted = performance.now();
       attempted = true;
       // Keep the actual DOM identities in the page, without mutating the composer to mark it.
-      const operation = { baseline, text, heldBodies, conversation: conversationOnly ? 'check' as const : undefined };
+      const operation = { baseline, text, heldBodies, conversation: conversationOnly ? 'check' as const : undefined, replyParent };
       const rolloverWindow = !conversationOnly && !heldBodies && targetId && baseline.documentEpoch && !baseline.busy ? OBSERVED_HISTORY_WINDOW : undefined;
-      const draft = await page.evaluateHandle(inspectMainChat, { ...operation, kind: 'insert', rolloverWindow }).catch(() => {
+      let selection: DraftHandle | undefined;
+      async function recheckQuoteTarget() {
+        const guard = await recheckBeforeSend();
+        if ((guard && !await guard()) || signal.aborted || !current()) throw new PromptRejectedBeforeInsert('quote-unverified');
+      }
+      async function cleanupQuote(handle: DraftHandle) {
+        try {
+          const guard = await recheckBeforeSend();
+          if (current() && (!guard || await guard()) && current()) {
+            await page.evaluate(inspectMainChat, { ...operation, kind: 'quote-cleanup' }, handle);
+          }
+        } catch {
+          reportSendProblem?.('draft-unverified');
+        }
+      }
+      async function stopQuoteWatch(handle: DraftHandle) {
+        await handle.evaluate(result => {
+          if (result && typeof result === 'object' && 'source' in result) result.stopWatching?.();
+          return undefined;
+        }).catch(() => reportSendProblem?.('draft-unverified'));
+      }
+      async function waitForQuote(check: () => Promise<boolean>) {
+        const deadline = performance.now() + 750;
+        do {
+          if (signal.aborted || !current()) break;
+          if (await check()) return;
+          await delay(25);
+        } while (performance.now() < deadline);
+        throw new PromptRejectedBeforeInsert('quote-unverified');
+      }
+      if (replyParent) {
+        if (!baseline.documentEpoch) throw new PromptRejectedBeforeInsert('quote-unverified');
+        try {
+          const handle = selection = await page.evaluateHandle(inspectMainChat, { ...operation, kind: 'quote-menu' });
+          const opened = await handle.evaluate(result => result && typeof result === 'object' && 'source' in result ? 'quote-menu-open' : undefined);
+          if (opened !== 'quote-menu-open') throw new PromptRejectedBeforeInsert('quote-unverified');
+          await waitForQuote(async () => await page.evaluate(inspectMainChat, { ...operation, kind: 'quote-menu-ready' }, handle) === 'ready');
+          await recheckQuoteTarget();
+          if (await page.evaluate(inspectMainChat, { ...operation, kind: 'quote-select' }, selection) !== 'quote-selected') {
+            throw new PromptRejectedBeforeInsert('quote-unverified');
+          }
+          await waitForQuote(async () => await page.evaluate(inspectMainChat, { ...operation, kind: 'quote-ready' }, handle) === 'ready');
+          await recheckQuoteTarget();
+        } catch (error) {
+          if (selection) {
+            await cleanupQuote(selection);
+            await stopQuoteWatch(selection);
+            await selection.dispose().catch(() => reportSendProblem?.('draft-unverified'));
+          }
+          if (error instanceof WorkspaceBlocked || error instanceof PromptRejectedBeforeInsert) throw error;
+          throw new PromptRejectedBeforeInsert('quote-unverified');
+        }
+      }
+      const draft = await (selection ? page.evaluateHandle(inspectMainChat, { ...operation, kind: 'insert' }, selection) :
+        page.evaluateHandle(inspectMainChat, { ...operation, kind: 'insert', rolloverWindow })).catch(() => {
         throw sendFailure('draft-unverified');
+      }).catch(async error => {
+        // Evaluation failure does not prove the setter never ran.
+        if (selection) await stopQuoteWatch(selection);
+        await selection?.dispose().catch(() => reportSendProblem?.('draft-unverified'));
+        throw error;
       });
       let provedNoDispatch = false;
       function proveAppend(snapshot: ChatSnapshot) {
@@ -724,7 +1209,8 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       }
       try {
         const inserted = await draft.evaluate(async result => {
-          if (!result || typeof result !== 'object' || !('root' in result)) return result;
+          if (!result || typeof result !== 'object') return result;
+          if (!('root' in result)) return 'messages' in result ? result : undefined;
           const { root } = result;
           const enabled = () => root.querySelector('button[aria-label="Send"]:enabled:not([aria-disabled="true"])');
           if (typeof MutationObserver !== 'undefined' && !enabled()) {
@@ -741,6 +1227,10 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
           }
           return 'ready';
         }).catch(() => { throw sendFailure('draft-unverified'); });
+        if (selection && inserted && inserted !== 'ready') {
+          // A returned inspection status or transcript snapshot precedes the setter.
+          await cleanupQuote(selection);
+        }
         if (inserted && typeof inserted === 'object') {
           if (proveAppend(inserted).appended.length) throw new ConversationAppendedBeforeSend();
           throw new HeldTranscriptChanged();
@@ -775,14 +1265,18 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
           throw new HeldTranscriptChanged();
         }
         if (heldBodies && status === 'chat-changed') throw new HeldTranscriptChanged();
+        if (status === 'quote-unverified') throw new HeldTranscriptChanged();
         if (status !== 'ready') throw sendFailure(typeof status === 'string' && UI_STATUSES.includes(status) ? status : 'send-unverified');
         submittedText = text;
+        if (replyParent) submittedQuote = { parent: replyParent, signal };
         timing?.('click', stageStarted);
       } catch (error) {
         provedNoDispatch = error instanceof PromptNotDispatched || error instanceof HeldTranscriptChanged ||
           error instanceof PromptRejectedBeforeInsert || error instanceof ConversationAppendedBeforeSend;
         throw error;
       } finally {
+        if (selection && !submittedQuote) await stopQuoteWatch(selection);
+        await selection?.dispose().catch(() => reportSendProblem?.('draft-unverified'));
         await draft.dispose().catch(error => {
           // Handle disposal cannot turn a proven non-dispatch into an uncertain click.
           if (!provedNoDispatch) throw error;
@@ -792,7 +1286,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
     }
     function submissionAnchor() {
       return submittedText !== undefined && baseline.documentEpoch !== undefined ?
-        { text: submittedText, documentEpoch: baseline.documentEpoch } : undefined;
+        { text: submittedText, documentEpoch: baseline.documentEpoch, confirmedOutgoing } : undefined;
     }
     async function wakeIfIdle(signal: Pick<AbortSignal, 'aborted'>, timing?: ChatTiming) {
       const { documentEpoch } = baseline;
@@ -802,7 +1296,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         if (!current()) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
       }
       verifyWorkspace();
-      if (!mouse || documentEpoch === undefined) return;
+      if (baseline.backgroundProgress || !mouse || documentEpoch === undefined) return;
       async function readConnection(epoch: number) {
         const connection = await page.evaluate(inspectMuseConnection, epoch);
         verifyWorkspace();
@@ -871,14 +1365,33 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       return snapshot;
     }
     return { baseline, targetId, submit, wakeIfIdle, waitForChange,
-      read(history, outgoing, following, exclusions) {
-        return readSnapshot({ kind: 'read', history, outgoing, following, exclusions, anchor: submissionAnchor() });
+      async read(history, outgoing, following, exclusions) {
+        const operation: ReadOperation = { kind: 'read', history, outgoing, following, exclusions, anchor: submissionAnchor(),
+          verifiedQuote };
+        if (!submittedQuote || verifiedQuote) return readSnapshot(operation);
+        if (history.length !== baseline.messages.length || !baseline.messages.every((row, index) => sameIdentity(row, history[index]))) {
+          throw new Error('Main chat unavailable');
+        }
+        // Retry only an unavailable read while Send commits, never a jump whose evidence was rejected.
+        for (let attempt = 0; attempt < 3 && !submittedQuote.signal.aborted; attempt++) {
+          const snapshot = await readRecheckedSnapshot({ ...operation, quoteParent: submittedQuote.parent }, submittedQuote.signal);
+          if (submittedQuote.signal.aborted) break;
+          if (snapshot) {
+            const quote = snapshot.messages[history.length];
+            if (quote && 'text' in quote && quote.replyTo) {
+              verifiedQuote = { outgoing: { id: quote.id, turn: quote.turn, role: quote.role }, parent: quote.replyTo };
+            }
+            return snapshot;
+          }
+          if (attempt < 2) await waitForChange(150);
+        }
+        throw new Error('Main chat unavailable');
       },
       async readReady(history, outgoing, following, exclusions) {
         const anchor = submissionAnchor();
-        if (!anchor) return;
+        if (!anchor || (submittedQuote && !verifiedQuote)) return;
         return readReadySnapshot({ kind: 'read', history, outgoing, following,
-          exclusions, anchor, checkReady: true, captureDocument: true });
+          exclusions, anchor, checkReady: true, captureDocument: true, verifiedQuote });
       },
       async proveHeldTranscript(history, bodies) {
         const { documentEpoch } = baseline;
@@ -895,9 +1408,9 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       },
     };
   }
-  return { preflight, prepare, read, waitForChange, targetId,
-    async resume(text: string) {
-      const { baseline, read, readReady, proveHeldTranscript, readConversation } = await prepare(text);
+  return { preflight, prepare: () => prepare(), read, readHeldQuotedPrompt, waitForChange, targetId,
+    async resume(text: string, confirmedOutgoing?: MessageIdentity) {
+      const { baseline, read, readReady, proveHeldTranscript, readConversation } = await prepare(text, confirmedOutgoing);
       return { baseline, read, readReady, proveHeldTranscript, readConversation, waitForChange, targetId };
     } };
 }

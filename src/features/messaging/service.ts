@@ -2,14 +2,15 @@ import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AccountAccess } from '../../config/account-access.ts';
 import type { TelegramPrincipal } from '../../database/conversation-routes.ts';
-import { BusyChat, WorkspaceBlocked } from '../../muse/main-chat.ts';
+import { BusyChat, PromptRejectedBeforeInsert, WorkspaceBlocked } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { GeneralText } from '../../telegram/general.ts';
 import { admitGeneralText, type BridgeStore } from './general.ts';
 import { KNOWN_HISTORY_UNVERIFIED, KnownHistoryUnverified, REPLY_PROVENANCE_HELD, submitPrompt, type PromptContext } from './prompt.ts';
-import { mirrorReplies, type IdleObserver } from './replies.ts';
-import type { DeliverText } from './text-delivery.ts';
+import { mirrorReplies, MuseResponseFailed, type IdleObserver } from './replies.ts';
+import { recoverLateDelivery, type DeliverText } from './text-delivery.ts';
 import { findHeldDeliveryCandidate, recoverGeneralTask, recoverStoredDelivery, releaseHeldDeliverySlot } from './recover.ts';
+import { trackTyping } from './typing.ts';
 
 const BUSY = 'Muse masih sibuk. Pesan ini belum dikirim. Silakan kirim lagi nanti.';
 const HELD = 'BridgeMuse: status belum pasti. Perlu pemeriksaan.';
@@ -35,6 +36,7 @@ export function createMessaging(options: {
   muse: ManagedChat;
   send: DeliverText;
   notify(text: string): Promise<void>;
+  typing?(destination: PromptContext['task']['destination'], signal: AbortSignal): Promise<unknown>;
   signal: AbortSignal;
   report(code: string): void;
   timing?: PromptContext['timing'];
@@ -142,20 +144,26 @@ export function createMessaging(options: {
     const route = store.findTelegramRoute(principal);
     if (!route || route.navigation.kind !== 'main') return;
     const tasks = store.listActiveGeneralTasks(principal, route.conversationId);
-    if (tasks.length > 1) return report('messaging: recovery held');
-    const task = tasks[0] ?? store.latestGeneralTurn(principal, route.conversationId);
+    const latest = store.latestGeneralTurn(principal, route.conversationId);
+    const late = latest && store.isGeneralTextTask(principal, latest.taskId) &&
+      store.readLateGeneralReplies(principal, latest.taskId).find(reply => reply.pending);
+    if (trigger === 'input' && late && idle) return; // The current observer still owns this delivery.
+    if (tasks.length > 1 && (!late || tasks.some(task => task.taskId !== latest?.taskId && task.taskId !== late.ownerId))) {
+      return report('messaging: recovery held');
+    }
+    const task = late ? latest : tasks[0] ?? latest;
     if (!task || !store.isGeneralTextTask(principal, task.taskId)) return;
     const released = store.isGeneralSlotReleased(principal, task.taskId);
     const heldReleased = store.isHeldDeliverySlotReleased(principal, task.taskId);
     const provenance = task.problemCode === REPLY_PROVENANCE_HELD;
     const provenanceReleased = provenance && store.isProvenanceSlotReleased(principal, task.taskId);
-    if (!tasks.length && !released && !heldReleased && !provenanceReleased) return;
+    if (!late && !tasks.length && !released && !heldReleased && !provenanceReleased) return;
     // Wait for a released slot, a verifiable hold or an unsent reservation to be restored.
     // Unresolved work keeps the usual slot guard.
     const unsent = task.status === 'queued' && !store.listTaskActions(principal, task.taskId).length;
     const context = { store, principal, task, signal, report };
     const heldDelivery = !!findHeldDeliveryCandidate(context);
-    if (trigger === 'input' && !heldDelivery && !provenance && !needsReleaseProof) return;
+    if (trigger === 'input' && !late && !heldDelivery && !provenance && !needsReleaseProof) return;
     if (provenance && muse.hasWorkspace?.() === false) {
       needsReleaseProof = provenanceReleased;
       return;
@@ -168,8 +176,9 @@ export function createMessaging(options: {
     const restoreBeforePolling = released || unsent || heldDelivery || provenance;
     let heldRestored = false;
     const recovery = (async () => {
-      if (!provenance) await notifyHold(context);
+      if (!provenance && !late) await notifyHold(context);
       if (heldDelivery) {
+        if (late) await recoverLateDelivery(context, options.send);
         await recoverHeldDelivery(context, trigger === 'startup' ? undefined : true);
         heldRestored = true;
       } else {
@@ -183,13 +192,15 @@ export function createMessaging(options: {
       }
     })();
     const worker = startWorker(recovery.catch(async () => {
-      if (signal.aborted || store.isGeneralSlotReleased(principal, task.taskId)) return;
+      if (signal.aborted) return;
+      const lateHeld = await notifyLateHold(context);
+      if (store.isGeneralSlotReleased(principal, task.taskId)) return;
       if (heldDelivery) report('messaging: held delivery handoff unverified');
       hold(context);
       if (store.getTask(principal, task.taskId).problemCode === REPLY_PROVENANCE_HELD) {
         report('messaging: reply provenance held');
       }
-      await notifyHold(context);
+      if (!lateHeld) await notifyHold(context);
     }).finally(async () => {
       if (restoreBeforePolling) restoringRelease = undefined;
       if (restoringConversation === worker) restoringConversation = undefined;
@@ -235,11 +246,25 @@ export function createMessaging(options: {
       .catch(() => report('messaging: notice unavailable'));
   }
 
+  async function notifyLateHold({ principal, task }: PromptContext) {
+    if (signal.aborted || !store.readLateGeneralReplies(principal, task.taskId).some(reply => reply.pending)) return false;
+    if (store.claimLateGeneralHoldNotice(principal, task.taskId)) {
+      await notify(HELD_DELIVERY_NOTICE).catch(() => report('messaging: notice unavailable'));
+    }
+    return true;
+  }
+
   function observeIdle(context: PromptContext, observe: Parameters<IdleObserver>[0], unchanged: () => Promise<boolean>, immediate = false) {
     const stop = new AbortController();
     const idleSignal = AbortSignal.any([signal, stop.signal]);
     const done = observe(idleSignal, immediate).catch(async () => {
-      if (idleSignal.aborted || store.isGeneralSlotReleased(context.principal, context.task.taskId)) return;
+      if (idleSignal.aborted) return;
+      if (store.readLateGeneralReplies(context.principal, context.task.taskId).some(reply => reply.pending)) {
+        idle = undefined;
+        recoverAtStartup(context.principal);
+        return;
+      }
+      if (store.isGeneralSlotReleased(context.principal, context.task.taskId)) return;
       if (store.getTask(context.principal, context.task.taskId).problemCode === REPLY_PROVENANCE_HELD) {
         idle = undefined;
         recoverAtStartup(context.principal);
@@ -253,16 +278,25 @@ export function createMessaging(options: {
 
   async function processText(context: PromptContext, previous?: typeof idle) {
     const { principal, task } = context;
+    using typing = trackTyping(request => options.typing?.(task.destination, request) ?? Promise.resolve(), signal, report);
     try {
       if (previous) {
         await previous.done;
-        // The last edit can land between idle checks without changing the message ID.
+        // Recheck bodies and stable readiness after stopping the idle reader, including marker-only changes.
         if (signal.aborted || !await previous.unchanged()) throw new KnownHistoryUnverified();
       }
       const accepted = await submitPrompt(context, muse, options.send);
       if (accepted) await mirrorReplies(context, { ...accepted, live: true }, options.send,
-        (observe, unchanged) => observeIdle(context, observe, unchanged));
+        (observe, unchanged) => observeIdle(context, observe, unchanged), options.typing ? typing.setActive : undefined);
     } catch (error) {
+      typing.setActive(false);
+      if (error instanceof MuseResponseFailed) {
+        hold(context);
+        if (!signal.aborted && store.claimGeneralHoldNotice(principal, task.taskId)) {
+          await notify('BridgeMuse: Muse tidak berhasil menyiapkan balasan. Status instruksi perlu diperiksa.');
+        }
+        return;
+      }
       const snapshot = store.readTaskRecoverySnapshot(principal, task.taskId);
       const attempted = snapshot.actions.some(action => action.kind === 'prompt');
       const loginRequired = needsManualLogin(error);
@@ -293,6 +327,7 @@ export function createMessaging(options: {
           }
         } else if (!signal.aborted) {
           try {
+            if (store.readPendingLateGeneralReply(principal, task.taskId)) await recoverLateDelivery(context, options.send);
             if (await recoverStoredDelivery(context, options.send) && confirmed && muse.recover) {
               await recover(context);
               if (store.isGeneralSlotReleased(principal, task.taskId)) return;
@@ -302,6 +337,7 @@ export function createMessaging(options: {
           }
         }
         hold(context);
+        if (await notifyLateHold(context)) return;
         if (!signal.aborted && confirmed && findHeldDeliveryCandidate(context)) {
           // This notice describes the uncertain receipt, independently of whether the next turn can proceed.
           await notifyHold(context);
@@ -314,7 +350,8 @@ export function createMessaging(options: {
         }
       }
       if (signal.aborted) return;
-      if (error instanceof BusyChat && !attempted) return notify(BUSY);
+      if ((error instanceof BusyChat && !attempted) ||
+          (cancelled && error instanceof PromptRejectedBeforeInsert && error.reason === 'busy')) return notify(BUSY);
       if (attempted && !cancelled) await notifyHold(context);
       else await notify(UNSENT);
     }
@@ -386,7 +423,8 @@ export function createMessaging(options: {
     const previous = idle;
     idle = undefined;
     previous?.stop.abort();
-    const context = { store, principal: input.principal, task: result.task, signal, receivedAt, timing: options.timing, report };
+    const context = { store, principal: input.principal, task: result.task, signal, receivedAt,
+      replyToMessageId: input.replyToMessageId, timing: options.timing, report };
     startWorker(processText(context, previous));
   }
 

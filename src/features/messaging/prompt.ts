@@ -3,7 +3,7 @@ import type { TelegramPrincipal } from '../../database/conversation-routes.ts';
 import { excludeTurnsWithOldIds, hasHistory, isMessageIdentity, readConversationAppend, sameIdentity, retainedHistory, KnownHistoryUnverified,
   OBSERVED_HISTORY_WINDOW } from '../../database/general-checkpoint.ts';
 import { REPLY_PROVENANCE_HELD, type Task } from '../../database/tasks.ts';
-import { ConversationAppendedBeforeSend, HeldTranscriptChanged, PromptNotDispatched, PromptRejectedBeforeInsert, WorkspaceBlocked, type ChatMessage, type ChatSnapshot, type ChatTiming, type MainChat, type MessageExclusions, type MessageIdentity } from '../../muse/main-chat.ts';
+import { BusyChat, ConversationAppendedBeforeSend, HeldTranscriptChanged, PromptNotDispatched, PromptRejectedBeforeInsert, WorkspaceBlocked, type ChatMessage, type ChatSnapshot, type ChatTiming, type MainChat, type MessageExclusions, type MessageIdentity } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { BridgeStore } from './general.ts';
 import { recheckConversation, refreshConversation } from './provenance.ts';
@@ -18,6 +18,7 @@ export interface PromptContext {
   report?: (code: string) => void;
   receivedAt?: number;
   observedAt?: number;
+  replyToMessageId?: number;
 }
 
 export { KnownHistoryUnverified, KNOWN_HISTORY_UNVERIFIED } from '../../database/general-checkpoint.ts';
@@ -47,6 +48,12 @@ function readKnownHistory(context: PromptContext) {
 
 export function collectKnownExclusions(context: PromptContext): MessageExclusions {
   return readKnownHistory(context).exclusions;
+}
+
+export function confirmedRequester(messages: ReturnType<BridgeStore['listMessages']>, outgoingId: string, instruction: string) {
+  const [request, ...others] = messages.filter(row => row.role === 'requester');
+  if (!others.length && request?.museMessageId === outgoingId && request.position === 0 &&
+      request.version === 1 && request.content === instruction) return request;
 }
 
 function isExactHistoryRollover(previous: MessageIdentity[], current: MessageIdentity[]) {
@@ -85,14 +92,16 @@ async function verifyHeldTurn(context: PromptContext, muse: ManagedChat, chat: M
   handoff: NonNullable<ReturnType<typeof verifyKnownHistory>['heldHandoff']>) {
   const { store, principal } = context;
   const { outgoingId, turn, taskId } = handoff;
-  const index = history.findIndex(row => row.id === outgoingId && row.turn === turn && row.role === 'user');
+  const outgoing: MessageIdentity = { id: outgoingId, turn, role: 'user' };
+  const index = history.findIndex(row => sameIdentity(outgoing, row));
   if (index < 0 || !muse.recover) throw new KnownHistoryUnverified();
   const observer = await muse.recover(store, principal, taskId);
-  const saved = new Map(store.listMessages(principal, taskId).map(row => [row.museMessageId, row]));
-  const prompt = saved.get(outgoingId);
+  const messages = store.listMessages(principal, taskId);
+  const saved = new Map(messages.map(row => [row.museMessageId, row]));
+  const prompt = confirmedRequester(messages, outgoingId, store.getTask(principal, taskId).instruction);
   if (!prompt || observer.targetId !== handoff.targetId || !observer.resume) throw new KnownHistoryUnverified();
   // An anchored read exposes the bodies of verified replies with a different turn label.
-  const resumed = await observer.resume(prompt.content);
+  const resumed = await observer.resume(prompt.content, outgoing);
   if (resumed.targetId !== chat.targetId || resumed.baseline.documentEpoch !== chat.baseline.documentEpoch) {
     throw new KnownHistoryUnverified();
   }
@@ -100,7 +109,7 @@ async function verifyHeldTurn(context: PromptContext, muse: ManagedChat, chat: M
     if (!await resumed.proveHeldTranscript?.(history, handoff.exactBodies)) throw new KnownHistoryUnverified();
     return handoff.exactBodies;
   }
-  const snapshot = await resumed.readReady?.(history.slice(0, index), history[index], history.slice(index + 1));
+  const snapshot = await resumed.readReady?.(history.slice(0, index), outgoing, history.slice(index + 1));
   if (!snapshot || snapshot.busy || snapshot.pendingOutgoing || appendedMessages({ messages: history }, snapshot).length) {
     throw new KnownHistoryUnverified();
   }
@@ -120,6 +129,7 @@ async function prepareSubmission(context: PromptContext, muse: ManagedChat, send
   if (context.receivedAt !== undefined) context.timing?.('prepared', context.receivedAt);
   if (signal.aborted) throw new Error('Stopping');
   const initial = preparedChat.baseline;
+  if (initial.busy) throw new BusyChat('Chat locked');
   const initialProof = readKnownHistory(context);
   const handoff = initialProof.heldHandoff;
   let conversationHistoryLength: number | undefined;
@@ -154,6 +164,9 @@ async function prepareSubmission(context: PromptContext, muse: ManagedChat, send
   const { baseline } = chat;
   const history = baseline.messages.map(({ id, turn, role }) => ({ id, turn, role }));
   const targetId = baseline.documentEpoch !== undefined ? chat.targetId : undefined;
+  if (baseline.backgroundProgress && (!targetId || handoff || context.replyToMessageId !== undefined ||
+      !store.hasReleasedBackgroundProgress(principal, task.taskId, history,
+        { targetId, documentEpoch: baseline.documentEpoch }, baseline.backgroundProgress))) throw new BusyChat('Chat locked');
   let heldBodies;
   if (handoff?.conversationOnly) {
     if (!send) throw new KnownHistoryUnverified();
@@ -174,6 +187,10 @@ export async function submitPrompt(context: PromptContext, muse: ManagedChat, se
     return recheckConversation(signal, epoch => prepareSubmission(context, muse, send, epoch, expectedTargetId), expectedEpoch);
   }
   let submission = await prepareWithRechecks();
+  const parentMappings = context.replyToMessageId === undefined ? [] : store.listGeneralReplyMappings(principal, task.conversationId)
+    .filter(mapping => mapping.messageId === context.replyToMessageId);
+  if (parentMappings.length > 1) throw new KnownHistoryUnverified();
+  const [parentMapping] = parentMappings;
   let prepared = store.recordTaskCheckpoint(principal, taskId, {
     expectedRevision: task.checkpointRevision, checkpoint: JSON.stringify({ history: submission.history }), problemCode: null,
   });
@@ -181,10 +198,14 @@ export async function submitPrompt(context: PromptContext, muse: ManagedChat, se
   if (!claim.won) return;
   const { action, claimToken } = claim;
   let retriedRollover = false;
+  let submittedParent: MessageIdentity | undefined;
   while (true) {
     try {
+      const parent = parentMapping && submission.history.find(row => row.id === parentMapping.museMessageId);
+      if (parentMapping && (!parent || !submission.targetId)) throw new PromptRejectedBeforeInsert('quote-unverified');
       await submission.chat.submit(instruction, signal, submission.heldBodies, context.timing, submission.conversationOnly,
-        submission.conversationHistoryLength);
+        submission.conversationHistoryLength, parent);
+      submittedParent = parent;
       break;
     } catch (error) {
       const appendedBeforeSend = submission.conversationOnly && error instanceof ConversationAppendedBeforeSend;
@@ -253,16 +274,20 @@ export async function submitPrompt(context: PromptContext, muse: ManagedChat, se
       if (!('text' in outgoing) || outgoing.text !== instruction) break;
       // The live composer briefly appends a client UUID, then replaces it on server acceptance.
       // Keep the original baseline, target, document and exact text checks on every read.
-      if (targetId && !pending && !following.length && outgoing.turn === outgoing.id &&
+      if (targetId && (!pending || submittedParent) && !following.length && outgoing.turn === outgoing.id &&
           /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu.test(outgoing.id) &&
-          (!provisional || provisional === outgoing.id)) {
+          (submittedParent || !provisional || provisional === outgoing.id)) {
         if (!provisional && context.receivedAt !== undefined) context.timing?.('visible', context.receivedAt);
         provisional = outgoing.id;
+        // Hydration proved the text, but this client row may still be replaced before the quote is proven.
+        pending = undefined;
+        pendingFollowing = undefined;
         await chat.waitForChange(350);
         continue;
       }
+      if (submittedParent && (signal.aborted || !sameIdentity(submittedParent, outgoing.replyTo))) break;
       const observation = targetId ? {
-        targetId, following: following.map(({ id, turn, role }) => ({ id, turn, role })),
+        targetId, documentEpoch: baseline.documentEpoch, following: following.map(({ id, turn, role }) => ({ id, turn, role })),
       } : undefined;
       const excludedTurns = excludeTurnsWithOldIds(priorTurns, priorIds, following);
       const unlinked = following.some(row => row.turn !== outgoing.turn && !excludedTurns.has(row.turn));

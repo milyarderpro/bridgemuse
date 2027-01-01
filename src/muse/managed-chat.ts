@@ -8,11 +8,13 @@ import type { Principal } from '../database/conversation-routes.ts';
 import type { openBridgeStore } from '../database/bridge-store.ts';
 import { planTaskRecovery } from '../recovery/task-recovery.ts';
 import { observeMuse } from './muse-session.ts';
-import { bindMainChat, prepareMainChat, WorkspaceBlocked, type ChatPage, type MainChat, type SendProblem, type UiStatus } from './main-chat.ts';
+import { bindMainChat, prepareMainChat, WorkspaceBlocked, type ChatPage, type ChatSnapshot, type HeldQuotedPrompt, type MainChat, type MessageIdentity, type SendProblem, type UiStatus } from './main-chat.ts';
 
 type RecoveryStore = Parameters<typeof planTaskRecovery>[0]['store'] & Pick<ReturnType<typeof openBridgeStore>, 'isGeneralSlotReleased'>;
 export type ChatObserver = Pick<MainChat, 'read' | 'readReady' | 'proveHeldTranscript' | 'readConversation' | 'waitForChange' | 'targetId'> & {
-  resume?(text: string): Promise<ChatObserver & Pick<MainChat, 'baseline'>>;
+  /** Supply an identity only after matching the confirmed checkpoint to the durable requester row. */
+  resume?(text: string, confirmedOutgoing?: MessageIdentity): Promise<ChatObserver & Pick<MainChat, 'baseline'>>;
+  readHeldQuotedPrompt?(proof: HeldQuotedPrompt): Promise<ChatSnapshot | undefined>;
 };
 
 export interface ManagedChat {

@@ -8,7 +8,7 @@ import { conflict, denied, integer, requireId, requireInteger, text, transaction
 type Notification = { kind: 'notification'; event: 'ready' | 'failed' }
   | { kind: 'notification'; event: 'question'; museMessageId: string };
 
-export type TelegramTextPart = { kind: 'send'; text: string } | { kind: 'edit'; messageId: string; text: string }
+export type TelegramTextPart = { kind: 'send'; text: string; replyToMessageId?: number } | { kind: 'edit'; messageId: string; text: string }
   | { kind: 'delete'; messageId: string };
 
 interface DeliveryInput {
@@ -48,7 +48,9 @@ function readDelivery(row: Row, task: Task): Delivery {
 function parseTextPart(input: unknown): TelegramTextPart {
   if (!input || typeof input !== 'object' || !('kind' in input)) conflict();
   if (input.kind === 'send' && 'text' in input && typeof input.text === 'string' && input.text.trim()) {
-    return { kind: 'send', text: input.text };
+    if (!('replyToMessageId' in input)) return { kind: 'send', text: input.text };
+    requireInteger(input.replyToMessageId, 1);
+    return { kind: 'send', text: input.text, replyToMessageId: input.replyToMessageId };
   }
   if (!('messageId' in input) || typeof input.messageId !== 'string' || !/^[1-9]\d*$/u.test(input.messageId) ||
       !Number.isSafeInteger(Number(input.messageId))) conflict();

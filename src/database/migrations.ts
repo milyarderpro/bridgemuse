@@ -180,6 +180,19 @@ const migrations = [
     CHECK ((source_update_id IS NULL AND source_message_id IS NULL) OR
       (source_update_id IS NOT NULL AND source_message_id IS NOT NULL AND source_update_id > 0 AND source_message_id > 0))
   ) STRICT;`,
+  `CREATE TABLE general_late_replies (
+    successor_id TEXT NOT NULL REFERENCES tasks (task_id),
+    owner_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    turn_id TEXT NOT NULL,
+    reply_to_message_id INTEGER,
+    pending INTEGER NOT NULL CHECK (pending IN (0, 1)),
+    PRIMARY KEY (successor_id, message_id),
+    FOREIGN KEY (owner_id, message_id, version) REFERENCES message_versions (task_id, muse_message_id, version)
+  ) STRICT;
+  CREATE UNIQUE INDEX general_late_pending ON general_late_replies (successor_id) WHERE pending = 1;`,
+  `ALTER TABLE general_late_replies ADD COLUMN request_origin_id TEXT;`,
 ];
 
 export function migrate(database: DatabaseSync): void {

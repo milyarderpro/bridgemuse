@@ -4,7 +4,7 @@ import type { Task } from '../../database/tasks.ts';
 import { TelegramDeliveryFailure, TelegramRateLimited, type TextPartChange } from '../../telegram/delivery.ts';
 import type { PromptContext } from './prompt.ts';
 
-export type DeliverText = (destination: Task['destination'], text: string, change?: TextPartChange) => Promise<string>;
+export type DeliverText = (destination: Task['destination'], text: string, change?: TextPartChange, replyToMessageId?: number) => Promise<string>;
 type SavedMessage = ReturnType<PromptContext['store']['saveMessage']>;
 type Delivery = ReturnType<PromptContext['store']['getDelivery']>;
 
@@ -74,6 +74,59 @@ export function retryDeadline(action: Action): bigint | undefined {
   if (due) return BigInt(due[1]);
 }
 
+export async function waitForDeliveryRetry(due: bigint, signal: PromptContext['signal']) {
+  const abort = signal instanceof AbortSignal ? signal : undefined;
+  while (!signal.aborted) {
+    const remaining = due - BigInt(Date.now());
+    if (remaining <= 0n) return;
+    // Node clamps oversized timeouts to 1ms.
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(finish, Math.min(Number(remaining), 2_147_483_647));
+      abort?.addEventListener('abort', finish, { once: true });
+      function finish() {
+        clearTimeout(timer);
+        abort?.removeEventListener('abort', finish);
+        resolve();
+      }
+    });
+  }
+}
+
+/** The saved association authorizes only this version of A, even when B owns the browser observation. */
+export async function recoverLateDelivery(context: PromptContext, send: DeliverText) {
+  const { store, principal, signal } = context;
+  const successorId = context.task.taskId;
+  while (!signal.aborted) {
+    const pending = store.readPendingLateGeneralReply(principal, successorId);
+    if (!pending) return;
+    const { task, message, replyToMessageId } = pending;
+    const actions = store.listTaskActions(principal, task.taskId);
+    let due: bigint | undefined;
+    for (const action of actions) {
+      if (action.status === 'confirmed') continue;
+      const retry = retryDeadline(action);
+      if (retry === undefined || !action.deliveryId) throw new Error('Late delivery held');
+      const { source, version } = store.getDelivery(principal, action.deliveryId);
+      if (source.kind !== 'message' || source.museMessageId !== message.museMessageId || version !== message.version) {
+        throw new Error('Late delivery changed');
+      }
+      if (due === undefined || retry > due) due = retry;
+    }
+    if (due !== undefined && due > BigInt(Date.now())) {
+      await waitForDeliveryRetry(due, signal);
+      continue;
+    }
+    try {
+      await deliverStoredReply({ ...context, task }, message, send, replyToMessageId);
+    } catch (error) {
+      if (error instanceof DeliveryCoolingDown) continue;
+      throw error;
+    }
+    if (!signal.aborted) store.confirmLateGeneralReplyDelivery(principal, successorId);
+    return;
+  }
+}
+
 export async function deliverPart(context: PromptContext, delivery: Delivery, operation: TelegramTextPart, send: DeliverText) {
   const { store, principal, signal } = context;
   if (signal.aborted) return;
@@ -94,7 +147,8 @@ export async function deliverPart(context: PromptContext, delivery: Delivery, op
   let telegramId: string;
   if (context.observedAt !== undefined) context.timing?.('dispatch', context.observedAt);
   try {
-    const receipt = positiveMessageId(await send(action.destination, content, change));
+    const receipt = positiveMessageId(operation.kind === 'send' && operation.replyToMessageId !== undefined ?
+      await send(action.destination, content, undefined, operation.replyToMessageId) : await send(action.destination, content, change));
     if (!receipt || (change && receipt !== change.messageId)) throw new TelegramDeliveryFailure('receipt-invalid');
     telegramId = receipt;
   } catch (error) {
@@ -133,12 +187,14 @@ export async function deliverPart(context: PromptContext, delivery: Delivery, op
 }
 
 /** Rebuild the same per-part operations from immutable message versions and confirmed claims. */
-function planStoredReply(context: PromptContext, message: SavedMessage) {
+function planStoredReply(context: PromptContext, message: SavedMessage, replyToMessageId?: number) {
   const { store, principal, task } = context;
   const sourceKind: 'conversation-message' | 'message' = message.role === 'conversation' ? 'conversation-message' : 'message';
   const versions = store.listMessages(principal, task.taskId).filter(row => row.museMessageId === message.museMessageId);
   const deliveries = store.listDeliveries(principal, task.taskId).filter(row =>
     row.source.kind === sourceKind && row.source.museMessageId === message.museMessageId);
+  const firstSend = deliveries.find(row => !row.telegramTextPart || row.telegramTextPart.kind === 'send');
+  const parent = firstSend ? (firstSend.telegramTextPart?.kind === 'send' ? firstSend.telegramTextPart.replyToMessageId : undefined) : replyToMessageId;
   const actions = new Map(store.listTaskActions(principal, task.taskId).map(action => [action.deliveryId, action]));
   const prior = new Map<number, { id: string; text: string }>();
   const current = new Map<number, Delivery>();
@@ -181,7 +237,7 @@ function planStoredReply(context: PromptContext, message: SavedMessage) {
     const text = parts[part];
     if (previous?.text === text) continue;
     const existing = current.get(part);
-    const operation = planPart(text, previous?.id);
+    const operation = planPart(text, previous?.id, parent);
     if (existing && !existing.telegramTextPart && (part !== 0 || parts.length !== 1 || operation.kind !== 'send')) {
       throw new Error('Legacy delivery mapping unverified');
     }
@@ -197,9 +253,9 @@ export function isStoredReplyDelivered(context: PromptContext, message: SavedMes
   return planStoredReply(context, message).changes.length === 0;
 }
 
-export async function deliverStoredReply(context: PromptContext, message: SavedMessage, send: DeliverText) {
+export async function deliverStoredReply(context: PromptContext, message: SavedMessage, send: DeliverText, replyToMessageId?: number) {
   const { store, principal, task, signal } = context;
-  const { sourceKind, changes } = planStoredReply(context, message);
+  const { sourceKind, changes } = planStoredReply(context, message, replyToMessageId);
   let delivered = false;
   for (const { part, operation, existing } of changes) {
     if (signal.aborted) return delivered;
@@ -213,8 +269,8 @@ export async function deliverStoredReply(context: PromptContext, message: SavedM
   return delivered;
 }
 
-function planPart(text: string | undefined, messageId: string | undefined): TelegramTextPart {
-  if (text !== undefined && messageId === undefined) return { kind: 'send', text };
+function planPart(text: string | undefined, messageId: string | undefined, replyToMessageId?: number): TelegramTextPart {
+  if (text !== undefined && messageId === undefined) return replyToMessageId === undefined ? { kind: 'send', text } : { kind: 'send', text, replyToMessageId };
   if (messageId === undefined) throw new Error('Missing Telegram part mapping');
   return text === undefined ? { kind: 'delete', messageId } : { kind: 'edit', messageId, text };
 }

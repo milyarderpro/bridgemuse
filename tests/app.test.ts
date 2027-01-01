@@ -3,7 +3,9 @@ import { mkdtempDisposableSync } from 'node:fs';
 import https, { Agent } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { AbortController } from 'abort-controller';
 import { GrammyError, HttpError } from 'grammy';
@@ -27,13 +29,497 @@ function incoming(id: number, text = 'Tolong buatkan ringkasan singkat.') {
 }
 
 const unresolvedReferences = {
-  unknown: { reply_to_message: incoming(900, 'Unmapped message body').message },
+  unknown: { reply_to_message: { ...incoming(900, 'Unmapped message body').message, message_id: 5 } },
   foreign: {
     external_reply: { origin: { type: 'channel', date: 100, message_id: 910,
       chat: { id: -100123, type: 'channel', title: 'Other route' } } },
     quote: { text: 'Foreign route text', position: 0 },
   },
 } as const;
+
+for (const mode of ['background only', 'mapped reply', 'lost late receipt', 'safe late 429', 'idle late edit',
+  'idle edit loses receipt', 'B has no answer', 'split final before fresh turn', 'split final after fresh turn',
+  'split final under requester', 'split final without B'] as const) test(`VS2 app: released background and late delivery (${mode})`,
+  { timeout: 5_000 }, async () => {
+    const stop = new AbortController();
+    const noAnswer = mode === 'B has no answer';
+    const loseEditReceipt = mode === 'idle edit loses receipt';
+    const idleEdit = mode === 'idle late edit' || loseEditReceipt;
+    const splitFinalFirst = mode === 'split final before fresh turn';
+    const onlyA = mode === 'split final without B';
+    const splitFinal = splitFinalFirst || mode === 'split final after fresh turn' || mode === 'split final under requester' || onlyA;
+    const withProgress = mode === 'mapped reply' || mode === 'safe late 429' || idleEdit || noAnswer || splitFinal;
+    const loseReceipt = mode === 'lost late receipt';
+    const config = parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile');
+    using store = openBridgeStore(':memory:', config.access);
+    const instruction = 'Jelaskan item kedua.\n日本語でも。';
+    const a = incoming(1, instruction);
+    const input = readGeneralText('123', a);
+    assert.ok(input);
+    const { principal } = input;
+    const firstOutgoing: ChatMessage = { id: 'prompt-a', role: 'user', turn: 'turn-a', text: instruction };
+    const progress: ChatMessage = { id: 'progress-a', role: 'assistant', turn: 'progress-turn', text: 'Progres' };
+    const { id: parentId, turn: parentTurn, role: parentRole } = withProgress ? progress : firstOutgoing;
+    const secondOutgoing: ChatMessage = { id: 'prompt-b', role: 'user', turn: 'turn-b', text: instruction,
+      ...(splitFinal ? {} : { replyTo: { id: parentId, turn: parentTurn, role: parentRole } }) };
+    const bAnswer: ChatMessage = { id: 'answer-b', role: 'assistant', turn: 'answer-turn', text: 'Jawaban B',
+      ...(splitFinal ? {} : { replyTo: secondOutgoing }) };
+    const lateGroup = splitFinalFirst || onlyA ? progress.turn : mode === 'split final under requester' ? firstOutgoing.turn : bAnswer.turn;
+    const aLate: ChatMessage = { id: 'late-a', role: 'assistant', turn: lateGroup,
+      text: 'Hasil A', ...(splitFinal ? {} : { replyTo: mode === 'safe late 429' ? secondOutgoing : firstOutgoing,
+        requestOrigin: firstOutgoing }) };
+    const editedLate = { ...aLate, text: 'Hasil A dikoreksi' };
+    const spontaneous: ChatMessage = { id: 'spontaneous', role: 'assistant', turn: 'different', text: 'Tambahan spontan' };
+    const bReplies = noAnswer ? [] : [bAnswer];
+    const extraReplies = noAnswer ? [] : [spontaneous];
+    const lateNotice = 'BridgeMuse: pengiriman balasan ke Telegram belum terkonfirmasi. Perlu pemeriksaan.';
+    const submitted: Array<{ text: string; parent: unknown }> = [];
+    const sent: Array<{ text: string; parent: number | undefined }> = [];
+    const diagnostics: string[] = [];
+    const busyReceived = Promise.withResolvers<void>();
+    const aSent = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
+    const conflictSeen = Promise.withResolvers<void>();
+    const edits: { messageId: number; text: string }[] = [];
+    const firstRows = withProgress ? [firstOutgoing, progress] : [firstOutgoing];
+    const bBaseline = firstRows.map(({ id, role, turn }) => ({ id, role, turn }));
+    let bReads = 0;
+    let typingAttempts = 0;
+    let preparations = 0;
+    let delivered = 30;
+    let saved: { firstStatus: string; firstReleased: boolean; firstIds: string[]; secondIds: string[] } | undefined;
+    let releasedBeforeLate = false;
+    let checkedHeld = false;
+    let lateClaimStatus: string | undefined;
+    let lateAttempts = 0;
+    let lateReceipt: number | undefined;
+    let showEdit = false;
+    let showConflict = false;
+    let secondReleasedAfterLate = false;
+    let aReadinessChecks = 0;
+    let showFinalWithoutB = false;
+    function currentLate() {
+      if (showConflict) return { ...editedLate, text: 'Conflicting origin', requestOrigin: secondOutgoing };
+      return showEdit ? editedLate : aLate;
+    }
+    const exit = await runApp(stop.signal, {
+      readConfig: () => config, openStore: () => store, report: message => diagnostics.push(message),
+      workspace() {
+        function prepare(): Promise<MainChat>;
+        function prepare(preflight: true): Promise<UiStatus>;
+        async function prepare(preflight = false): Promise<MainChat | UiStatus> {
+          assert.equal(preflight, false);
+          const first = ++preparations === 1;
+          if (!first && splitFinal) {
+            const route = store.findTelegramRoute(principal);
+            assert.ok(route);
+            const [, second] = store.listTasks(principal, route.conversationId);
+            const document = { targetId: 'tab', documentEpoch: 1000 };
+            const proved = (observed: ChatMessage, source = document) =>
+              store.hasReleasedBackgroundProgress(principal, second.taskId, bBaseline, source, observed);
+            assert.equal(proved(progress), true);
+            assert.equal(proved({ ...progress, text: 'Changed body' }), false);
+            assert.equal(proved({ ...progress, turn: 'relabel' }), false);
+            assert.equal(proved(progress, { ...document, documentEpoch: 1001 }), false);
+          }
+          const aSnapshot = { busy: false, activity: 'background', messages: firstRows, documentEpoch: 1000,
+            ...(splitFinal ? { backgroundProgress: progress } : {}) } as const;
+          const settledA = { ...aSnapshot, messages: [...aSnapshot.messages] };
+          return {
+            targetId: 'tab', baseline: { documentEpoch: 1000, busy: false, messages: first ? [] : bBaseline,
+              ...(!first && splitFinal ? { backgroundProgress: progress } : {}) },
+            async submit(text, _signal, _bodies, _timing, _conversation, _length, parent) {
+              submitted.push({ text, parent });
+              if (first) {
+                aSent.resolve();
+                await busyReceived.promise;
+              }
+            },
+            async read() {
+              if (first) return showFinalWithoutB ? { busy: false, messages: [...firstRows, aLate], documentEpoch: 1000 } : settledA;
+              bReads++;
+              const messages = [...bBaseline, secondOutgoing, ...(splitFinalFirst ? [aLate] : bReplies)];
+              if (withProgress) {
+                const route = store.findTelegramRoute(principal);
+                assert.ok(route);
+                const second = store.listTasks(principal, route.conversationId)[1];
+                const releasedNow = store.isGeneralSlotReleased(principal, second.taskId);
+                releasedBeforeLate ||= releasedNow;
+                if (idleEdit && releasedNow && store.listMessages(principal, second.taskId).some(row => row.museMessageId === spontaneous.id)) {
+                  showEdit = true;
+                }
+              }
+              const showLate = withProgress ? releasedBeforeLate : bReads >= 3;
+              if (splitFinalFirst && bReads >= 3) messages.push(...bReplies, ...extraReplies);
+              if (!splitFinalFirst && showLate) messages.push(currentLate(), ...extraReplies);
+              if (showConflict) conflictSeen.resolve();
+               return { busy: !withProgress || bReads <= 2,
+                 activity: bReads <= 2 ? 'responding' : !withProgress || noAnswer ? 'background' : undefined, messages, documentEpoch: 1000,
+                 backgroundProgress: noAnswer && showLate ? currentLate() : undefined };
+            },
+            async readReady() {
+              if (first) {
+                aReadinessChecks++;
+                if (splitFinal && aReadinessChecks === 2) return undefined; // The first ready sample does not survive repetition.
+                return showFinalWithoutB ? { busy: false, messages: [...firstRows, aLate], documentEpoch: 1000 } : settledA;
+              }
+              return withProgress ?
+               { busy: false, activity: noAnswer ? 'background' : undefined,
+                 messages: [...bBaseline, secondOutgoing, ...(splitFinalFirst ? [aLate, ...bReplies, ...extraReplies] :
+                   [...bReplies, ...(releasedBeforeLate ? [currentLate(), ...extraReplies] : [])])], documentEpoch: 1000,
+                 backgroundProgress: noAnswer && releasedBeforeLate ? currentLate() : undefined } : undefined;
+            },
+            async waitForChange() { await delay(5); },
+          };
+        }
+        return { prepare, async disconnect() {} };
+      },
+      transport: () => ({
+        async getMe() { return { id: 123, is_bot: true }; },
+        async getUpdates(options) {
+          if (!options?.offset) return [a];
+          if (options.offset === 2) {
+            await aSent.promise;
+            return [incoming(2, 'Busy input must not replay')];
+          }
+          if (options.offset === 3) {
+            const route = store.findTelegramRoute(principal);
+            assert.ok(route);
+            const first = store.listTasks(principal, route.conversationId)[0];
+            for (let attempt = 0; attempt < 100 && !store.isGeneralSlotReleased(principal, first.taskId); attempt++) await delay(10);
+            assert.ok(store.isGeneralSlotReleased(principal, first.taskId));
+            assert.equal(store.getTask(principal, first.taskId).status, 'running');
+            const b = incoming(3, instruction);
+            const replyTo = withProgress ? { ...a.message, message_id: 31, from: { id: 123, first_name: 'Bot', is_bot: true } } : a.message;
+            // Use a monotonically increasing message ID independent of update ID, as in the Bot API.
+            if (splitFinal) assert.ok(aReadinessChecks >= 4);
+            if (onlyA) {
+              showFinalWithoutB = true;
+              await finished.promise;
+              for (let attempt = 0; attempt < 100 && !store.isGeneralSlotReleased(principal, first.taskId); attempt++) await delay(10);
+              assert.ok(store.isGeneralSlotReleased(principal, first.taskId));
+              assert.deepEqual(store.listMessages(principal, first.taskId).map(row => [row.museMessageId, row.role]),
+                [[firstOutgoing.id, 'requester'], [progress.id, 'conversation'], [aLate.id, 'conversation']]);
+              stop.abort();
+              return [];
+            }
+            const followup = { ...b, message: { ...b.message, message_id: 40, ...(splitFinal ? {} : { reply_to_message: replyTo }) } };
+            return [incoming(2, 'Busy input must not replay'), followup, followup];
+          }
+          await finished.promise;
+           if (mode === 'idle late edit') {
+            await delay(400); // Include an unchanged idle read before presenting conflicting origin evidence.
+            showConflict = true;
+            await conflictSeen.promise;
+            await delay(50);
+          } else if (mode === 'safe late 429') await delay(200);
+          else await delay(0);
+          const route = store.findTelegramRoute(principal);
+          assert.ok(route);
+          const [first, second] = store.listTasks(principal, route.conversationId);
+          if (noAnswer) {
+            for (let attempt = 0; attempt < 80 && !store.isGeneralSlotReleased(principal, second.taskId); attempt++) await delay(10);
+          }
+          secondReleasedAfterLate = store.isGeneralSlotReleased(principal, second.taskId);
+          saved = { firstStatus: first.status, firstReleased: store.isGeneralSlotReleased(principal, first.taskId),
+            firstIds: store.listMessages(principal, first.taskId).map(row => row.museMessageId),
+            secondIds: store.listMessages(principal, second.taskId).map(row => row.museMessageId) };
+          lateClaimStatus = store.listTaskActions(principal, first.taskId).filter(action => action.kind === 'delivery').at(-1)?.status;
+          if (splitFinal) {
+             assert.equal(store.listMessages(principal, first.taskId).some(row => row.museMessageId === aLate.id), false);
+             assert.equal(store.listMessages(principal, second.taskId).find(row => row.museMessageId === aLate.id)?.role, 'conversation');
+             assert.deepEqual(store.readLateGeneralReplies(principal, second.taskId), []);
+            assert.equal(store.listMessages(principal, second.taskId).find(row => row.museMessageId === bAnswer.id)?.role, 'conversation');
+          }
+          if (loseReceipt && !checkedHeld) {
+            checkedHeld = true;
+            return [incoming(4, 'New input must be held')];
+          }
+          stop.abort();
+          return [];
+        },
+        async sendMessage(_chatId, text, options) {
+          sent.push({ text, parent: options?.reply_parameters?.message_id });
+          if (text.startsWith('Muse masih sibuk')) {
+            busyReceived.resolve();
+            return { message_id: 29, chat: { id: 456, type: 'private' } };
+          }
+          if (text === spontaneous.text && !idleEdit) finished.resolve();
+          if (splitFinal && text === progress.text) {
+            const route = store.findTelegramRoute(principal);
+            assert.ok(route);
+            const [first] = store.listTasks(principal, route.conversationId);
+            assert.equal(store.isGeneralSlotReleased(principal, first.taskId), false);
+            assert.equal(aReadinessChecks, 0);
+          }
+          if (text === aLate.text) {
+            lateAttempts++;
+            if (loseReceipt) throw new Error('Synthetic receipt loss');
+            if (mode === 'safe late 429' && lateAttempts === 1) {
+              throw new GrammyError('Synthetic cooldown', { ok: false, error_code: 429, description: 'Too Many Requests',
+                parameters: { retry_after: 1 } }, 'sendMessage', {});
+            }
+            lateReceipt = delivered + 1;
+            if (noAnswer || onlyA) finished.resolve();
+          }
+          if ((loseReceipt || loseEditReceipt) && text === lateNotice) finished.resolve();
+          return { message_id: ++delivered, chat: { id: 456, type: 'private' } };
+        },
+        async editMessageText(_chatId, messageId, text) {
+          assert.ok(typeof text === 'string');
+          edits.push({ messageId, text });
+          if (loseEditReceipt) throw new Error('Synthetic edit receipt loss');
+          finished.resolve();
+          return { message_id: messageId, date: 1, edit_date: 2, text, chat: { id: 456, type: 'private', first_name: 'Owner' } };
+        },
+        async sendChatAction(chatId, action): Promise<true> {
+          assert.equal(chatId, '456');
+          assert.equal(action, 'typing');
+          typingAttempts++;
+          throw new Error('Synthetic typing failure');
+        },
+      }),
+    });
+    assert.equal(exit, 0, diagnostics.join('\n'));
+    if (onlyA) {
+      assert.deepEqual(submitted, [{ text: instruction, parent: undefined }]);
+      assert.deepEqual(sent.slice(1), [progress, aLate].map(row => ({ text: row.text, parent: undefined })));
+      return;
+    }
+    assert.deepEqual(submitted, [{ text: instruction, parent: undefined },
+      { text: instruction, parent: splitFinal ? undefined : withProgress ? bBaseline[1] : bBaseline[0] }]);
+    const expectedLate = { text: aLate.text, parent: splitFinal ? undefined : mode === 'safe late 429' ? 40 : a.message.message_id };
+    assert.deepEqual(sent, [
+      { text: 'Muse masih sibuk. Pesan ini belum dikirim. Silakan kirim lagi nanti.', parent: undefined },
+      ...(withProgress ? [{ text: progress.text, parent: undefined }] : []),
+      ...(splitFinalFirst ? [expectedLate] : []), ...bReplies.map(reply => ({ text: reply.text, parent: splitFinal ? undefined : 40 })),
+      ...(splitFinalFirst ? [] : [expectedLate]),
+      ...(mode === 'safe late 429' ? [expectedLate] : []),
+      ...(loseReceipt ? [
+        { text: lateNotice, parent: undefined },
+        { text: 'Pesan baru ini tidak dikirim ke Muse dan tidak masuk antrean. Pesan sebelumnya masih perlu diperiksa. Jangan kirim ulang dulu.', parent: undefined },
+      ] : extraReplies.map(reply => ({ text: reply.text, parent: undefined }))),
+      ...(loseEditReceipt ? [{ text: lateNotice, parent: undefined }] : []),
+      ...(mode === 'idle late edit' ? [{ text: 'BridgeMuse: status belum pasti. Perlu pemeriksaan.', parent: undefined }] : []),
+    ]);
+    assert.equal(typingAttempts, 1);
+    if (!splitFinalFirst) assert.equal(releasedBeforeLate, withProgress);
+    assert.ok(diagnostics.includes('messaging: typing unavailable'));
+    assert.equal(lateClaimStatus, loseReceipt || loseEditReceipt ? 'uncertain' : 'confirmed');
+    assert.deepEqual(saved, { firstStatus: 'running', firstReleased: !loseReceipt && !loseEditReceipt,
+      firstIds: [firstOutgoing.id, ...(withProgress ? [progress.id] : []), ...(!splitFinal ? [aLate.id] : []), ...(idleEdit ? [aLate.id] : [])],
+      secondIds: [secondOutgoing.id, ...(splitFinalFirst ? [aLate.id] : []), ...bReplies.map(reply => reply.id),
+        ...(splitFinal && !splitFinalFirst ? [aLate.id] : []), ...(!loseReceipt ? extraReplies.map(reply => reply.id) : [])] });
+    assert.deepEqual(edits, idleEdit ? [{ messageId: lateReceipt, text: editedLate.text }] : []);
+    if (idleEdit || noAnswer || mode === 'safe late 429') assert.equal(secondReleasedAfterLate, mode !== 'idle late edit');
+  });
+
+for (const [outcome, released, legacy = false] of [['failed', false], ['confirmed', false], ['uncertain', false],
+  ['failed', true], ['confirmed', true], ['uncertain', true], ['failed', true, true]] as const) test(
+  `VS2 app restarts with A's late delivery ${outcome} (B released: ${released}${legacy ? ', legacy without origin proof' : ''})`,
+  { timeout: 5_000 }, async () => {
+    using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-late-restart-'));
+    const path = join(directory.path, 'bridge.sqlite');
+    const config = parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile');
+    const input = readGeneralText(synthetic.botId, incoming(1));
+    assert.ok(input);
+    const { principal } = input;
+    const conversationId = 'general';
+    const targetId = 'tab';
+    const documentEpoch = 1000;
+    const a = { id: 'a', turn: 'turn-a', role: 'user', text: input.text } as const;
+    const b = { id: 'b', turn: 'turn-b', role: 'user', text: input.text } as const;
+    const answer = { id: 'answer-b', turn: b.turn, role: 'assistant', text: 'Answer B' } as const;
+    const late = { id: 'late-a', turn: b.turn, role: 'assistant', text: 'Late A', requestOrigin: a } as const;
+    const corrected = { ...late, text: 'Corrected A' };
+    const bAnswers = released ? [] : [answer];
+    const identity = ({ id, turn, role }: ChatMessage) => ({ id, turn, role });
+    let aId: string;
+    let bId: string;
+    {
+      using store = openBridgeStore(path, config.access);
+      store.saveRoute(principal, { conversationId, profileId: config.binding.profileId, title: 'General' });
+      function confirm(updateId: number, message: ChatMessage, history: ChatMessage[], following: ChatMessage[]) {
+        const accepted = store.admitGeneral(principal, { conversationId, updateId, messageId: updateId + 10, text: message.text });
+        assert.ok(accepted.decision === 'accepted');
+        const { taskId } = accepted.task;
+        const claim = store.claimAction(principal, { kind: 'prompt', taskId }, 'prompt-worker');
+        assert.ok(claim.won);
+        store.confirmPrompt(principal, { actionId: claim.action.actionId, claimToken: claim.claimToken, outgoingId: message.id }, {
+          expectedRevision: 0, checkpoint: JSON.stringify({ history: history.map(identity), outgoingId: message.id, turn: message.turn,
+            observation: { targetId, documentEpoch, following: following.map(identity) } }), problemCode: null,
+        });
+        return taskId;
+      }
+      function deliveryClaim(taskId: string, message: ChatMessage, replyToMessageId?: number, version = 1) {
+        const delivery = store.prepareDelivery(principal, { taskId, deliveryId: `delivery-${message.id}-${version}`,
+          source: { kind: 'message', museMessageId: message.id }, part: 0, version,
+          telegramTextPart: version === 2 ? { kind: 'edit', text: message.text, messageId: '31' } :
+            { kind: 'send', text: message.text, ...(replyToMessageId === undefined ? {} : { replyToMessageId }) } });
+        const claim = store.claimAction(principal, { kind: 'delivery', deliveryId: delivery.deliveryId }, 'sender');
+        assert.ok(claim.won);
+        return claim;
+      }
+      aId = confirm(1, a, [], []);
+      store.releaseGeneralSlot(principal, aId, { expectedRevision: 1, targetId, replies: [], backgroundReady: true });
+      bId = confirm(2, b, [a], [...bAnswers, late]);
+      if (!released) {
+        store.saveMessage(principal, { taskId: bId, museMessageId: answer.id, role: 'muse', position: 1, version: 1, content: answer.text });
+        const sentB = deliveryClaim(bId, answer);
+        store.recordOutcome(principal, sentB.action.actionId, sentB.claimToken, 'confirmed', '30');
+      }
+      assert.throws(() => store.saveLateGeneralReply(principal, bId, aId, { ...late, requestOrigin: undefined, replyTo: a }, 11));
+      assert.throws(() => store.saveLateGeneralReply(principal, bId, aId, { ...late, requestOrigin: b }, 11));
+      assert.deepEqual(store.readLateGeneralReplies(principal, bId), []);
+      store.saveLateGeneralReply(principal, bId, aId, late, 11);
+      let sentA = deliveryClaim(aId, late, 11);
+      if (released) {
+        store.recordOutcome(principal, sentA.action.actionId, sentA.claimToken, 'confirmed', '31');
+        store.confirmLateGeneralReplyDelivery(principal, bId);
+        store.releaseGeneralSlot(principal, bId, { expectedRevision: 1, targetId, replies: [], backgroundReady: true });
+        store.saveLateGeneralReply(principal, bId, aId, corrected, 11);
+        sentA = deliveryClaim(aId, corrected, 11, 2);
+      }
+      store.recordOutcome(principal, sentA.action.actionId, sentA.claimToken, outcome,
+        outcome === 'failed' ? 'telegram-rate-limited.1' : outcome === 'confirmed' ? '31' : undefined);
+      assert.deepEqual(store.listActiveGeneralTasks(principal, conversationId).map(task => task.taskId), released ? [aId] : [aId, bId]);
+    }
+    if (legacy) {
+      using database = new DatabaseSync(path);
+      database.exec('ALTER TABLE general_late_replies DROP COLUMN request_origin_id; PRAGMA user_version = 14');
+    }
+
+    const stop = new AbortController();
+    using store = openBridgeStore(path, config.access);
+    const notices: string[] = [];
+    const sends: number[] = [];
+    const edits: number[] = [];
+    let recovered = 0;
+    const held = outcome === 'uncertain' || legacy;
+    const exit = await runApp(stop.signal, {
+      readConfig: () => config, openStore: () => store, report() {},
+      workspace() {
+        const snapshot = { busy: false, activity: released ? 'background' as const : undefined, documentEpoch,
+          messages: [identity(a), b, ...bAnswers, released ? corrected : late] };
+        const chat: MainChat = {
+          targetId, baseline: { busy: false, documentEpoch, messages: [a, b, ...bAnswers, late].map(identity) },
+          async submit() { assert.fail('Unexpected prompt replay'); },
+          async read() { return snapshot; },
+          async readReady() { return snapshot; },
+          async waitForChange() { assert.fail('Unexpected wait for a restored result'); },
+        };
+        return {
+          async prepare() { return assert.fail('Unexpected prompt preparation'); },
+          async recover(_store, _principal, taskId) {
+            assert.equal(taskId, bId);
+            assert.ok(store.isGeneralSlotReleased(principal, aId), 'Verify A receipt before restoring B');
+            recovered++;
+            return { ...chat, async resume() { return chat; } };
+          },
+          async disconnect() {},
+        };
+      },
+      transport: () => ({
+        async getMe() { return { id: 123, is_bot: true }; },
+        async getUpdates() {
+          for (let attempt = 0; attempt < 80; attempt++) {
+            if (held ? notices.length : store.isGeneralSlotReleased(principal, bId)) break;
+            await delay(10);
+          }
+          assert.equal(store.isGeneralSlotReleased(principal, aId), !held);
+          assert.equal(store.isGeneralSlotReleased(principal, bId), released || !held);
+          const pending = store.readLateGeneralReplies(principal, bId)[0];
+          assert.equal(pending?.pending, held);
+          const action = store.listTaskActions(principal, aId).at(-1);
+          assert.equal(action?.status, held ? outcome : 'confirmed');
+          assert.equal(action?.attempt, outcome === 'failed' && !held ? 2 : 1);
+          stop.abort();
+          return [];
+        },
+        async sendMessage(_chatId, text, options) {
+          if (text === late.text) {
+            assert.equal(options?.reply_parameters?.message_id, 11);
+            assert.equal(store.isGeneralSlotReleased(principal, aId), false);
+            sends.push(31);
+          } else notices.push(text);
+          return { message_id: 31, chat: { id: 456, type: 'private' } };
+        },
+        async editMessageText(_chatId, messageId, text) {
+          assert.equal(text, corrected.text);
+          edits.push(messageId);
+          return { message_id: messageId, date: 1, edit_date: 2, text: corrected.text, chat: { id: 456, type: 'private', first_name: 'Owner' } };
+        },
+      }),
+    });
+    assert.equal(exit, 0);
+    assert.equal(recovered, held ? 0 : 1);
+    assert.deepEqual(sends, outcome === 'failed' && !released ? [31] : []);
+    assert.deepEqual(edits, outcome === 'failed' && released && !held ? [31] : []);
+    assert.deepEqual(notices, held ? ['BridgeMuse: pengiriman balasan ke Telegram belum terkonfirmasi. Perlu pemeriksaan.'] : []);
+  });
+
+for (const state of ['ready', 'background', 'waiting-owner', 'failed'] as const) test(`VS2 app stops typing when text becomes ${state}`,
+  { timeout: 5_000 }, async () => {
+    const stop = new AbortController();
+    const config = parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile');
+    const update = incoming(1);
+    const outgoing: ChatMessage = { id: 'request', role: 'user', turn: 'request', text: update.message.text };
+    const notices: string[] = [];
+    const typing = Promise.withResolvers<void>();
+    const lastRead = Promise.withResolvers<void>();
+    const noticeSent = Promise.withResolvers<void>();
+    let sent = 0;
+    let reads = 0;
+    let prompts = 0;
+    let indicatorStopped = false;
+    const result = await runApp(stop.signal, {
+      readConfig: () => config, openStore: (_, access) => openBridgeStore(':memory:', access), report() {},
+      workspace() {
+        function prepare(): Promise<MainChat>;
+        function prepare(preflight: true): Promise<UiStatus>;
+        async function prepare(preflight = false): Promise<MainChat | UiStatus> {
+          assert.equal(preflight, false);
+          return { targetId: 'target', baseline: { busy: false, documentEpoch: 1000, messages: [] },
+            async submit() { prompts++; },
+            async read() {
+              if (reads++ === 0) return { busy: true, activity: 'responding', messages: [outgoing] };
+              lastRead.resolve();
+              return { busy: state !== 'ready', activity: state === 'ready' ? undefined : state, messages: [outgoing] };
+            },
+            async waitForChange() { if (reads === 1) await typing.promise; else await delay(10); },
+          };
+        }
+        return { prepare, async disconnect() {} };
+      },
+      transport: () => ({
+        async getMe() { return { id: 123, is_bot: true }; },
+        async getUpdates(options) {
+          if (!options?.offset) return [update, update];
+          await lastRead.promise;
+          if (state === 'failed') await noticeSent.promise;
+          await delay(0);
+          assert.equal(indicatorStopped, true, 'The pending native action was cancelled before application shutdown');
+          stop.abort();
+          return [];
+        },
+        async sendChatAction(_chatId, _action, _options, signal): Promise<true> {
+          typing.resolve();
+          sent++;
+          await new Promise<void>(resolve => signal?.addEventListener('abort', () => { indicatorStopped = true; resolve(); }, { once: true }));
+          return true;
+        },
+        async sendMessage(_chatId, text) {
+          notices.push(text);
+          noticeSent.resolve();
+          return { message_id: 18, chat: { id: 456, type: 'private' } };
+        },
+      }),
+    });
+    assert.equal(result, 0);
+    assert.equal(sent, 1);
+    assert.equal(prompts, 1);
+    assert.deepEqual(notices, state === 'failed' ? ['BridgeMuse: Muse tidak berhasil menyiapkan balasan. Status instruksi perlu diperiksa.'] : []);
+  });
 
 for (const [reference, metadata] of Object.entries(unresolvedReferences)) test(
   `entry keeps polling and mirrors a General follow-up without fabricating a reply target (${reference})`,

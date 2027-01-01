@@ -127,6 +127,18 @@ export async function runApp(signal: AbortSignal, {
       const stopping = () => worker.abort();
       signal.addEventListener('abort', stopping);
       const messaging = createMessaging({ store, access: config.access, muse, notify, send, signal: worker.signal, report,
+        typing: api.sendChatAction && (async (destination, signal) => {
+          if (destination.kind !== 'telegram' || destination.botId !== String(bot.id) ||
+              destination.chatId !== config.ownerTelegramUserId || destination.location.kind !== 'main' || signal.aborted) return;
+          const request = new AbortController();
+          const stopTyping = () => request.abort();
+          signal.addEventListener('abort', stopTyping, { once: true });
+          try {
+            await api.sendChatAction?.(destination.chatId, 'typing', undefined, request.signal);
+          } finally {
+            signal.removeEventListener('abort', stopTyping);
+          }
+        }),
         timing: timing ? (stage, start) => report(`BridgeMuse timing: ${stage} ${(performance.now() - start).toFixed(1)} ms`) : undefined });
       try {
         stage = 'startup-recovery';

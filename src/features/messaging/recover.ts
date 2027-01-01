@@ -3,23 +3,10 @@ import type { ManagedChat } from '../../muse/managed-chat.ts';
 import { excludeTurnsWithOldIds, readConfirmedCheckpoint, retainedHistory, sameIdentity } from '../../database/general-checkpoint.ts';
 import { WorkspaceBlocked, type ChatMessage, type MessageIdentity } from '../../muse/main-chat.ts';
 import { proveExternalContinuation } from '../../recovery/external-continuation.ts';
-import { appendedMessages, collectKnownExclusions, REPLY_PROVENANCE_HELD, type PromptContext } from './prompt.ts';
+import { appendedMessages, collectKnownExclusions, confirmedRequester, REPLY_PROVENANCE_HELD, type PromptContext } from './prompt.ts';
 import { mirrorReplies, READY_STABILITY_MS, sameIdleSnapshot, type IdleObserver } from './replies.ts';
-import { deliverStoredReply, isStoredReplyDelivered, retryDeadline, type DeliverText } from './text-delivery.ts';
+import { deliverStoredReply, isStoredReplyDelivered, recoverLateDelivery, retryDeadline, waitForDeliveryRetry, type DeliverText } from './text-delivery.ts';
 import { recheckConversation, refreshConversation } from './provenance.ts';
-
-function waitForRetry(waitMs: number, signal: AbortSignal | undefined): Promise<void> {
-  return new Promise(resolve => {
-    if (signal?.aborted) return resolve();
-    const timer = setTimeout(finish, waitMs);
-    signal?.addEventListener('abort', finish, { once: true });
-    function finish() {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', finish);
-      resolve();
-    }
-  });
-}
 
 /** A Telegram retry needs the original authorized route and persisted operation, not a browser. */
 export async function recoverStoredDelivery(context: PromptContext, send: DeliverText): Promise<boolean> {
@@ -54,7 +41,6 @@ export async function recoverStoredDelivery(context: PromptContext, send: Delive
   // A receipt can outlive the worker that was sending this reply and the verified replies after it.
   const firstPosition = Math.min(...saved.retries.map(retry => retry.position));
   const replies = [...saved.latest.values()].filter(message => message.position >= firstPosition);
-  const timerSignal = signal instanceof AbortSignal ? signal : undefined;
   let handled = false;
   for (const reply of replies) {
     const current = readSavedReplies();
@@ -69,12 +55,7 @@ export async function recoverStoredDelivery(context: PromptContext, send: Delive
     for (const { due } of retries) {
       if (due === undefined) continue;
       handled = true;
-      while (!signal.aborted) {
-        const remaining = due - BigInt(Date.now());
-        if (remaining <= 0n) break;
-        // Node clamps oversized timeouts to 1ms. Sleep in bounded chunks instead.
-        await waitForRetry(Math.min(Number(remaining), 2_147_483_647), timerSignal);
-      }
+      await waitForDeliveryRetry(due, signal);
     }
     if (signal.aborted || readSavedReplies()?.latest.get(reply.museMessageId)?.version !== reply.version) return true;
     if (await deliverStoredReply(context, reply, send)) handled = true;
@@ -106,7 +87,9 @@ export async function releaseHeldDeliverySlot(context: PromptContext, muse: Mana
     return external.targetId === await proveExternalContinuation(store, principal, task.taskId, muse, external, signal);
   }
   const { history, outgoingId, turn, observation } = readConfirmedCheckpoint(JSON.parse(held.checkpoint), held.outgoingId);
-  if (!observation?.following.length) return false;
+  if (!observation?.following.length || observation.requiresExplicitOrigin) return false;
+  const savedRequest = confirmedRequester(store.listMessages(principal, task.taskId), outgoingId, task.instruction);
+  if (!savedRequest) return false;
   const outgoing: MessageIdentity = { id: outgoingId, turn, role: 'user' };
   const exclusions = collectKnownExclusions(context);
   const chat = await muse.recover(store, principal, task.taskId, allowRebind);
@@ -114,11 +97,12 @@ export async function releaseHeldDeliverySlot(context: PromptContext, muse: Mana
   const targetId = chat.targetId;
   const rebinding = targetId !== observation.targetId;
   if (rebinding && !allowRebind) return false;
-  const resumed = await chat.resume(task.instruction);
+  const resumed = await chat.resume(savedRequest.content, outgoing);
   if (!resumed.readReady || resumed.targetId !== targetId || !resumed.baseline.documentEpoch) return false;
   const readReady = () => resumed.readReady?.(history, outgoing, observation.following, exclusions);
   const ready = await readReady();
-  if (!ready || ready.busy || ready.pendingOutgoing || ready.documentEpoch !== resumed.baseline.documentEpoch || signal.aborted) return false;
+  if (!ready || ready.backgroundProgress || ready.busy || ready.pendingOutgoing ||
+      ready.documentEpoch !== resumed.baseline.documentEpoch || signal.aborted) return false;
   const [request, ...following] = appendedMessages({ messages: history }, ready);
   if (!request || !sameIdentity(outgoing, request) || !('text' in request) || request.text !== task.instruction ||
       following.length !== observation.following.length ||
@@ -138,6 +122,7 @@ export async function releaseHeldDeliverySlot(context: PromptContext, muse: Mana
 
 export async function recoverGeneralTask(context: PromptContext, muse: ManagedChat, send: DeliverText, onIdle?: IdleObserver) {
   const { store, principal, signal } = context;
+  if (!signal.aborted && store.readPendingLateGeneralReply(principal, context.task.taskId)) await recoverLateDelivery(context, send);
   const initial = store.readTaskRecoverySnapshot(principal, context.task.taskId);
   const { route } = initial;
   let { task, actions } = initial;
@@ -177,9 +162,8 @@ export async function recoverGeneralTask(context: PromptContext, muse: ManagedCh
       actions.some(action => (action.kind !== 'prompt' && action.kind !== 'delivery') ||
         action.status === 'claimed' || action.status === 'uncertain')) throw new Error('Task held');
   const { history, outgoingId, turn, observation } = readConfirmedCheckpoint(JSON.parse(task.checkpoint), prompt.evidence);
-  const request = store.listMessages(principal, task.taskId).find(row => row.role === 'requester');
-  if (request?.museMessageId !== outgoingId || request.position !== 0 ||
-      request.version !== 1 || request.content !== task.instruction) throw new Error('Prompt mapping unverified');
+  const request = confirmedRequester(store.listMessages(principal, task.taskId), outgoingId, task.instruction);
+  if (!request) throw new Error('Prompt mapping unverified');
   const exclusions = collectKnownExclusions(context);
   if (exclusions.ids.includes(outgoingId) || exclusions.turns.includes(turn)) throw new Error('Prompt mapping unverified');
 
@@ -187,10 +171,11 @@ export async function recoverGeneralTask(context: PromptContext, muse: ManagedCh
   if (signal.aborted) return;
   const outgoing: ChatMessage = { id: outgoingId, turn, role: 'user', text: request.content };
   const identity: MessageIdentity = { id: outgoingId, turn, role: 'user' };
-  if (observation && chat.resume && actions.some(action => action.kind === 'delivery') &&
+  const backgroundRelease = released && !actions.some(action => action.kind === 'delivery');
+  if (observation && chat.resume && (backgroundRelease || actions.some(action => action.kind === 'delivery')) &&
       actions.every(action => action.status === 'confirmed')) {
     // Read-only recovery: a different CDP target is acceptable only after proving the whole retained turn.
-    const resumed = await chat.resume(request.content);
+    const resumed = await chat.resume(request.content, identity);
     const { baseline, targetId, readReady } = resumed;
     if (!targetId || targetId !== chat.targetId || !baseline.documentEpoch || !readReady) {
       throw new Error('Recovery composer unverified');
@@ -201,18 +186,27 @@ export async function recoverGeneralTask(context: PromptContext, muse: ManagedCh
     const priorTurns = new Set([...exclusions.turns, ...history.map(row => row.turn)]);
     const priorIds = new Set([...exclusions.ids, ...history.map(row => row.id)]);
     // Preserve even rows outside the visible window for late-reply exclusions.
-    const retainedExclusions = { turns: [...priorTurns], ids: [...priorIds] };
+    const late = new Set(store.readLateGeneralReplies(principal, task.taskId).map(row => row.id));
+    const retainedExclusions = { turns: [...priorTurns], ids: [...priorIds].filter(id => !late.has(id)),
+      allowReusedAssistantTurns: targetId === observation.targetId && baseline.documentEpoch === observation.documentEpoch ?
+        observation.requiresExplicitOrigin : undefined };
     const snapshot = await resumed.read(visible, identity, observation.following, retainedExclusions);
     if (signal.aborted) return;
-    await mirrorReplies(context, { chat: resumed, snapshot, baseline: { messages: visible }, outgoing,
+    if (backgroundRelease && (baseline.documentEpoch !== observation.documentEpoch || targetId !== observation.targetId ||
+        snapshot.busy || (snapshot.activity !== 'background' && snapshot.activity !== undefined))) {
+      throw new Error('Background release unverified');
+    }
+    await mirrorReplies(context, { chat: resumed, snapshot, baseline: { messages: visible, documentEpoch: baseline.documentEpoch }, outgoing,
       observation: { ...observation, targetId }, exclusions: retainedExclusions, live: true,
-      restored: { history, targetId: observation.targetId, released } }, send, onIdle);
+      restored: { history, targetId: observation.targetId, released, backgroundRelease } }, send, onIdle);
     return;
   }
   if (released) throw new Error('Released transcript unverified');
   if (observation && observation.targetId !== chat.targetId) throw new Error('Observation target changed');
-  const snapshot = await chat.read(history, identity, observation?.following, exclusions);
-  await mirrorReplies(context, { chat, snapshot, baseline: { messages: history }, observation, exclusions,
+  const observer = observation?.documentEpoch && chat.resume ? await chat.resume(request.content, identity) : chat;
+  if (observer.targetId !== chat.targetId) throw new Error('Observation target changed');
+  const snapshot = await observer.read(history, identity, observation?.following, exclusions);
+  await mirrorReplies(context, { chat: observer, snapshot, baseline: { messages: history }, observation, exclusions,
     outgoing }, send);
 }
 

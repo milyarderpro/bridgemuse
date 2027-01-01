@@ -8,10 +8,13 @@ const MAX_POLL_RETRY_DELAY_MS = 30_000;
 
 export interface TelegramApi extends Pick<Api, 'getUpdates'> {
   getMe(signal: AbortSignal): Promise<{ id: number; is_bot: boolean }>;
-  sendMessage(chatId: string, text: string, options?: { link_preview_options: { is_disabled: boolean } }):
+  sendMessage(chatId: string, text: string, options?: {
+    link_preview_options: { is_disabled: boolean }; reply_parameters?: { message_id: number; allow_sending_without_reply: false };
+  }):
     Promise<{ message_id: number; chat: { id: number; type: string } }>;
   editMessageText?: Api['editMessageText'];
   deleteMessage?: Api['deleteMessage'];
+  sendChatAction?: Api['sendChatAction'];
 }
 
 export function classifyPollingFailure(error: unknown) {

@@ -28,7 +28,7 @@ Prioritas P1 setelah P0 (bagian dari 2.3 dan 2.5; bukan penutupan seluruh VS2). 
 - [ ] 2.1 Pertahankan konteks dan hubungan reply kedua arah. Uji pertanyaan lanjutan, target tak dikenal, teks multibaris, bahasa asli serta dua instruksi identik dengan ID berbeda pada chat siap.
 - [x] 2.2 Lengkapi observasi perubahan, pemetaan ID Telegram per bagian dan edit. Uji dua pesan terpisah, koreksi tengah, pemanjangan dan pemendekan lintas batas Telegram; bandingkan urutan dan teks akhir tanpa versi lama. Uji migrasi pemetaan jika diperlukan.
 - [ ] 2.3 Pisahkan kesiapan chat dari tugas latar dalam alur messaging dan guard `claimAction`. Uji pelepasan slot hanya dengan bukti, penolakan persis sesuai spesifikasi, tidak ada replay, hasil A setelah B dan klaim ambigu. Jalankan regresi rute lain, klaim bersamaan dan pemulihan; periksa tidak ada aturan ganda atau pelemahan guard lewat review independen.
-- [ ] 2.4 Kelola indikator `typing` dan pemberitahuan layanan. Uji mulai, pembaruan, penghentian ketika siap, menunggu Owner, gagal atau hanya ada tugas latar, serta kegagalan indikator tanpa dampak pada prompt.
+- [x] 2.4 Kelola indikator `typing` dan pemberitahuan layanan. Uji mulai, pembaruan, penghentian ketika siap, menunggu Owner, gagal atau hanya ada tugas latar, serta kegagalan indikator tanpa dampak pada prompt.
 - [ ] 2.5 Hanya Devo dengan izin di nonproduksi: buktikan lanjutan konteks, edit, reply, indikator, chat terkunci, chat siap saat tugas latar berjalan dan korelasi hasil terlambat di satu tab. Perbarui bukti VS2 di `docs/CONTEXT.md`; kondisi yang tidak teramati tetap terbuka.
 
 ## 3. VS3 — Pemakaian harian dan pemulihan

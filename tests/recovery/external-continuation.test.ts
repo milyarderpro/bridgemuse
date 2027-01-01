@@ -118,9 +118,7 @@ for (const mode of ['safe', 'operator'] as const) test(`explicit continuation ($
   const f = fixture(directory.path, mode);
   for (const path of [f.primaryPath, f.evidencePath]) {
     using database = new DatabaseSync(path);
-    const version = database.prepare('PRAGMA user_version').get()?.user_version;
-    assert.ok(typeof version === 'number');
-    database.exec(`DROP TABLE general_external_successors; PRAGMA user_version = ${version - 1}`);
+    database.exec('DROP TABLE general_late_replies; DROP TABLE general_external_successors; PRAGMA user_version = 12');
   }
   const signal = new AbortController().signal;
   using store = openBridgeStore(f.primaryPath, access, { readOnly: true });

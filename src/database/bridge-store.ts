@@ -5,12 +5,12 @@ import { actionClaims } from './action-claims.ts';
 import { conversationRoutes, type ConversationRoute, type Principal, type TelegramPrincipal } from './conversation-routes.ts';
 import { deliveryRecords } from './deliveries.ts';
 import { fileRecords } from './files.ts';
-import { excludeTurnsWithOldIds, hasHistory, readConfirmedCheckpoint, readExternalSuccessor, retainedHistory, sameIdentity,
-  type MessageBody, type MessageIdentity } from './general-checkpoint.ts';
+import { eligibleGeneralReplies, hasHistory, readConfirmedCheckpoint, readExternalSuccessor, retainedHistory, sameIdentity,
+  type ChatObservation, type MessageBody, type MessageIdentity } from './general-checkpoint.ts';
 import { messageRecords } from './messages.ts';
 import { migrate } from './migrations.ts';
 import { conflict, integer, isIdentifier, text, transaction } from './sqlite.ts';
-import { GENERAL_CHAT_RELEASED, GENERAL_DELIVERY_HELD, GENERAL_HELD_DELIVERY_RELEASED, REPLY_PROVENANCE_HELD, taskRecords, type Task } from './tasks.ts';
+import { GENERAL_DELIVERY_HELD, GENERAL_PROMPT_SLOT_RELEASED, REPLY_PROVENANCE_HELD, taskRecords, type Task } from './tasks.ts';
 
 /** Opens the local store in a private directory with the caller's current trusted authorization policy. */
 export function openBridgeStore(path: string, access: AccountAccess, { readOnly = false } = {}) {
@@ -41,6 +41,40 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
       getDelivery: deliveries.getDelivery,
     });
     type CheckpointUpdate = Parameters<typeof writeTaskCheckpoint>[2];
+
+    /** Only a live, confirmed part (or an admitted Owner message with a confirmed prompt) is a parent. */
+    function listGeneralReplyMappings(principal: TelegramPrincipal, conversationId: string) {
+      if (routes.getRoute(principal, conversationId).navigation.kind !== 'main') conflict();
+      const mappings: { messageId: number; museMessageId: string; part: number }[] = [];
+      for (const task of tasks.listTasks(principal, conversationId)) {
+        if (!tasks.isGeneralTextTask(principal, task.taskId)) continue;
+        const taskActions = actions.listTaskActions(principal, task.taskId);
+        const prompt = taskActions.find(action => action.kind === 'prompt' && action.status === 'confirmed');
+        if (!prompt?.evidence) continue;
+        const update = database.prepare('SELECT message_id FROM telegram_updates WHERE task_id = ? AND bot_id = ?')
+          .get(task.taskId, principal.botId);
+        if (update && messages.listMessages(principal, task.taskId).some(row =>
+          row.role === 'requester' && row.museMessageId === prompt.evidence)) {
+          mappings.push({ messageId: integer(update, 'message_id'), museMessageId: prompt.evidence, part: 0 });
+        }
+        const receipts = new Map(taskActions.filter(action => action.kind === 'delivery').map(action => [action.deliveryId, action]));
+        const taskDeliveries = deliveries.listDeliveries(principal, task.taskId);
+        const removed = new Set(taskDeliveries.flatMap(delivery => {
+          const operation = delivery.telegramTextPart;
+          return operation?.kind === 'delete' && delivery.status !== 'failed' && delivery.status !== 'pending' ? [operation.messageId] : [];
+        }));
+        for (const delivery of taskDeliveries) {
+          const { source, telegramTextPart: operation } = delivery;
+          if ((source.kind !== 'message' && source.kind !== 'conversation-message') || (operation && operation.kind !== 'send')) continue;
+          const action = receipts.get(delivery.deliveryId);
+          const id = Number(action?.evidence);
+          if (action?.status === 'confirmed' && Number.isSafeInteger(id) && id > 0 && String(id) === action.evidence && !removed.has(action.evidence)) {
+            mappings.push({ messageId: id, museMessageId: source.museMessageId, part: delivery.part });
+          }
+        }
+      }
+      return mappings;
+    }
 
     function writePromptMapping(principal: Principal, task: Task, outgoingId: string, checkpoint: CheckpointUpdate) {
       writeMessage(principal, { taskId: task.taskId, museMessageId: outgoingId, role: 'requester',
@@ -96,10 +130,14 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
         expectGeneralText(principal, task);
         if (['completed', 'failed', 'cancelled'].includes(task.status) || (task.problemCode !== 'observation-held' &&
             task.problemCode !== REPLY_PROVENANCE_HELD && task.problemCode !== GENERAL_DELIVERY_HELD)) return;
-        const kind = database.prepare('UPDATE general_hold_notices SET claimed = 1 WHERE task_id = ? AND claimed = 0 RETURNING kind')
-          .get(taskId)?.kind;
-        if (kind === 'delivery' || kind === 'observation') return kind;
+        return claimHoldNotice(taskId);
       });
+    }
+
+    function claimHoldNotice(taskId: string) {
+      const kind = database.prepare('UPDATE general_hold_notices SET claimed = 1 WHERE task_id = ? AND claimed = 0 RETURNING kind')
+        .get(taskId)?.kind;
+      if (kind === 'delivery' || kind === 'observation') return kind;
     }
 
     function readEarlierGeneralHistory(principal: Principal, taskId: string, requireLatest = false) {
@@ -194,8 +232,8 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
 
     /** Caller has stopped the original observer or is that observer, and verified stable ready UI on this target. */
     function releaseGeneralSlot(principal: Principal, taskId: string, proof: {
-      expectedRevision: number; targetId: string; replies: readonly { id: string; text: string }[]; keepDeliveryHeld?: true;
-      previousTargetId?: string;
+      expectedRevision: number; targetId: string; replies: readonly Pick<MessageBody, 'id' | 'text' | 'requestOrigin'>[]; keepDeliveryHeld?: true;
+      previousTargetId?: string; backgroundReady?: true; backgroundProgress?: MessageBody;
     }): void {
       transaction(database, () => {
         const task = tasks.getTask(principal, taskId);
@@ -206,8 +244,7 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
             (proof.keepDeliveryHeld && readExternalRow(taskId)) ||
             tasks.isGeneralSlotReleased(principal, taskId) ||
             database.prepare(`SELECT 1 FROM tasks WHERE conversation_id = ? AND task_id <> ?
-              AND status NOT IN ('completed', 'failed', 'cancelled') AND NOT (${GENERAL_CHAT_RELEASED})
-              AND NOT (${GENERAL_HELD_DELIVERY_RELEASED})`)
+              AND status NOT IN ('completed', 'failed', 'cancelled') AND NOT (${GENERAL_PROMPT_SLOT_RELEASED})`)
               .get(task.conversationId, taskId)) conflict();
         const taskActions = actions.listTaskActions(principal, taskId);
         const prompts = taskActions.filter(action => action.kind === 'prompt');
@@ -227,23 +264,43 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
         const latestReplies = new Map(versions.filter(row => row.role !== 'requester').map(row => [row.museMessageId, row]));
         const taskDeliveries = deliveries.listDeliveries(principal, taskId);
         const receipts = new Map(taskActions.map(action => [action.deliveryId, action.evidence]));
-        verifyConfirmedText(taskDeliveries, latestReplies, receipts, heldDeliveryId);
+        if (latestReplies.size) verifyConfirmedText(taskDeliveries, latestReplies, receipts, heldDeliveryId);
+        else {
+          if (principal.kind !== 'telegram' || !proof.backgroundReady || !observation.documentEpoch ||
+              taskActions.length !== 1 || taskDeliveries.length || heldDeliveryId) conflict();
+          const late = readLateGeneralReplies(principal, taskId);
+          if (observation.following.some(row => !late.some(saved => saved.id === row.id && saved.turn === row.turn &&
+              !saved.pending && tasks.isGeneralSlotReleased(principal, saved.ownerId)))) conflict();
+        }
         const { exclusions } = readEarlierGeneralHistory(principal, taskId, proof.keepDeliveryHeld);
         const oldTurns = new Set([...exclusions.turns, ...history.map(row => row.turn)]);
         const oldIds = new Set([...exclusions.ids, ...history.map(row => row.id)]);
         if (oldTurns.has(turn) || oldIds.has(outgoingId)) conflict();
-        const excluded = excludeTurnsWithOldIds(oldTurns, oldIds, observation.following);
-        const eligible = observation.following.filter(row => !excluded.has(row.turn));
+        const lateReceipts = principal.kind === 'telegram' ? readLateGeneralReplies(principal, taskId) : [];
+        const late = new Set(lateReceipts.map(row => row.id));
+        for (const id of late) oldIds.delete(id);
+        const eligible = eligibleGeneralReplies(oldTurns, oldIds, observation).filter(row => !late.has(row.id));
         // A new target requires every following identity and body to be backed by the original task.
         if (proof.previousTargetId !== undefined && eligible.length !== observation.following.length) conflict();
         if (eligible.length !== latestReplies.size || eligible.length !== proof.replies.length || eligible.some((row, index) => {
           const reply = latestReplies.get(row.id);
           const observed = proof.replies[index];
           return !reply || observed?.id !== row.id || observed.text !== reply.content || reply.position !== index + 1 ||
-            reply.role !== (row.turn === turn ? 'muse' : 'conversation');
+            (reply.role === 'muse' && row.turn !== turn && !sameIdentity({ id: outgoingId, turn, role: 'user' }, observed.requestOrigin)) ||
+            (reply.role === 'conversation' && row.turn === turn && !observation.requiresExplicitOrigin);
         })) conflict();
-        const savedCheckpoint = proof.previousTargetId === undefined ? task.checkpoint :
-          JSON.stringify({ history, outgoingId, turn, observation: { ...observation, targetId: proof.targetId } });
+        const progress = proof.backgroundProgress;
+        if (progress && (!observation.documentEpoch || proof.previousTargetId || heldDeliveryId ||
+            !sameIdentity(progress, observation.following.at(-1)) ||
+            (latestReplies.get(progress.id)?.content !== progress.text &&
+              (principal.kind !== 'telegram' || readReleasedLateProgress(principal, taskId, progress) !== progress.text)))) conflict();
+        let savedCheckpoint = task.checkpoint;
+        if (progress || observation.backgroundProgress || proof.previousTargetId !== undefined) {
+          const backgroundProgress = progress && { id: progress.id, turn: progress.turn, role: progress.role };
+          savedCheckpoint = JSON.stringify({ history, outgoingId, turn, observation: {
+            ...observation, targetId: proof.targetId, backgroundProgress,
+          } });
+        }
         const checkpoint = writeTaskCheckpoint(principal, taskId, { expectedRevision: proof.expectedRevision,
           checkpoint: savedCheckpoint, problemCode: heldDeliveryId ? GENERAL_DELIVERY_HELD : null });
         saveSlotRelease(checkpoint, versions.length, taskDeliveries.length);
@@ -259,6 +316,157 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
         .run(task.taskId, task.checkpointRevision, messageVersions, deliveryCount);
     }
 
+    function readGeneralTurn(principal: Principal, task: Task) {
+      expectGeneralText(principal, task);
+      const prompt = actions.listTaskActions(principal, task.taskId).find(action => action.kind === 'prompt' && action.status === 'confirmed');
+      if (!prompt) conflict();
+      return readConfirmedCheckpoint(JSON.parse(task.checkpoint ?? 'null'), prompt.evidence);
+    }
+
+    function listReleasedGeneralTurns(principal: TelegramPrincipal, successorId: string) {
+      const successor = tasks.getTask(principal, successorId);
+      const current = readGeneralTurn(principal, successor);
+      return tasks.listTasks(principal, successor.conversationId).flatMap(task => {
+        if (task.queuePosition >= successor.queuePosition || !tasks.isGeneralSlotReleased(principal, task.taskId)) return [];
+        const prior = readGeneralTurn(principal, task);
+        const wasBackground = !!(prior.observation?.requiresExplicitOrigin || prior.observation?.backgroundProgress ||
+          (prior.observation?.documentEpoch && messages.listMessages(principal, task.taskId).every(row => row.role === 'requester')));
+        return [{ task, outgoing: earlierOutgoing(prior, current), wasBackground }];
+      });
+    }
+
+    function releasedBackgroundProgress(principal: TelegramPrincipal, task: Task, prior: ReturnType<typeof readConfirmedCheckpoint>, history: MessageIdentity[],
+      document: Pick<ChatObservation, 'targetId' | 'documentEpoch'> | undefined) {
+      const { observation, outgoingId, turn } = prior;
+      const progress = observation?.backgroundProgress;
+      if (!progress || !document?.documentEpoch || document.documentEpoch !== observation.documentEpoch ||
+          document.targetId !== observation.targetId) return;
+      const index = history.findIndex(row => sameIdentity({ id: outgoingId, turn, role: 'user' }, row));
+      if (index < 0 || !observation.following.every((row, offset) => sameIdentity(row, history[index + 1 + offset]))) return;
+      const message = messages.listMessages(principal, task.taskId).findLast(row => row.museMessageId === progress.id);
+      const text = message?.content ?? readReleasedLateProgress(principal, task.taskId, progress);
+      if (text !== undefined) return { ...progress, text };
+    }
+
+    function readReleasedLateProgress(principal: TelegramPrincipal, successorId: string, row: MessageIdentity) {
+      const saved = readLateGeneralReplies(principal, successorId).find(receipt =>
+        receipt.id === row.id && receipt.turn === row.turn && !receipt.pending && receipt.requestOriginId);
+      if (!saved || !tasks.isGeneralSlotReleased(principal, saved.ownerId)) return;
+      return messages.listMessages(principal, saved.ownerId).findLast(message =>
+        message.museMessageId === row.id && message.version === saved.version)?.content;
+    }
+
+    function hasReleasedBackgroundProgress(principal: TelegramPrincipal, successorId: string, history: MessageIdentity[],
+      document: Pick<ChatObservation, 'targetId' | 'documentEpoch'>, progress: MessageBody) {
+      if (!sameIdentity(progress, history.at(-1))) return false;
+      const successor = tasks.getTask(principal, successorId);
+      const owners = tasks.listTasks(principal, successor.conversationId).filter(task => {
+        if (task.queuePosition >= successor.queuePosition || !tasks.isGeneralSlotReleased(principal, task.taskId)) return false;
+        const saved = releasedBackgroundProgress(principal, task, readGeneralTurn(principal, task), history, document);
+        return saved && sameIdentity(progress, saved) && saved.text === progress.text;
+      });
+      return owners.length === 1;
+    }
+
+    function earlierOutgoing(turn: ReturnType<typeof readConfirmedCheckpoint>, current: ReturnType<typeof readConfirmedCheckpoint>) {
+      const outgoing: MessageIdentity = { id: turn.outgoingId, turn: turn.turn, role: 'user' };
+      if (current.observation?.documentEpoch && turn.observation?.targetId === current.observation.targetId &&
+          turn.observation.documentEpoch === current.observation.documentEpoch && current.history.some(row => sameIdentity(outgoing, row))) return outgoing;
+    }
+
+    function checkLateGeneralReply(principal: TelegramPrincipal, successorId: string, task: Task, reply: MessageIdentity) {
+      const successor = tasks.getTask(principal, successorId);
+      if (successor.status !== 'running' || successor.conversationId !== task.conversationId || successor.queuePosition <= task.queuePosition ||
+          tasks.latestGeneralTurn(principal, task.conversationId)?.taskId !== successorId || reply.role !== 'assistant') conflict();
+      const current = readGeneralTurn(principal, successor);
+      const outgoing = earlierOutgoing(readGeneralTurn(principal, task), current);
+      if (!outgoing ||
+          !current.observation?.following.some(row => sameIdentity(row, reply)) || current.history.some(row => row.id === reply.id)) conflict();
+      return outgoing;
+    }
+
+    /** A late result changes the older release snapshot until its own delivery receipts are confirmed. */
+    function saveLateGeneralReply(principal: TelegramPrincipal, successorId: string, ownerId: string, reply: MessageBody,
+      replyToMessageId?: number) {
+      return transaction(database, () => {
+        const task = tasks.getTask(principal, ownerId);
+        if (!tasks.isGeneralSlotReleased(principal, ownerId)) conflict();
+        const outgoing = checkLateGeneralReply(principal, successorId, task, reply);
+        if (reply.conversationOnly || !sameIdentity(outgoing, reply.requestOrigin)) conflict();
+        const role = 'muse';
+        const saved = messages.listMessages(principal, ownerId);
+        const prior = saved.findLast(row => row.museMessageId === reply.id);
+        const association = database.prepare('SELECT * FROM general_late_replies WHERE successor_id = ? AND message_id = ?')
+          .get(successorId, reply.id);
+        if (association && (association.owner_id !== ownerId || association.turn_id !== reply.turn ||
+            association.reply_to_message_id !== (replyToMessageId ?? null) || association.pending !== 0 ||
+            association.version !== prior?.version)) conflict();
+        if (prior && prior.role !== role) conflict();
+        if (prior?.content === reply.text) return;
+        const message = writeMessage(principal, { taskId: ownerId, museMessageId: reply.id, role,
+          position: prior?.position ?? (saved.at(-1)?.position ?? 0) + 1,
+          version: (prior?.version ?? 0) + 1, content: reply.text });
+        database.prepare(`INSERT INTO general_late_replies VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+          ON CONFLICT (successor_id, message_id) DO UPDATE SET version = excluded.version, pending = 1,
+            request_origin_id = excluded.request_origin_id`)
+          .run(successorId, ownerId, reply.id, message.version, reply.turn, replyToMessageId ?? null, outgoing.id);
+        // A new late version can be held even if an earlier hold on this task was already reported.
+        database.prepare(`UPDATE general_hold_notices SET kind = 'delivery', claimed = 0 WHERE task_id = ?`).run(ownerId);
+        return message;
+      });
+    }
+
+    function readLateGeneralReplies(principal: TelegramPrincipal, successorId: string) {
+      expectGeneralText(principal, tasks.getTask(principal, successorId));
+      return database.prepare('SELECT * FROM general_late_replies WHERE successor_id = ?').all(successorId).map(row => ({
+        ownerId: text(row, 'owner_id'), id: text(row, 'message_id'), turn: text(row, 'turn_id'),
+        version: integer(row, 'version'), pending: row.pending === 1,
+        requestOriginId: row.request_origin_id === null ? undefined : text(row, 'request_origin_id'),
+        replyToMessageId: row.reply_to_message_id === null ? undefined : integer(row, 'reply_to_message_id'),
+      }));
+    }
+
+    function readPendingLateGeneralReply(principal: TelegramPrincipal, successorId: string) {
+      const pending = readLateGeneralReplies(principal, successorId).find(row => row.pending);
+      if (!pending) return;
+      const task = tasks.getTask(principal, pending.ownerId);
+      const outgoing = checkLateGeneralReply(principal, successorId, task, { id: pending.id, turn: pending.turn, role: 'assistant' });
+      const release = database.prepare('SELECT checkpoint_revision FROM general_slot_releases WHERE task_id = ?').get(task.taskId);
+      const message = messages.listMessages(principal, task.taskId).findLast(row => row.museMessageId === pending.id);
+      if (pending.requestOriginId !== outgoing.id || release?.checkpoint_revision !== task.checkpointRevision ||
+          task.status !== 'running' || task.problemCode !== null || message?.version !== pending.version || message.role !== 'muse') conflict();
+      return { task, message, replyToMessageId: pending.replyToMessageId };
+    }
+
+    function claimLateGeneralHoldNotice(principal: TelegramPrincipal, successorId: string) {
+      return transaction(database, () => {
+        const pending = readLateGeneralReplies(principal, successorId).find(row => row.pending);
+        if (!pending) return false;
+        // Keep the owner's release revision intact: safe receipt recovery still needs that anchor.
+        const taskId = pending.ownerId;
+        saveHoldNotice(taskId, 'delivery');
+        return !!claimHoldNotice(taskId);
+      });
+    }
+
+    function confirmLateGeneralReplyDelivery(principal: TelegramPrincipal, successorId: string) {
+      transaction(database, () => {
+        const pending = readPendingLateGeneralReply(principal, successorId);
+        if (!pending) conflict();
+        const { task, message } = pending;
+        const ownerId = task.taskId;
+        const versions = messages.listMessages(principal, ownerId);
+        const latest = new Map(versions.filter(row => row.role !== 'requester').map(row => [row.museMessageId, row]));
+        const parts = deliveries.listDeliveries(principal, ownerId);
+        const receipts = new Map(actions.listTaskActions(principal, ownerId).map(action => [action.deliveryId, action.evidence]));
+        verifyConfirmedText(parts, latest, receipts);
+        saveSlotRelease(task, versions.length, parts.length);
+        if (!tasks.isGeneralSlotReleased(principal, ownerId)) conflict();
+        database.prepare('UPDATE general_late_replies SET pending = 0 WHERE successor_id = ? AND message_id = ?')
+          .run(successorId, message.museMessageId);
+      });
+    }
+
     function readProvenanceAnchor(principal: Principal, taskId: string) {
       const task = tasks.getTask(principal, taskId);
       expectGeneralText(principal, task);
@@ -269,7 +477,7 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
             action.status === 'claimed' || action.status === 'uncertain')) conflict();
       const { history, outgoingId, turn, observation } = readConfirmedCheckpoint(JSON.parse(task.checkpoint ?? 'null'), prompt.evidence);
       const following = observation?.following;
-      if (!following?.length || !observation) conflict();
+      if (!following?.length || !observation || observation.requiresExplicitOrigin) conflict();
       const versions = messages.listMessages(principal, taskId);
       const requests = versions.filter(row => row.role === 'requester');
       const [request] = requests;
@@ -498,7 +706,10 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
       });
     }
 
-    return { ...records, ...actions, readTaskRecoverySnapshot, readEarlierGeneralHistory, confirmPrompt, reconcileObservedPrompt,
+    return { ...records, ...actions, listGeneralReplyMappings, listReleasedGeneralTurns, hasReleasedBackgroundProgress, saveLateGeneralReply,
+      readReleasedLateProgress,
+      confirmLateGeneralReplyDelivery, readLateGeneralReplies, readPendingLateGeneralReply, claimLateGeneralHoldNotice, readTaskRecoverySnapshot,
+      readEarlierGeneralHistory, confirmPrompt, reconcileObservedPrompt,
       releaseGeneralSlot, resumeReleasedGeneralSlot, holdGeneralObservation, claimGeneralHoldNotice,
       readProvenanceAnchor: (principal: Principal, taskId: string) => readSnapshot(() => readProvenanceAnchor(principal, taskId)),
       stageProvenanceAppend, releaseProvenanceSlot,

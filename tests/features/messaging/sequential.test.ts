@@ -5,8 +5,147 @@ import { openBridgeStore } from '../../../src/database/bridge-store.ts';
 import { submitPrompt } from '../../../src/features/messaging/prompt.ts';
 import { mirrorMessage, mirrorReplies } from '../../../src/features/messaging/replies.ts';
 import { createMessaging } from '../../../src/features/messaging/service.ts';
+import type { ChatObserver } from '../../../src/muse/managed-chat.ts';
 import type { ChatMessage, ChatSnapshot, MessageIdentity } from '../../../src/muse/main-chat.ts';
 import { databaseFile, owner, trustedAccess } from '../../database/fixtures.ts';
+
+for (const loseReceipt of [false, true]) {
+  test(`VS2 marker-only handoff and neutral startup (${loseReceipt ? 'ambiguous receipt' : 'edit and C'})`, { timeout: 8_000 }, async t => {
+    const path = databaseFile(t);
+    const principal = owner('bot-a', { kind: 'main' });
+    const access = trustedAccess();
+    const targetId = 'main-tab';
+    const documentEpoch = 1000;
+    const rows: ChatMessage[] = [];
+    const submissions: string[] = [];
+    const operations: { text: string; edit?: string; parent?: number }[] = [];
+    const notices: string[] = [];
+    let hasTaskMarker = true;
+    let quietReadyReads = 0;
+    let nextReceipt = 20;
+    const late = { id: 'late-a', turn: 'answer-b', role: 'assistant', text: 'Unlinked result' } as const;
+    const neutralRows = [late, { ...late, id: 'under-a-progress', turn: 'answer-a', text: 'Grouped with A progress' },
+      { ...late, id: 'under-a-request', turn: 'request-a', text: 'Grouped with A request' }];
+
+    function start(store: ReturnType<typeof openBridgeStore>) {
+      const stop = new AbortController();
+      t.after(() => stop.abort());
+      function snapshot(messages = rows.slice()): ChatSnapshot {
+        return { messages, documentEpoch, busy: false, activity: hasTaskMarker && rows.length ? 'background' : undefined,
+          backgroundProgress: hasTaskMarker ? rows.at(-1) : undefined };
+      }
+      const read: ChatObserver['read'] = async (history, outgoing, following, exclusions) => {
+        const messages = rows.map((row, index) => {
+          if (index === history.length || (outgoing && following?.some(known => known.id === row.id) &&
+              (exclusions?.allowReusedAssistantTurns || !history.some(known => known.turn === row.turn)))) return row;
+          const { id, role, turn } = row;
+          return { id, role, turn };
+        });
+        return { ...snapshot(), messages };
+      };
+      const observer = { targetId, read, readReady(...args: Parameters<typeof read>) {
+        if (!hasTaskMarker) quietReadyReads++;
+        return read(...args);
+      }, async waitForChange() { await delay(10); } };
+      const messaging = createMessaging({ store, access, signal: stop.signal, report() {},
+        async notify(text) { notices.push(text); },
+        async send(_destination, text, change, parent) {
+          operations.push({ text, edit: change?.messageId, parent });
+          if (loseReceipt && text === late.text) throw new Error('Synthetic lost receipt');
+          return change?.messageId ?? String(++nextReceipt);
+        },
+        muse: {
+          async prepare() {
+            return { ...observer, baseline: snapshot(), async submit(text) {
+              submissions.push(text);
+              const request: ChatMessage = { id: `prompt-${text}`, turn: `request-${text}`, role: 'user', text };
+              rows.push(request, { id: `reply-${text}`, turn: `answer-${text}`, role: 'assistant', text: `Reply ${text}` });
+              if (text === 'c') {
+                rows.push({ id: 'looks-like-c', turn: request.turn, role: 'assistant', text: 'No origin for C' },
+                  { id: 'proved-c', turn: 'answer-b', role: 'assistant', text: 'Proved C', requestOrigin: request, replyTo: rows[0] });
+              }
+            } };
+          },
+          async recover() {
+            return { ...observer, async resume() { return { ...observer, baseline: snapshot() }; } };
+          },
+          async disconnect() {},
+        },
+      });
+      return { messaging, stop, async submit(id: number, text: string) {
+        await messaging.receive({ principal, updateId: id, messageId: id, text });
+        await messaging.drain();
+      } };
+    }
+
+    {
+      using store = openBridgeStore(path, access);
+      const { submit, stop, messaging } = start(store);
+      await submit(1, 'a');
+      // No transcript mutation: exercise both the idle refresh and the handoff before an idle poll.
+      hasTaskMarker = false;
+      if (loseReceipt) {
+        for (let attempt = 0; attempt < 60 && quietReadyReads < 2; attempt++) await delay(25);
+        assert.equal(quietReadyReads, 2);
+      }
+      await submit(2, 'b');
+      assert.deepEqual(submissions, ['a', 'b']);
+      assert.deepEqual(notices, []);
+      stop.abort();
+      await messaging.drain();
+    }
+
+    rows.push(...neutralRows); // The first row shares B's answer group, distinct from both requester groups.
+    {
+      using store = openBridgeStore(path, access);
+      const { messaging, stop, submit } = start(store);
+      assert.equal(await messaging.prepareToPoll(principal), !loseReceipt);
+      const route = store.findTelegramRoute(principal);
+      assert.ok(route);
+      const [a, b] = store.listTasks(principal, route.conversationId);
+      assert.equal(a.status, 'running');
+      assert.equal(store.isGeneralSlotReleased(principal, a.taskId), true);
+      assert.equal(store.isGeneralSlotReleased(principal, b.taskId), !loseReceipt);
+      assert.deepEqual(store.readLateGeneralReplies(principal, b.taskId), []);
+      assert.equal(store.listMessages(principal, b.taskId).find(row => row.museMessageId === late.id)?.role, 'conversation');
+      if (!loseReceipt) {
+        const firstNeutralReceipt = nextReceipt - neutralRows.length + 1;
+        rows.splice(-neutralRows.length, neutralRows.length, ...neutralRows.map(row => ({ ...row, text: `Edited: ${row.text}` })));
+        for (let attempt = 0; attempt < 60; attempt++) {
+          if (operations.filter(operation => operation.edit).length === neutralRows.length && store.isGeneralSlotReleased(principal, b.taskId)) break;
+          await delay(25);
+        }
+        assert.deepEqual(operations.filter(operation => operation.edit), neutralRows.map((row, index) =>
+          ({ text: `Edited: ${row.text}`, edit: String(firstNeutralReceipt + index), parent: undefined })));
+        const versions = store.listMessages(principal, b.taskId);
+        for (const row of neutralRows) {
+          assert.deepEqual(versions.filter(saved => saved.museMessageId === row.id).map(saved => saved.role),
+            ['conversation', 'conversation']);
+        }
+        await submit(3, 'c');
+        assert.deepEqual(submissions, ['a', 'b', 'c']);
+        const c = store.listTasks(principal, route.conversationId)[2];
+        assert.deepEqual(store.listMessages(principal, c.taskId).map(row => [row.museMessageId, row.role]),
+          [['prompt-c', 'requester'], ['reply-c', 'conversation'], ['looks-like-c', 'conversation'], ['proved-c', 'muse']]);
+        assert.deepEqual(operations.slice(-3), [
+          { text: 'Reply c', edit: undefined, parent: undefined },
+          { text: 'No origin for C', edit: undefined, parent: undefined },
+          { text: 'Proved C', edit: undefined, parent: 1 },
+        ]);
+        assert.equal(store.isGeneralSlotReleased(principal, c.taskId), true);
+      }
+      stop.abort();
+      await messaging.drain();
+    }
+    using store = openBridgeStore(path, access);
+    const { messaging, stop } = start(store);
+    assert.equal(await messaging.prepareToPoll(principal), !loseReceipt);
+    assert.deepEqual(operations.filter(operation => operation.text === late.text),
+      [{ text: late.text, edit: undefined, parent: undefined }]);
+    stop.abort();
+    await messaging.drain();
+  });
+}
 
 test('General observes idle edits and replies, hands off in order, and verifies the retained restart suffix', async t => {
   const path = databaseFile(t);

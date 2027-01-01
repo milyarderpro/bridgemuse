@@ -9,6 +9,10 @@ export interface MessageIdentity {
 export interface MessageBody extends MessageIdentity {
   text: string;
   conversationOnly?: true;
+  /** A native parent identity, when independently established by the observer. */
+  replyTo?: MessageIdentity;
+  /** The original request, only if the observer has explicit task provenance. */
+  requestOrigin?: MessageIdentity;
 }
 
 export function readExternalSuccessor(value: unknown) {
@@ -43,7 +47,11 @@ export function retainedHistory(current: MessageIdentity[], proof: {
   const trim = known.findIndex(row => row.id === current[0]?.id);
   const allowedTrim = released ? trim <= (proof.trimThrough ?? previousBaseline.length) : trim <= MAX_LEADING_ASSISTANT_TRIM &&
     known.slice(0, trim).every(row => row.role === 'assistant');
-  if (trim < 0 || (trim > 0 && (!rollover || !allowedTrim))) throw new KnownHistoryUnverified();
+  // Muse can append after clipping to 40. Above 40, require a full retained window
+  // with exact turns and keep the prompt and every observed reply in that window.
+  const exactRetainedWindow = trim > 0 && !!targetId && confirmed && released && current.length > OBSERVED_HISTORY_WINDOW &&
+    trim <= previousBaseline.length && known.length - trim >= OBSERVED_HISTORY_WINDOW;
+  if (trim < 0 || (trim > 0 && (!(rollover || exactRetainedWindow) || !allowedTrim))) throw new KnownHistoryUnverified();
   let canRelabel = rollover;
   const retained = known.slice(trim);
   for (const [index, row] of retained.entries()) {
@@ -60,6 +68,10 @@ export function retainedHistory(current: MessageIdentity[], proof: {
   const tail = current.slice(retained.length);
   if (allowAppendedReplies) {
     if (tail.some(row => row.role !== 'assistant')) throw new KnownHistoryUnverified();
+    if (exactRetainedWindow) {
+      const trimmedIds = new Set(known.slice(0, trim).map(row => row.id));
+      if (!hasHistory({ history: current }) || tail.some(row => trimmedIds.has(row.id))) throw new KnownHistoryUnverified();
+    }
   } else {
     if (released && tail.length) throw new KnownHistoryUnverified();
     if ((trim || (rollover && retained[0].turn !== current[0].turn)) &&
@@ -81,7 +93,10 @@ export function readConversationAppend(current: MessageIdentity[], proof: {
 
 export interface ChatObservation {
   targetId: string;
+  documentEpoch?: number;
   following: MessageIdentity[];
+  backgroundProgress?: MessageIdentity;
+  requiresExplicitOrigin?: true;
   conversationCount?: number;
 }
 
@@ -106,10 +121,24 @@ export function hasHistory(value: unknown): value is { history: MessageIdentity[
 }
 
 function isChatObservation(value: unknown): value is ChatObservation {
-  return !!value && typeof value === 'object' && 'targetId' in value && isIdentifier(value.targetId) &&
-    'following' in value && Array.isArray(value.following) && value.following.every(row => isMessageIdentity(row) && row.role === 'assistant') &&
-    (!('conversationCount' in value) || (typeof value.conversationCount === 'number' && Number.isSafeInteger(value.conversationCount) &&
-      value.conversationCount > 0 && value.conversationCount === value.following.length));
+  if (!value || typeof value !== 'object' || !('targetId' in value) || !isIdentifier(value.targetId) ||
+      !('following' in value) || !Array.isArray(value.following) ||
+      !value.following.every(row => isMessageIdentity(row) && row.role === 'assistant')) return false;
+  if ('documentEpoch' in value && (typeof value.documentEpoch !== 'number' || !Number.isFinite(value.documentEpoch) || value.documentEpoch <= 0)) return false;
+  if ('backgroundProgress' in value) {
+    const progress = value.backgroundProgress;
+    if (!('documentEpoch' in value) || !isMessageIdentity(progress) || progress.role !== 'assistant' ||
+        !value.following.some(row => sameIdentity(progress, row))) return false;
+  }
+  if ('requiresExplicitOrigin' in value && value.requiresExplicitOrigin !== true) return false;
+  return !('conversationCount' in value) || (typeof value.conversationCount === 'number' && Number.isSafeInteger(value.conversationCount) &&
+    value.conversationCount > 0 && value.conversationCount === value.following.length);
+}
+
+export function eligibleGeneralReplies(turns: ReadonlySet<string>, oldIds: ReadonlySet<string>,
+  observation: Pick<ChatObservation, 'following' | 'requiresExplicitOrigin'>) {
+  const excluded = excludeTurnsWithOldIds(observation.requiresExplicitOrigin ? new Set<string>() : turns, oldIds, observation.following);
+  return observation.following.filter(row => !excluded.has(row.turn));
 }
 
 export function readConfirmedCheckpoint(value: unknown, outgoingId: unknown) {

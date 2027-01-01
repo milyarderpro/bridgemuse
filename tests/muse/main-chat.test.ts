@@ -14,20 +14,25 @@ import type { OwnerAlert } from '../../src/browser/session-control.ts';
 import { parseTelegramConfig } from '../../src/config/telegram.ts';
 import { openBridgeStore } from '../../src/database/bridge-store.ts';
 import { REPLY_PROVENANCE_HELD } from '../../src/database/tasks.ts';
+import { submitPrompt } from '../../src/features/messaging/prompt.ts';
 import { refreshConversation } from '../../src/features/messaging/provenance.ts';
+import { recoverGeneralTask, releaseHeldDeliverySlot } from '../../src/features/messaging/recover.ts';
+import { mirrorMessage, mirrorReplies } from '../../src/features/messaging/replies.ts';
 import { createMessaging } from '../../src/features/messaging/service.ts';
 import { bindManagedChat } from '../../src/muse/managed-chat.ts';
-import { bindMainChat, ConversationAppendedBeforeSend, HeldTranscriptChanged, inspectMainChat, inspectMuseConnection, prepareMainChat, PromptNotDispatched, PromptRejectedBeforeInsert, type ChatPage } from '../../src/muse/main-chat.ts';
+import { bindMainChat, ConversationAppendedBeforeSend, HeldTranscriptChanged, inspectMainChat, inspectMuseConnection, prepareMainChat, PromptNotDispatched, PromptRejectedBeforeInsert, type ChatPage, type MessageIdentity } from '../../src/muse/main-chat.ts';
 import { readGeneralText } from '../../src/telegram/general.ts';
 import { owner, trustedAccess } from '../database/fixtures.ts';
 
 class MessageElement {
+  id = '';
   nodeType = 1;
-  dataset: { messageId?: string; messageRole?: string; messageTurnId?: string; messageGroupId?: string } = {};
+  dataset: { messageId?: string; messageRole?: string; messageTurnId?: string; messageGroupId?: string; rootMessageExecutionId?: string } = {};
   childNodes: MessageElement[] = [];
   container?: MessageElement;
   additionalSelectors: string[] = [];
   visible = true;
+  highlighted = false;
   nested = false;
   attributes: string[] = [];
   computedStyle: Partial<CSSStyleDeclaration> = {};
@@ -41,11 +46,19 @@ class MessageElement {
     if (this.dataset.messageTurnId === 'old') assert.fail('read historical content');
     return this.textContent;
   }
-  checkVisibility() { return this.visible; }
+  checkVisibility(options?: { opacityProperty?: boolean }) {
+    return this.visible && !(options?.opacityProperty && this.closestOpacityZero());
+  }
+  closestOpacityZero(): boolean {
+    return this.computedStyle.opacity === '0' || !!this.container?.closestOpacityZero();
+  }
   getClientRects() { return [1]; }
   get parentElement(): MessageElement | null { return this.nested ? this : this.container ?? null; }
   get childElementCount() { return this.childNodes.filter(child => child.nodeType === 1).length; }
+  get children() { return this.childNodes.filter(child => child.nodeType === 1); }
   get firstChild() { return this.childNodes[0]; }
+  getAttribute(name: string): string | null { return name === 'class' && this.highlighted ? 'hatch-reply-highlight' : null; }
+  click() { assert.fail('Unexpected message control click'); }
   get previousElementSibling() {
     const siblings = this.container?.childNodes.filter(child => child.nodeType === 1) ?? [];
     return siblings[siblings.indexOf(this) - 1];
@@ -76,6 +89,63 @@ function restoredRows() {
   return [user, assistant];
 }
 
+class NativeJumpButton extends MessageElement {
+  constructor() {
+    super('button[type="button"][data-pel-click="chat_jump_to_reply"]');
+    this.additionalSelectors.push('[data-pel-click="chat_jump_to_reply"]');
+  }
+}
+
+const quotedUuid = 'd49abf47-c8ad-45ac-a2da-ff9b987b82af';
+const splitReply = { id: 'split-reply', turn: 'split-turn', role: 'assistant', text: 'Exact split reply' } as const;
+
+function splitReplyRow() {
+  const row = message(splitReply.id, splitReply.role, splitReply.turn);
+  row.additionalSelectors.push('[data-message-item]');
+  row.childNodes.push(new MessageElement('[data-hatch-markdown-streaming]', splitReply.text));
+  return row;
+}
+
+function nativeQuotedRow(text: string, excerpt: string) {
+  function append(parent: MessageElement, ...children: MessageElement[]) {
+    parent.childNodes.push(...children);
+    for (const child of children) child.container = parent;
+  }
+  function plain(element: MessageElement) {
+    const node = new MessageElement('', element.textContent);
+    node.nodeType = 3;
+    append(element, node);
+    return element;
+  }
+  const row = message('quoted', 'user', 'new-turn');
+  row.additionalSelectors.push('[data-message-item]', 'div[data-message-item][data-message-role="user"][data-message-id]');
+  const wrapper = new MessageElement('div');
+  const shell = new MessageElement('div[data-state][data-slot]');
+  shell.additionalSelectors.push('div');
+  const header = new MessageElement('div');
+  const icon = new MessageElement('span[aria-hidden="true"]');
+  append(icon, new MessageElement('svg'));
+  append(header, icon, plain(new MessageElement('span', 'You replied to Muse')));
+  const quote = new MessageElement('div');
+  const jump = new NativeJumpButton();
+  const label = plain(new MessageElement('span[dir="auto"][title]', excerpt));
+  label.additionalSelectors.push('span');
+  label.getAttribute = name => name === 'title' ? ` ${excerpt.replace(/\s+/gu, '\n')} ` : null;
+  append(jump, label);
+  const body = new MessageElement('div');
+  const line = new MessageElement('div');
+  const srLabel = plain(new MessageElement('span.sr-only[data-copy-exclude]', 'You:'));
+  srLabel.attributes = ['class', 'data-copy-exclude'];
+  srLabel.computedStyle = { position: 'absolute', clipPath: 'inset(50%)', overflow: 'hidden', width: '1px', height: '1px' };
+  append(line, srLabel, plain(new MessageElement('p', text)));
+  append(body, line, new MessageElement('button[aria-label="More options"]'));
+  append(quote, jump, body);
+  append(shell, header, quote);
+  append(wrapper, shell);
+  append(row, wrapper);
+  return { row, jump, body, label };
+}
+
 function composer(marked = false, rows: object[] = [], columns: MessageElement[] = []) {
   const effects = { writes: 0, inputs: 0, clicks: 0 };
   const transcriptLane = columns[0] ?? new MessageElement('section');
@@ -94,6 +164,9 @@ function composer(marked = false, rows: object[] = [], columns: MessageElement[]
   type Root = ReturnType<typeof makeRoot>;
   let root: Root | null = marked ? makeRoot() : null;
   class Control {
+    static [Symbol.hasInstance](value: unknown) {
+      return Function.prototype[Symbol.hasInstance].call(this, value) || value instanceof NativeJumpButton;
+    }
     form: object | null = marked ? null : form;
     root = root;
     title = '';
@@ -123,13 +196,55 @@ function composer(marked = false, rows: object[] = [], columns: MessageElement[]
   const buttons = marked ? [chats, new Control('Attach file'), new Control('Dictate a message')] : [chats, send];
   const links: Control[] = [];
   const editors = [editor];
+  const quoteDom = new Map<string, MessageElement[]>();
+  const backgroundDom = new Map<string, object[]>();
+  type ClassMutation = { type: string; target: MessageElement; attributeName: string; oldValue: string | null;
+    addedNodes: MessageElement[]; removedNodes: MessageElement[] };
+  const observers = new Set<(records: ClassMutation[]) => void>();
+  class MutationObserver {
+    private readonly callback: (records: ClassMutation[]) => void;
+    constructor(callback: (records: ClassMutation[]) => void) { this.callback = callback; }
+    observe() { observers.add(this.callback); }
+    disconnect() { observers.delete(this.callback); }
+    takeRecords() { return []; }
+  }
+  class PointerEvent extends Event {
+    readonly init: PointerEventInit;
+    constructor(type: string, init: PointerEventInit) { super(type, init); this.init = init; }
+  }
+  function commitMutation(records: ClassMutation[] = []) {
+    for (const callback of observers) callback([...records]);
+  }
+  function highlightRows(...highlighted: MessageElement[]) {
+    const selector = '.hatch-reply-highlight';
+    const previous = quoteDom.get(selector) ?? [];
+    quoteDom.set(selector, highlighted);
+    const records: ClassMutation[] = [];
+    for (const row of new Set([...previous, ...highlighted])) {
+      const oldValue = row.getAttribute('class');
+      row.highlighted = highlighted.includes(row);
+      if (oldValue !== row.getAttribute('class')) records.push({ type: 'attributes', attributeName: 'class', target: row,
+        oldValue, addedNodes: [], removedNodes: [] });
+    }
+    commitMutation(records);
+  }
   const location = { origin: 'https://muse.ai', pathname: '/', search: '', hash: '' };
+  const documentEvents = new EventTarget();
+  const windowEvents = new EventTarget();
   const document = {
+    visibilityState: 'visible',
+    addEventListener: documentEvents.addEventListener.bind(documentEvents),
     querySelector(selector: string) {
-      return (state.busy && selector.includes('Stop task')) ||
-        (state.hasAttachment && selector.includes('Remove attachment')) ? {} : null;
+      return backgroundDom.get(selector)?.[0] ?? (state.hasAttachment && selector.includes('Remove attachment') ? {} : null);
     },
     querySelectorAll(selector: string) {
+      if (backgroundDom.has(selector)) return backgroundDom.get(selector) ?? [];
+      if (selector === '[aria-label="Stop task"], [data-pel-click="status_activity_stop_click"]') {
+        return state.busy ? [new MessageElement('button[aria-label="Stop task"]')] : [];
+      }
+      if (quoteDom.has(selector)) return quoteDom.get(selector) ?? [];
+      if (selector === '[id]') return [...rows.flatMap(row => row instanceof MessageElement ? row.childNodes : []),
+        ...(quoteDom.get('[role="menu"]') ?? [])].filter(node => node.id);
       if (selector === 'textarea') return editors;
       if (selector.startsWith('div[data-hatch-composer-chrome]')) return root ? [root] : [];
       if (selector.startsWith('button')) return selector.includes('a,') ? [...buttons, ...links] : buttons;
@@ -142,14 +257,15 @@ function composer(marked = false, rows: object[] = [], columns: MessageElement[]
     },
   };
   const state = { busy: false, hasAttachment: false, timeOrigin: 1000 };
-  const scope = { location, document, getComputedStyle: (element: MessageElement) => element.computedStyle,
+  const scope = { location, document, addEventListener: windowEvents.addEventListener.bind(windowEvents),
+    getComputedStyle: (element: MessageElement) => element.computedStyle,
     performance: { get timeOrigin() { return state.timeOrigin; } } };
   Object.assign(scope, { top: scope });
   let draft: unknown;
   const inspect = (operation: { kind: string; [key: string]: unknown }, receipt?: unknown) => {
     return runInNewContext(`(${inspectMainChat.toString()})(operation, receipt)`, {
       window: scope, HTMLButtonElement: Control, HTMLTextAreaElement: Editor, HTMLElement: MessageElement, Element: MessageElement, Event,
-      operation, receipt,
+      operation, receipt, setTimeout, clearTimeout, PointerEvent, MutationObserver, AbortController: globalThis.AbortController,
     });
   };
   const execute = (kind: string) => {
@@ -161,8 +277,725 @@ function composer(marked = false, rows: object[] = [], columns: MessageElement[]
     root = makeRoot();
     editor.root = send.root = root;
   }
-  return { execute, inspect, editor, editors, location, buttons, links, send, chats, effects, Control, Editor, replaceRoot, state };
+  return { execute, inspect, editor, editors, location, buttons, links, send, chats, effects, Control, Editor, replaceRoot, state, quoteDom, backgroundDom, commitMutation, documentEvents, highlightRows };
 }
+
+test('General recovers a confirmed operator turn after a 46-to-40 rollover and an assistant append', async () => {
+  using store = openBridgeStore(':memory:', trustedAccess());
+  const principal = owner('bot-a', { kind: 'main' });
+  const conversationId = 'general';
+  store.saveRoute(principal, { conversationId, profileId: 'profile-a', title: 'General' });
+  const text = 'Synthetic operator prompt';
+  const ownerInput = store.admitGeneral(principal, { conversationId, updateId: 1, messageId: 1, text: 'Initial owner input' });
+  assert.ok(ownerInput.decision === 'accepted');
+  store.finishTask(principal, ownerInput.task.taskId, 'cancelled');
+  const admission = store.admitGeneralOperatorProbe(principal, { conversationId, text });
+  assert.ok(admission.decision === 'accepted');
+  const { task, task: { taskId } } = admission;
+  const context = { store, principal, task, signal: { aborted: false } };
+  const history: MessageIdentity[] = Array.from({ length: 44 }, (_, index) => ({
+    id: `old-${index}`, turn: `old-turn-${index}`, role: index % 2 ? 'assistant' : 'user',
+  }));
+  const outgoing: MessageIdentity = { id: 'operator', turn: 'operator-turn', role: 'user' };
+  const first: MessageIdentity = { id: 'first', turn: 'assistant-turn', role: 'assistant' };
+  const appended: MessageIdentity = { ...first, id: 'appended' };
+  const firstText = 'Edited operator reply';
+  const appendedText = 'Fresh assistant reply';
+  const replyRow = (identity: MessageIdentity, body: string) => {
+    const row = message(identity.id, identity.role, identity.turn);
+    row.additionalSelectors.push('[data-message-item]');
+    row.childNodes.push(new MessageElement('[data-hatch-markdown-streaming]', body));
+    return row;
+  };
+  const historyRows = history.map(row => message(row.id, row.role, row.turn));
+  const promptRow = message(outgoing.id, outgoing.role, outgoing.turn, text);
+  const firstRow = replyRow(first, firstText);
+  const appendedRow = replyRow(appended, appendedText);
+  const rows = [...historyRows, promptRow, firstRow];
+  const { inspect, effects } = composer(true, rows);
+  const page: ChatPage = {
+    async evaluate(probe, operation) {
+      assert.equal(probe, inspectMainChat, 'A ready recovered chat must not wait for a mutation');
+      assert.ok(operation && typeof operation === 'object' && 'kind' in operation && operation.kind === 'read');
+      return inspect({ ...operation, kind: operation.kind });
+    },
+    async evaluateHandle() { assert.fail('Recovery must not operate the composer'); },
+  };
+  const workspace = { page, profileId: 'profile-a', targetId: 'target' };
+  const ready = async () => ({ status: 'ready' as const, page: workspace });
+  const observer = bindMainChat({ recheckReadyPage: ready, recheckDraftPage: ready }, workspace, () => true);
+  const muse = {
+    async prepare() { assert.fail('Recovery must not prepare a submission'); },
+    async recover() { return observer; }, async disconnect() {},
+  };
+  const claim = store.claimAction(principal, { kind: 'prompt', taskId }, 'original-worker');
+  assert.ok(claim.won);
+  store.confirmPrompt(principal, { actionId: claim.action.actionId, claimToken: claim.claimToken, outgoingId: outgoing.id }, {
+    expectedRevision: 0, problemCode: null, checkpoint: JSON.stringify({ history, outgoingId: outgoing.id, turn: outgoing.turn,
+      observation: { targetId: workspace.targetId, documentEpoch: 1000, following: [first] } }),
+  });
+  await mirrorMessage(context, { ...first, text: 'Original operator reply' }, 1, async () => '2', 'conversation');
+  await mirrorMessage(context, { ...first, text: firstText }, 1, async (_destination, body, change) => {
+    assert.equal(body, firstText);
+    assert.deepEqual(change, { kind: 'edit', messageId: '2' });
+    return '2';
+  }, 'conversation');
+  store.holdGeneralObservation(principal, taskId, 'observation-held');
+
+  const resumed = await observer.resume(text, outgoing);
+  assert.equal(resumed.baseline.messages.length, 46);
+  rows.splice(0, 6);
+  assert.equal(rows.length, 40);
+  rows.push(appendedRow);
+  const expectedRows = rows.slice();
+  const read = () => resumed.read(history, outgoing, [first]);
+  for (const changed of [
+    [...expectedRows.slice(1), replyRow({ ...appended, id: 'extra' }, 'Extra')],
+    [...expectedRows.slice(0, 5), message('foreign', 'assistant', 'foreign-turn'), ...expectedRows.slice(6)],
+    [message(history[6].id, history[6].role, 'conflicting-turn'), ...expectedRows.slice(1)],
+    [...expectedRows.slice(0, -2), appendedRow, replyRow({ ...appended, id: 'extra' }, 'Extra')],
+    [...expectedRows.slice(0, -1), message('foreign-user', 'user', 'unknown-turn')],
+    [...expectedRows.slice(0, -1), historyRows[1]],
+  ]) {
+    rows.splice(0, rows.length, ...changed);
+    await assert.rejects(read, /known-history-unverified/u);
+  }
+  rows.splice(0, rows.length, ...expectedRows);
+  const snapshot = await read();
+  assert.deepEqual(structuredClone(snapshot.messages.slice(history.length)), [{ ...outgoing, text }, { ...first, text: firstText }, appended]);
+  assert.ok(resumed.readReady);
+  const readyWithAppend = await resumed.readReady(history, outgoing, [first, appended]);
+  assert.equal(readyWithAppend?.busy, false);
+  assert.deepEqual(structuredClone(readyWithAppend?.messages.slice(history.length)),
+    [{ ...outgoing, text }, { ...first, text: firstText }, { ...appended, text: appendedText }]);
+
+  const sent: string[] = [];
+  let unchanged: (() => Promise<boolean>) | undefined;
+  await recoverGeneralTask(context, muse, async (_destination, body, change) => {
+    assert.equal(change, undefined);
+    assert.equal(body, appendedText);
+    sent.push(body);
+    return '3';
+  }, (_observe, check) => { unchanged = check; });
+  assert.deepEqual(sent, [appendedText]);
+  assert.ok(store.isGeneralSlotReleased(principal, taskId));
+  assert.equal(await unchanged?.(), true);
+  await recoverGeneralTask(context, muse, async () => assert.fail('Confirmed delivery must not replay'),
+    (_observe, check) => { unchanged = check; });
+  assert.equal(await unchanged?.(), true);
+
+  const next = store.admitGeneral(principal, { conversationId, updateId: 2, messageId: 2, text: 'Next prompt' });
+  assert.ok(next.decision === 'accepted');
+  let reachedSubmit = false;
+  await assert.rejects(submitPrompt({ ...context, task: next.task }, { ...muse, async prepare() {
+    const chat = await observer.prepare();
+    return { ...chat, wakeIfIdle: undefined, async submit() {
+      reachedSubmit = true;
+      throw new PromptRejectedBeforeInsert('chat-changed');
+    } };
+  } }), PromptRejectedBeforeInsert);
+  assert.equal(reachedSubmit, true);
+  assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
+});
+
+for (const scenario of ['exact parent', 'recovered split reply', 'held split delivery', 'wrong target', 'extra body', 'interrupted', 'stale highlight', 'multiple highlights', 'transient wrong target',
+  'missing highlight', 'swapped source', 'swapped button', 'changed document', 'mismatched title', 'unsupported assistant'] as const) {
+  test(`held quoted prompt: ${scenario}`, async () => {
+    const text = 'Follow up\n\nwith  exact spacing';
+    const excerpt = 'Identical source text';
+    const parent: MessageIdentity = { id: 'parent', role: 'assistant', turn: 'parent-turn' };
+    const other: MessageIdentity = { id: 'other', role: 'assistant', turn: 'other-turn' };
+    const source = message(parent.id, parent.role, parent.turn, excerpt);
+    const decoy = message(other.id, other.role, other.turn, excerpt);
+    for (const row of [source, decoy]) row.additionalSelectors.push('div[data-message-id]');
+    const { row, jump, body, label } = nativeQuotedRow(text, excerpt);
+    const rows = [source, decoy, row];
+    const { inspect, highlightRows, documentEvents, effects, state } = composer(true, rows);
+    const split = scenario === 'recovered split reply' || scenario === 'held split delivery';
+    const outgoing: MessageIdentity = split ? { id: quotedUuid, turn: quotedUuid, role: 'user' } :
+      { id: 'quoted', role: 'user', turn: 'new-turn' };
+    const following: MessageIdentity[] = [];
+    if (split) {
+      row.dataset.messageId = outgoing.id;
+      row.dataset.messageTurnId = outgoing.turn;
+      const { id, turn, role } = splitReply;
+      following.push({ id, turn, role });
+      rows.push(splitReplyRow());
+    }
+    const history = [parent, other];
+    if (scenario === 'stale highlight') highlightRows(source);
+    if (scenario === 'extra body') {
+      const extra = new MessageElement('', 'Extra body text');
+      extra.nodeType = 3;
+      body.childNodes.push(extra);
+    }
+    if (scenario === 'mismatched title') label.getAttribute = () => 'Different text';
+    if (scenario === 'unsupported assistant') {
+      const response = message('response', 'assistant', outgoing.turn);
+      response.additionalSelectors.push('[data-message-item]');
+      response.childNodes.push(new MessageElement('[data-hatch-markdown-streaming]', 'Reply'), new NativeJumpButton());
+      rows.push(response);
+    }
+    let jumped = 0;
+    jump.click = () => {
+      jumped++;
+      if (scenario === 'missing highlight') return;
+      if (scenario === 'wrong target') highlightRows(decoy);
+      else if (scenario === 'multiple highlights') highlightRows(source, decoy);
+      else if (scenario === 'swapped source') {
+        const replacement = message(parent.id, parent.role, parent.turn, excerpt);
+        replacement.additionalSelectors.push('div[data-message-id]');
+        rows[0] = replacement;
+        highlightRows(replacement);
+      } else {
+        if (scenario === 'transient wrong target') highlightRows(decoy);
+        highlightRows(source);
+        if (scenario === 'swapped button' && jump.container) {
+          const replacement = new NativeJumpButton();
+          replacement.childNodes = [label];
+          replacement.container = jump.container;
+          jump.container.childNodes[0] = replacement;
+        }
+        if (scenario === 'changed document') state.timeOrigin++;
+        if (scenario === 'interrupted') {
+          const event = new Event('pointerdown');
+          Object.defineProperty(event, 'isTrusted', { value: true });
+          documentEvents.dispatchEvent(event);
+        }
+      }
+    };
+    const page: ChatPage = {
+      async evaluate(probe, operation) {
+        assert.equal(probe, inspectMainChat);
+        assert.ok(operation && typeof operation === 'object' && 'kind' in operation && typeof operation.kind === 'string');
+        return inspect({ ...operation, kind: operation.kind });
+      },
+      async evaluateHandle() { assert.fail('Held observation must never operate the composer'); },
+    };
+    const workspace = { page, profileId: 'profile', targetId: 'target' };
+    const ready = async () => ({ status: 'ready' as const, page: workspace });
+    const observer = bindMainChat({ recheckReadyPage: ready, recheckDraftPage: ready }, workspace, () => true);
+    const reread = () => observer.readHeldQuotedPrompt({ history, outgoing, parent, text, following, documentEpoch: 1000 });
+    await assert.rejects(observer.read(history, outgoing), /Main chat unavailable/u);
+    if (split || scenario === 'exact parent') {
+      const snapshot = await reread();
+      assert.deepEqual(structuredClone(snapshot?.messages[history.length]), { ...outgoing, text, replyTo: parent });
+      assert.equal(jumped, 1);
+      if (split) {
+        assert.deepEqual(structuredClone(snapshot?.messages.at(-1)), splitReply);
+        const untrusted = await observer.resume(text);
+        await assert.rejects(untrusted.read(history, outgoing, following), /Main chat unavailable/u);
+        assert.ok(untrusted.readReady);
+        assert.equal(await untrusted.readReady(history, outgoing, following), undefined);
+        const trusted = await observer.resume(text, outgoing);
+        const recovered = await trusted.read(history, outgoing, following);
+        assert.deepEqual(structuredClone(recovered.messages.slice(history.length)), [{ ...outgoing, text }, splitReply]);
+        for (const [trustedText, trustedIdentity] of [[text, other], ['Wrong text', outgoing]] as const) {
+          const mismatched = await observer.resume(trustedText, trustedIdentity);
+          await assert.rejects(mismatched.read(history, outgoing, following), /Main chat unavailable/u);
+        }
+
+        using store = openBridgeStore(':memory:', trustedAccess());
+        const principal = owner('bot-a', { kind: 'main' });
+        const conversationId = 'general';
+        store.saveRoute(principal, { conversationId, profileId: 'profile-a', title: 'General' });
+        const admission = store.admitGeneral(principal, { conversationId, updateId: 1, messageId: 1, text });
+        assert.ok(admission.decision === 'accepted');
+        const { task, task: { taskId } } = admission;
+        const claim = store.claimAction(principal, { kind: 'prompt', taskId }, 'stopped-worker');
+        assert.ok(claim.won);
+        store.recordOutcome(principal, claim.action.actionId, claim.claimToken, 'uncertain');
+        const held = store.recordTaskCheckpoint(principal, taskId, { expectedRevision: 0, checkpoint: JSON.stringify({ history }),
+          problemCode: 'observation-held' });
+        store.reconcileObservedPrompt(principal, { actionId: claim.action.actionId, attempt: 1, outgoingId: outgoing.id }, {
+          expectedRevision: held.checkpointRevision, problemCode: null, checkpoint: JSON.stringify({ history, outgoingId: outgoing.id,
+            turn: outgoing.turn, observation: { targetId: workspace.targetId, documentEpoch: 1000, following } }),
+        });
+        const signal = new globalThis.AbortController().signal;
+        const context = { store, principal, task, signal };
+        const muse = { async recover() { return bindMainChat({ recheckReadyPage: ready, recheckDraftPage: ready }, workspace, () => true); },
+          async prepare() { return observer.prepare(); }, async disconnect() {} };
+        const noSend = async () => assert.fail('Recovery must not dispatch another Telegram message');
+        await mirrorMessage(context, splitReply, 1, async () => '2', 'conversation');
+        const heldReply = { id: 'held-reply', turn: outgoing.turn, role: 'assistant', text: 'Second reply' } as const;
+        if (scenario === 'held split delivery') {
+          rows.push(message(heldReply.id, heldReply.role, heldReply.turn, heldReply.text));
+          const { id, turn, role } = heldReply;
+          store.recordTaskCheckpoint(principal, taskId, { expectedRevision: store.getTask(principal, taskId).checkpointRevision,
+            problemCode: null, checkpoint: JSON.stringify({ history, outgoingId: outgoing.id, turn: outgoing.turn,
+              observation: { targetId: workspace.targetId, documentEpoch: 1000, following: [...following, { id, turn, role }] } }) });
+          store.saveMessage(principal, { taskId, museMessageId: heldReply.id, position: 2, version: 1,
+            content: heldReply.text, role: 'muse' });
+          const delivery = store.prepareDelivery(principal, { taskId, deliveryId: 'held-delivery',
+            source: { kind: 'message', museMessageId: heldReply.id }, version: 1, part: 0,
+            telegramTextPart: { kind: 'send', text: heldReply.text } });
+          const dispatch = store.claimAction(principal, { kind: 'delivery', deliveryId: delivery.deliveryId }, 'stopped-worker');
+          assert.ok(dispatch.won);
+          store.recordOutcome(principal, dispatch.action.actionId, dispatch.claimToken, 'uncertain');
+          store.holdGeneralObservation(principal, taskId, 'observation-held');
+          assert.equal(await releaseHeldDeliverySlot(context, muse, signal), true);
+          assert.equal(store.isHeldDeliverySlotReleased(principal, taskId), true);
+        } else {
+          for (let recovery = 0; recovery < 2; recovery++) {
+            let unchanged: (() => Promise<boolean>) | undefined;
+            await recoverGeneralTask(context, muse, noSend, (_observe, check) => { unchanged = check; });
+            assert.equal(store.isGeneralSlotReleased(principal, taskId), true);
+            assert.equal(await unchanged?.(), true);
+          }
+        }
+        const next = store.admitGeneral(principal, { conversationId, updateId: 3, messageId: 3, text: 'Next prompt' });
+        assert.ok(next.decision === 'accepted');
+        await assert.rejects(submitPrompt({ ...context, task: next.task }, { ...muse, async prepare() {
+          const chat = await muse.prepare();
+          return { ...chat, async submit(_text, _signal, bodies) {
+            assert.deepEqual(structuredClone(bodies), scenario === 'held split delivery' ? [{ ...outgoing, text }, splitReply, heldReply] : undefined);
+            throw new PromptRejectedBeforeInsert('chat-changed');
+          } };
+        } }), PromptRejectedBeforeInsert);
+        assert.equal(jumped, 1);
+      }
+    } else if (['extra body', 'mismatched title', 'unsupported assistant'].includes(scenario)) {
+      assert.equal(await reread(), undefined);
+      assert.equal(jumped, 0);
+    } else {
+      await assert.rejects(reread, /Native quote parent unverified/u);
+      assert.equal(jumped, scenario === 'stale highlight' ? 0 : 1);
+    }
+    assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
+  });
+}
+
+for (const scenario of ['valid', 'hydrated UUID', 'staggered visibility', 'swapped hidden menu', 'swapped hidden preview',
+  'missing ownership', 'swapped menu', 'own cleanup', 'foreign draft', 'unknown outgoing shape',
+  'foreign', 'wrong preview', 'replaced preview', 'duplicate row menu', 'duplicate Reply', 'document changed'] as const) {
+  test(`native Muse quote guards the exact row, preview and composer: ${scenario}`, async () => {
+    const text = 'same source\nline';
+    const liveSplit = scenario === 'valid' || scenario === 'hydrated UUID';
+    const parent: MessageIdentity = { id: 'parent', turn: 'turn-parent', role: liveSplit ? 'user' : 'assistant' };
+    const other: MessageIdentity = { id: 'other', turn: liveSplit ? parent.turn : 'turn-other', role: 'assistant' };
+    const rows = [message(parent.id, parent.role, parent.turn), message(other.id, other.role, other.turn)];
+    const { inspect, effects, quoteDom, buttons, send, editor, state, commitMutation, highlightRows } = composer(true, rows);
+    const menu = new MessageElement('[role="menu"]');
+    menu.id = 'owned-menu';
+    menu.getAttribute = name => name === 'aria-labelledby' ? 'options-0' : null;
+    const reply = new MessageElement('[role="menuitem"]', 'Reply');
+    menu.childNodes = [reply];
+    const root = new MessageElement('[data-hatch-composer-root]');
+    quoteDom.set(root.selector, [root]);
+    let opened = 0;
+    let selected = 0;
+    let dismissed = 0;
+    const staggered = scenario === 'staggered visibility';
+    const throughAdapter = liveSplit || staggered || scenario.startsWith('swapped hidden') ||
+      ['missing ownership', 'swapped menu', 'own cleanup', 'foreign draft', 'unknown outgoing shape'].includes(scenario);
+    function showQuote(body: string) {
+      const preview = new MessageElement('div', body);
+      const dismiss = new MessageElement('button');
+      dismiss.click = () => { dismissed++; quoteDom.delete('[aria-label="Dismiss quote"]'); };
+      preview.childNodes = [dismiss];
+      dismiss.container = preview;
+      preview.container = root;
+      root.childNodes = [preview];
+      quoteDom.set('[aria-label="Dismiss quote"]', [dismiss]);
+      if (staggered || scenario === 'swapped hidden preview') {
+        dismiss.visible = preview.visible = false;
+        // Visibility transitions do not mutate the DOM.
+        setTimeout(() => { dismiss.visible = true; }, 35);
+        setTimeout(() => {
+          if (scenario === 'swapped hidden preview') {
+            const replacement = new MessageElement('button');
+            replacement.container = preview;
+            preview.childNodes = [replacement];
+            quoteDom.set('[aria-label="Dismiss quote"]', [replacement]);
+            commitMutation();
+          }
+          preview.visible = true;
+        }, 70);
+      }
+      commitMutation();
+    }
+    reply.click = () => {
+      selected++;
+      const fade = () => { quoteDom.delete(menu.selector); quoteDom.delete(reply.selector); commitMutation(); };
+      const show = () => showQuote(scenario === 'wrong preview' ? 'Replying to\nwrong same source line' : 'Replying to\nsame source   line');
+      if (throughAdapter) {
+        setTimeout(show, 10);
+        setTimeout(fade, 65);
+      } else {
+        fade();
+        show();
+      }
+    };
+    for (const [index, row] of rows.entries()) {
+      const body = new MessageElement('[data-hatch-plain-text]', text);
+      const button = new class extends MessageElement {
+        dispatchEvent(event: Event) {
+          assert.equal(index, 0, 'Do not select the sibling with identical text');
+          assert.equal(event.type, 'pointerdown');
+          assert.ok('init' in event);
+          assert.deepEqual(JSON.parse(JSON.stringify(event.init)), {
+            bubbles: true, cancelable: true, pointerType: 'mouse', button: 0, buttons: 1, isPrimary: true,
+          });
+          opened++;
+          quoteDom.set(menu.selector, [menu]);
+          quoteDom.set(reply.selector, scenario === 'duplicate Reply' ? [reply, new MessageElement(reply.selector, 'Reply')] : [reply]);
+          if (staggered || scenario === 'swapped hidden menu') {
+            menu.visible = reply.visible = false;
+            setTimeout(() => {
+              if (scenario === 'swapped hidden menu') {
+                const replacement = new MessageElement(menu.selector);
+                replacement.id = menu.id;
+                replacement.getAttribute = menu.getAttribute;
+                replacement.childNodes = [reply];
+                quoteDom.set(menu.selector, [replacement]);
+                commitMutation();
+              }
+              menu.visible = true;
+            }, 35);
+            setTimeout(() => { reply.visible = true; }, 70);
+          }
+          commitMutation();
+        }
+      }('button[aria-label="More options"]');
+      button.additionalSelectors = ['button[aria-label="More options"][aria-haspopup="menu"]'];
+      button.id = `options-${index}`;
+      button.getAttribute = name => {
+        if (name === 'aria-expanded') return quoteDom.has(menu.selector) ? 'true' : 'false';
+        return name === 'aria-controls' && scenario !== 'missing ownership' ? menu.id : null;
+      };
+      row.childNodes = [body, button];
+      if (!index && scenario === 'duplicate row menu') row.childNodes.push(button);
+    }
+    // Model the verified chrome inside the outer composer; the quote is its own sibling branch.
+    root.contains = element => Object.is(element, send.root) || MessageElement.prototype.contains.call(root, element);
+    const closest = editor.closest.bind(editor);
+    Object.defineProperty(editor, 'closest', { value: (selector: string) => selector === root.selector ? root : closest(selector) });
+    const operation = { baseline: { busy: false, documentEpoch: 1000, messages: [parent, other] }, text: 'Follow up', replyParent: parent };
+    if (throughAdapter) {
+      type Handle = Awaited<ReturnType<ChatPage['evaluateHandle']>>;
+      const handles = new Map<unknown, ReturnType<typeof inspectMainChat>>();
+      let advanceOutgoing: (() => void) | undefined;
+      const page: ChatPage = {
+        async evaluate(probe: unknown, operation?: unknown, handle?: unknown) {
+          if (advanceOutgoing && typeof operation === 'number') { advanceOutgoing(); return; }
+          if (scenario === 'unknown outgoing shape' && typeof operation === 'number') return;
+          assert.equal(probe, inspectMainChat);
+          assert.ok(operation && typeof operation === 'object' && 'kind' in operation && typeof operation.kind === 'string');
+          if (operation.kind === 'quote-select' && scenario === 'swapped menu') {
+            const replacement = new MessageElement(menu.selector);
+            replacement.id = menu.id;
+            replacement.getAttribute = menu.getAttribute;
+            replacement.childNodes = [reply];
+            quoteDom.set(menu.selector, [replacement]);
+          }
+          return inspect({ ...operation, kind: operation.kind }, handles.get(handle));
+        },
+        async evaluateHandle(probe, operation, prior?: Handle) {
+          assert.equal(probe, inspectMainChat);
+          if (operation.kind === 'insert' && scenario === 'own cleanup') rows.push(message('unexpected', 'assistant', 'changed'));
+          if (operation.kind === 'insert' && scenario === 'foreign draft') {
+            showQuote('Replying to\nsame source line');
+            editor.draft = 'Owner draft';
+          }
+          const result = inspect(operation, handles.get(prior));
+          if (operation.kind === 'insert' && editor.value) buttons.push(send);
+          const handle: Handle = { async evaluate(read) { return read(result); }, async dispose() { handles.delete(handle); } };
+          handles.set(handle, result);
+          return handle;
+        },
+      };
+      const workspace = { page, profileId: 'profile', targetId: 'target' };
+      const ready = async () => ({ status: 'ready' as const, page: workspace });
+      const guards: string[] = [];
+      const chat = await bindMainChat({ async recheckReadyPage(_page, phase) { guards.push(phase ?? 'read'); return ready(); },
+        async recheckDraftPage() { guards.push('send'); return ready(); } }, workspace, () => true).prepare();
+      const submit = () => chat.submit(operation.text, { aborted: false }, undefined, undefined, undefined, undefined, parent);
+      const success = staggered || liveSplit || scenario === 'unknown outgoing shape';
+      if (liveSplit) {
+        using store = openBridgeStore(':memory:', trustedAccess());
+        const principal = owner('bot-a', { kind: 'main' });
+        const conversationId = 'general';
+        store.saveRoute(principal, { conversationId, profileId: 'profile-a', title: 'General' });
+        const original = store.admitGeneral(principal, { conversationId, updateId: 1, messageId: 1, text });
+        assert.ok(original.decision === 'accepted');
+        const { taskId } = original.task;
+        const claim = store.claimAction(principal, { kind: 'prompt', taskId }, 'prior-worker');
+        assert.ok(claim.won);
+        store.confirmPrompt(principal, { actionId: claim.action.actionId, claimToken: claim.claimToken, outgoingId: parent.id }, {
+          expectedRevision: 0, problemCode: null, checkpoint: JSON.stringify({ history: [], outgoingId: parent.id, turn: parent.turn }),
+        });
+        store.saveMessage(principal, { taskId, museMessageId: other.id, position: 1, version: 1, content: text, role: 'muse' });
+        store.finishTask(principal, taskId, 'completed');
+        const next = store.admitGeneral(principal, { conversationId, updateId: 2, messageId: 2, text: operation.text });
+        assert.ok(next.decision === 'accepted');
+        const { row, jump } = nativeQuotedRow(operation.text, 'same source line');
+        const pendingRow = nativeQuotedRow('', 'same source line').row;
+        const outgoing: MessageIdentity = { id: quotedUuid, role: 'user', turn: quotedUuid };
+        for (const quoted of [row, pendingRow]) {
+          quoted.dataset.messageId = outgoing.id;
+          quoted.dataset.messageTurnId = outgoing.turn;
+        }
+        rows[0].additionalSelectors.push('div[data-message-id]');
+        let jumped = 0;
+        jump.click = () => { jumped++; setTimeout(() => highlightRows(rows[0]), 20); };
+        const click = send.click.bind(send);
+        send.click = () => {
+          click();
+          editor.draft = '';
+          quoteDom.delete('[aria-label="Dismiss quote"]');
+          if (scenario === 'hydrated UUID') rows.push(pendingRow);
+          else rows.push(row);
+        };
+        let waits = 0;
+        advanceOutgoing = () => {
+          waits++;
+          assert.equal(jumped, 0, 'Do not jump before Muse shows a following assistant');
+          if (rows.at(-1) === pendingRow) rows[rows.length - 1] = row;
+          else if (rows.at(-1) === row) rows.push(splitReplyRow());
+          else assert.fail('Unexpected wait after Muse shows the split reply');
+        };
+        const context = { store, principal, task: next.task, signal: { aborted: false }, replyToMessageId: 1 };
+        const accepted = await submitPrompt(context, { async prepare() { return chat; }, async disconnect() {} });
+        assert.ok(accepted);
+        assert.deepEqual(structuredClone(accepted.outgoing), { ...outgoing, text: operation.text, replyTo: parent });
+        assert.equal(waits, scenario === 'hydrated UUID' ? 2 : 1);
+        assert.equal(jumped, 1);
+        assert.deepEqual(guards.slice(0, 5), ['read', 'insert', 'insert', 'insert', 'send']);
+        const sent: string[] = [];
+        await mirrorReplies(context, { ...accepted, live: true }, async (_, reply, action) => {
+          assert.equal(action, undefined);
+          sent.push(reply);
+          return '3';
+        });
+        assert.deepEqual(sent, [splitReply.text]);
+        assert.equal(store.isGeneralSlotReleased(principal, next.task.taskId), true);
+        assert.equal(jumped, 1);
+      } else if (success) {
+        await submit();
+        assert.deepEqual(guards, ['read', 'insert', 'insert', 'insert', 'send']);
+      } else await assert.rejects(submit, PromptRejectedBeforeInsert);
+      assert.equal(opened, 1);
+      assert.equal(selected, scenario === 'missing ownership' || scenario === 'swapped menu' || scenario === 'swapped hidden menu' ? 0 : 1);
+      assert.equal(handles.size, 0);
+      assert.deepEqual(effects, success ? { writes: 1, inputs: 1, clicks: 1 } : { writes: 0, inputs: 0, clicks: 0 });
+      assert.equal(dismissed, scenario === 'own cleanup' ? 1 : 0);
+      if (scenario === 'foreign draft') assert.equal(editor.value, 'Owner draft');
+      if (scenario === 'unknown outgoing shape') {
+        editor.draft = '';
+        quoteDom.delete('[aria-label="Dismiss quote"]');
+        rows.push(message('quoted', 'user', 'new-turn', 'Replying to\nsame source\nFollow up'));
+        await assert.rejects(chat.read([parent, other]), /Main chat unavailable/u);
+        assert.equal(dismissed, 0);
+      }
+      return;
+    }
+    if (scenario === 'foreign') {
+      showQuote('Replying to\nsame source line');
+      assert.equal(inspect({ kind: 'read' }), undefined);
+      assert.equal(inspect({ ...operation, replyParent: undefined, kind: 'insert' }), 'quote-unverified');
+    }
+    const selection = inspect({ ...operation, kind: 'quote-menu' });
+    if (scenario === 'foreign' || scenario === 'duplicate row menu') assert.equal(selection, 'quote-unverified');
+    else {
+      assert.equal(opened, 1);
+      const status = inspect({ ...operation, kind: 'quote-select' }, selection);
+      if (scenario === 'duplicate Reply') assert.equal(status, 'quote-unverified');
+      else {
+        assert.equal(status, 'quote-selected');
+        assert.equal(selected, 1);
+        const draft = inspect({ ...operation, kind: 'insert' }, selection);
+        if (scenario === 'wrong preview') assert.equal(draft, 'quote-unverified');
+        else {
+          assert.equal(effects.writes, 1);
+          buttons.push(send);
+          if (scenario === 'replaced preview') showQuote('Replying to\nsame source line');
+          if (scenario === 'document changed') state.timeOrigin++;
+          assert.equal(inspect({ ...operation, kind: 'send' }, draft), scenario === 'document changed' ? 'chat-changed' : 'quote-unverified');
+        }
+      }
+    }
+    assert.equal(effects.clicks, 0);
+  });
+}
+
+test('composer Stop proves active text while Stop task alone neither types nor permits input', () => {
+  const { inspect, buttons, Control, state, editor, effects } = composer(true);
+  const stop = new Control('Stop');
+  const closest = stop.closest.bind(stop);
+  Object.defineProperty(stop, 'closest', { value: (selector: string) => selector.includes('[data-message-id]') ? null :
+    selector.includes('[data-hatch-composer-root]') ? { contains: (control: unknown) => control === editor } : closest(selector) });
+  const baseline = { busy: false, messages: [], documentEpoch: 1000 };
+  const insert = () => inspect({ kind: 'insert', text: 'No effect', baseline });
+  buttons.push(stop);
+  assert.equal(inspect({ kind: 'read' }).activity, 'responding');
+  assert.equal(insert(), 'busy');
+  state.busy = true;
+  assert.equal(inspect({ kind: 'read' }).activity, 'responding');
+  buttons.pop();
+  assert.equal(inspect({ kind: 'read' }).activity, undefined);
+  assert.equal(inspect({ kind: 'read', checkReady: true }), undefined);
+  assert.equal(insert(), 'busy');
+  assert.equal(effects.writes, 0);
+});
+
+test('observed timeline and committed split-turn progress permit only a verified background insert and Send', async () => {
+  const taskSelector = '[aria-label="Stop task"], [data-pel-click="status_activity_stop_click"]';
+  const foregroundSelector = '[aria-label="Stop"], [data-hatch-composer-action="stop"], [data-pel-click="chat_stop_response"], [data-hatch-markdown-streaming="true"]';
+  const panelSelector = 'div[data-slot="collapsible-content"][data-state="open"]';
+  const timelineSelector = '[data-pel-impression="timeline_impression"]';
+  for (const issue of ['verified', 'passive marker', 'passive hidden panel', 'passive without layout', 'passive wrong wrapper',
+    'no background baseline', 'foreground action', 'streaming', 'duplicate Stop task', 'closed panel',
+    'Stop task in composer', 'hidden Stop task', 'uncommitted body', 'missing dictation', 'disabled attachment', 'early Send',
+    'foreign quote', 'foreground before Send', 'document changed', 'turn relabeled', 'draft changed', 'ambiguous Send',
+    'disabled Send', 'missing Send', 'foreign Send', 'replacement Stop task', 'progress edited']) {
+    const prompt = message('prompt-a', 'user', 'request-a', 'Task A');
+    const progress = splitReplyRow();
+    const commit = progress.childNodes[0];
+    commit.additionalSelectors.push('[data-hatch-markdown-streaming="false"]');
+    const rows = [prompt, progress];
+    const { inspect, buttons, send, editor, backgroundDom, state, effects, quoteDom } = composer(true, rows);
+    const composerRoot = editor.closest('[data-hatch-composer-root="true"]');
+    const taskStop = new MessageElement('button[aria-label="Stop task"][data-pel-click="status_activity_stop_click"]');
+    const panel = new MessageElement(panelSelector);
+    const timeline = new MessageElement(timelineSelector);
+    panel.container = timeline;
+    timeline.closest = selector => timeline.matches(selector) ? timeline : null;
+    taskStop.closest = selector => selector === panelSelector ? panel : null;
+    if (issue.startsWith('passive')) {
+      const wrapper = new MessageElement(issue === 'passive wrong wrapper' ? 'span' : 'div');
+      const span = new MessageElement('span');
+      wrapper.computedStyle.opacity = '0';
+      for (const [parent, child] of [[panel, wrapper], [wrapper, span], [span, taskStop]]) {
+        parent.childNodes.push(child);
+        child.container = parent;
+      }
+      if (issue === 'passive hidden panel') panel.visible = false;
+      if (issue === 'passive without layout') taskStop.getClientRects = () => [];
+      assert.equal(taskStop.checkVisibility({ opacityProperty: true }), false);
+    }
+    const [, attachment, dictation] = buttons;
+    backgroundDom.set(taskSelector, [taskStop]);
+    backgroundDom.set('[data-hatch-composer-root]', composerRoot ? [composerRoot] : []);
+    backgroundDom.set('[data-pel-click="chat_tap_attachment"]', [attachment]);
+    backgroundDom.set('[data-pel-click="chat_tap_dictation"]', [dictation]);
+    backgroundDom.set(foregroundSelector, [new MessageElement('button[aria-label="Stop"][data-pel-click="chat_stop_response"][data-hatch-composer-action="stop"]')]);
+    assert.equal(inspect({ kind: 'read' }).busy, true);
+    backgroundDom.delete(foregroundSelector);
+    if (issue.startsWith('passive') && issue !== 'passive marker') {
+      assert.equal(inspect({ kind: 'preflight' }), 'busy', issue);
+      assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
+      continue;
+    }
+    assert.equal(inspect({ kind: 'preflight' }), 'ready');
+    assert.equal(inspect({ kind: 'preflight', requireIdle: true }), 'busy');
+    const read = () => inspect({ kind: 'read', checkReady: true, captureDocument: true });
+    const baseline = read();
+    assert.equal(baseline.activity, 'background');
+    assert.deepEqual(JSON.parse(JSON.stringify(baseline.backgroundProgress)), splitReply);
+    assert.deepEqual(JSON.stringify(read()), JSON.stringify(baseline));
+    assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
+
+    const revealSend = () => {
+      buttons.splice(1, 2, send); // The empty controls disappear when Send appears.
+      backgroundDom.set('[aria-label="Send"]', [send]);
+    };
+    if (issue === 'verified' || issue === 'passive marker') {
+      let inserted: ReturnType<typeof inspect>;
+      const guards: string[] = [];
+      const page: ChatPage = {
+        async evaluate(probe: unknown, operation?: unknown, handle?: unknown) {
+          assert.equal(probe, inspectMainChat);
+          assert.ok(operation && typeof operation === 'object' && 'kind' in operation && typeof operation.kind === 'string');
+          return inspect({ ...operation, kind: operation.kind }, handle ? inserted : undefined);
+        },
+        async evaluateHandle(probe, operation) {
+          assert.equal(probe, inspectMainChat);
+          inserted = inspect(operation);
+          assert.equal(editor.value, 'Task B');
+          revealSend();
+          return { async evaluate(read) { return read(inserted); }, async dispose() {} };
+        },
+      };
+      const workspace = { page, profileId: 'profile', targetId: 'main' };
+      const adapter = bindMainChat({
+        async recheckReadyPage(_page, phase) { guards.push(phase ?? ''); return { status: 'ready', page: workspace }; },
+        async recheckDraftPage() { guards.push('send'); return { status: 'ready', page: workspace }; },
+      }, workspace, () => true);
+      const chat = await adapter.prepare();
+      await chat.submit('Task B', new AbortController().signal);
+      assert.deepEqual(guards, ['read', 'insert', 'send']);
+      assert.deepEqual(effects, { writes: 1, inputs: 1, clicks: 1 });
+      editor.draft = '';
+      buttons.pop();
+      backgroundDom.delete('[aria-label="Send"]');
+      backgroundDom.delete(taskSelector);
+      const request = { id: 'prompt-b', role: 'user', turn: 'request-b' } as const;
+      const freshRow = { id: 'fresh', role: 'assistant', turn: 'fresh-turn' } as const;
+      const lateRow = { id: 'late-a', role: 'assistant', turn: freshRow.turn } as const;
+      rows.push(message(request.id, request.role, request.turn, 'Task B'));
+      for (const [identity, body] of [[freshRow, 'Fresh assistant text'], [lateRow, 'A final']] as const) {
+        const row = message(identity.id, identity.role, identity.turn);
+        row.dataset.messageGroupId = freshRow.turn;
+        row.dataset.rootMessageExecutionId = identity.id === lateRow.id ? 'unrelated-final-execution' : 'execution-b';
+        row.additionalSelectors.push('[data-message-item]');
+        row.childNodes.push(new MessageElement('[data-hatch-markdown-streaming]', body));
+        rows.push(row);
+      }
+      const { messages: history } = chat.baseline;
+      const first = await chat.read(history, request);
+      assert.deepEqual(JSON.parse(JSON.stringify(first.messages.slice(-2))), [freshRow, lateRow]);
+      const following = [freshRow, lateRow];
+      const exclusions = { ids: [splitReply.id], turns: [splitReply.turn], allowReusedAssistantTurns: true as const };
+      const repeated = await chat.read(history, request, following, exclusions);
+      assert.deepEqual(JSON.parse(JSON.stringify(repeated.messages.slice(-2))),
+        [{ ...freshRow, text: 'Fresh assistant text' }, { ...lateRow, text: 'A final' }]);
+      Object.defineProperty(rows.at(-1)?.childNodes[0] ?? assert.fail('missing assistant body'), 'innerText', { value: 'A final edited' });
+      const edited = await chat.read(history, request, following, exclusions);
+      assert.deepEqual(JSON.parse(JSON.stringify(edited.messages.at(-1))), { ...lateRow, text: 'A final edited' });
+      continue;
+    }
+    if (issue === 'foreground action') backgroundDom.set(foregroundSelector, [new MessageElement('[data-hatch-composer-action="stop"]')]);
+    if (issue === 'streaming') backgroundDom.set(foregroundSelector, [new MessageElement('[data-hatch-markdown-streaming="true"]')]);
+    if (issue === 'duplicate Stop task') backgroundDom.set(taskSelector, [taskStop, new MessageElement(taskStop.selector)]);
+    if (issue === 'closed panel') taskStop.closest = () => null;
+    if (issue === 'Stop task in composer') taskStop.closest = selector => selector === panelSelector ? panel : timeline;
+    if (issue === 'hidden Stop task') taskStop.visible = false;
+    if (issue === 'uncommitted body') commit.additionalSelectors.length = 0;
+    if (issue === 'missing dictation') backgroundDom.delete('[data-pel-click="chat_tap_dictation"]');
+    if (issue === 'disabled attachment') Object.defineProperty(attachment, 'closest', { value: () => attachment });
+    if (issue === 'early Send') buttons.push(send);
+    if (issue === 'foreign quote') quoteDom.set('[aria-label="Dismiss quote"]', [new MessageElement('button')]);
+    const operation = { text: 'Task B', baseline: issue === 'no background baseline' ? { ...baseline, backgroundProgress: undefined } : baseline };
+    const draft = inspect({ ...operation, kind: 'insert' });
+    if (['no background baseline', 'foreground action', 'streaming', 'duplicate Stop task', 'closed panel', 'Stop task in composer',
+      'hidden Stop task', 'uncommitted body', 'missing dictation', 'disabled attachment', 'early Send', 'foreign quote'].includes(issue)) {
+      assert.equal(typeof draft, 'string', issue);
+      assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 }, issue);
+      continue;
+    }
+    assert.equal(editor.value, 'Task B');
+    revealSend();
+    if (issue === 'foreground before Send') backgroundDom.set(foregroundSelector, [commit]);
+    if (issue === 'document changed') state.timeOrigin++;
+    if (issue === 'turn relabeled') progress.dataset.messageTurnId = 'relabel';
+    if (issue === 'draft changed') editor.draft = 'foreign draft';
+    if (issue === 'ambiguous Send') backgroundDom.set('[aria-label="Send"]', [send, new MessageElement('button')]);
+    if (issue === 'disabled Send') send.enabled = false;
+    if (issue === 'missing Send') {
+      buttons.pop();
+      backgroundDom.delete('[aria-label="Send"]');
+    }
+    if (issue === 'foreign Send') send.root = null;
+    if (issue === 'progress edited') Object.defineProperty(commit, 'innerText', { value: 'Updated progress' });
+    if (issue === 'replacement Stop task') {
+      const replacement = new MessageElement(taskStop.selector);
+      replacement.closest = taskStop.closest;
+      backgroundDom.set(taskSelector, [replacement]);
+    }
+    assert.notEqual(inspect({ ...operation, kind: 'send' }, draft), 'ready', issue);
+    assert.deepEqual(effects, { writes: 1, inputs: 1, clicks: 0 }, issue);
+  }
+});
 
 test('page probe rejects side chats, foreign drafts and disabled or duplicated editors', () => {
   const { execute, editor, editors, location } = composer();
@@ -249,9 +1082,9 @@ for (const mode of ['ready', 'proxy-ready', 'proxy-busy', 'draft-at-close', 'ui-
     const page: ChatPage = {
       async evaluate(probe: unknown, operation?: unknown) {
         assert.equal(probe, inspectMainChat);
-        assert.deepEqual(operation, { kind: 'preflight' });
+        assert.deepEqual(operation, calls.includes('ui') ? { kind: 'preflight', requireIdle: true } : { kind: 'preflight' });
         calls.push('ui');
-        return mode === 'ui-failed' ? 'send-missing' : inspect({ kind: 'preflight' });
+        return mode === 'ui-failed' ? 'send-missing' : inspect({ kind: 'preflight', ...(calls.filter(call => call === 'ui').length > 1 && { requireIdle: true }) });
       },
       async evaluateHandle() { assert.fail('check-only must not insert a prompt'); },
     };
