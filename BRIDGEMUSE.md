@@ -75,6 +75,19 @@ Dalam chat yang sama, Muse memahami bahwa “ide kedua” merujuk pada bisnis ma
 
 **Kebutuhan pendukung:** Bot privat khusus Owner dan profil `01` yang sudah login ke Muse.
 
+**Operasi di VPS** (instalasi uji yang sudah dikonfigurasi)
+
+```sh
+cd /home/admin/Workspace/Projects/bridgemuse
+export PATH="$PWD/.tools/node24/bin:$PATH"
+BRIDGEMUSE_PREFLIGHT=1 npm start
+```
+
+- Tunggu `UI ready` dan `ready to poll`, lalu gunakan chat privat bot. Perintah ini langsung menerima pesan, bukan sekadar pemeriksaan. Jangan jalankan dua salinan atau `open-profile` bersamaan.
+- Untuk berhenti, tekan `Ctrl+C` sekali dan tunggu proses selesai. Untuk restart, jalankan perintah yang sama. Biarkan tab Muse terbuka; jangan logout atau mengirim ulang tugas lama.
+- Jika diminta login, lakukan sendiri di profil `01`, bukan lewat Telegram. Bila pemulihan belum selesai, jangan kirim pesan baru. Jika proses sudah berhenti, mulai lagi setelah sesi siap.
+- Kalau pengiriman tidak pasti, cek percakapan asal dan bukti pengiriman sebelum mencoba lagi. Bila masih tertahan, beri tahu Devo tahap terakhir tanpa kredensial. Jangan hapus database, draf atau lock.
+
 </details>
 
 <a id="ft02"></a>
