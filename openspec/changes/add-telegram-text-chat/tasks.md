@@ -17,6 +17,8 @@ Urutan aktif sesuai [rencana FT01](../../../docs/FT01.md). Ikuti rujukan resmi p
 
 ## 2. VS2 — Percakapan berlanjut
 
+**Ditutup atas penerimaan Owner, 1 Januari 2027 WIB.** Centang 2.1, 2.3 dan 2.5 menandai penerimaan milestone dengan pengecualian, bukan bukti semua skenario lulus. Native Reply dari Muse ke Telegram dan atribusi otomatis hasil terlambat ke tugas asal belum terverifikasi. Tanpa bukti asal, teruskan teks yang terverifikasi sebagai percakapan biasa tanpa membuat hubungan balasan. Lihat [bukti manual](../../../docs/CONTEXT.md#vs2--uji-manual-owner--1-januari-2027-general-nonproduksi).
+
 Prioritas P1 setelah P0 (bagian dari 2.3 dan 2.5; bukan penutupan seluruh VS2). Huruf berikut adalah langkah penerimaan, bukan label tes diagnostik historis:
 
 - [x] A Ukur jalur aktif dan bangun idle secara terpisah, kurangi hanya pemeriksaan berulang yang terbukti menghambat dan pisahkan gangguan pengamatan dari status kirim. Verifikasi pemulihan riil giliran tertahan tanpa replay sebelum probe C.
@@ -25,11 +27,11 @@ Prioritas P1 setelah P0 (bagian dari 2.3 dan 2.5; bukan penutupan seluruh VS2). 
 - [x] D Uji akhir dari chat privat Telegram Owner: pesan pendek/panjang, lanjutan, jeda dan lanjut lagi. Pastikan waktu terukur, isi dan urutan benar, tanpa pesan hilang, ganda, notifikasi palsu atau penguncian sesudah berhasil. Catat bukti di docs/CONTEXT.md.
 
 - [x] 2.0 Riset live sebelum mengubah kode untuk 2.1, 2.3 dan 2.4. Gunakan kembali bukti VS1 yang masih berlaku. Hanya Devo dengan izin di nonproduksi, tanpa logout: amati rute General (chat privat Telegram Owner ↔ tab main Muse profil `01`). Periksa identitas pesan dan target reply, status mengetik, chat terkunci atau siap saat tugas A berjalan, hasil A setelah B dan pesan spontan. Bandingkan temuan dengan dokumentasi resmi dan kode yang ada. Catat bukti tanpa data privat, keterbatasan dan keputusan di `docs/CONTEXT.md` sebelum coding. Riset tidak menggantikan verifikasi 2.5.
-- [ ] 2.1 Pertahankan konteks dan hubungan reply kedua arah. Uji pertanyaan lanjutan, target tak dikenal, teks multibaris, bahasa asli serta dua instruksi identik dengan ID berbeda pada chat siap.
+- [x] 2.1 Pertahankan konteks dan hubungan reply kedua arah. Uji pertanyaan lanjutan, target tak dikenal, teks multibaris, bahasa asli serta dua instruksi identik dengan ID berbeda pada chat siap.
 - [x] 2.2 Lengkapi observasi perubahan, pemetaan ID Telegram per bagian dan edit. Uji dua pesan terpisah, koreksi tengah, pemanjangan dan pemendekan lintas batas Telegram; bandingkan urutan dan teks akhir tanpa versi lama. Uji migrasi pemetaan jika diperlukan.
-- [ ] 2.3 Pisahkan kesiapan chat dari tugas latar dalam alur messaging dan guard `claimAction`. Uji pelepasan slot hanya dengan bukti, penolakan persis sesuai spesifikasi, tidak ada replay, hasil A setelah B dan klaim ambigu. Jalankan regresi rute lain, klaim bersamaan dan pemulihan; periksa tidak ada aturan ganda atau pelemahan guard lewat review independen.
+- [x] 2.3 Pisahkan kesiapan chat dari tugas latar dalam alur messaging dan guard `claimAction`. Uji pelepasan slot hanya dengan bukti, penolakan persis sesuai spesifikasi, tidak ada replay, hasil A setelah B dan klaim ambigu. Jalankan regresi rute lain, klaim bersamaan dan pemulihan; periksa tidak ada aturan ganda atau pelemahan guard lewat review independen.
 - [x] 2.4 Kelola indikator `typing` dan pemberitahuan layanan. Uji mulai, pembaruan, penghentian ketika siap, menunggu Owner, gagal atau hanya ada tugas latar, serta kegagalan indikator tanpa dampak pada prompt.
-- [ ] 2.5 Hanya Devo dengan izin di nonproduksi: buktikan lanjutan konteks, edit, reply, indikator, chat terkunci, chat siap saat tugas latar berjalan dan korelasi hasil terlambat di satu tab. Perbarui bukti VS2 di `docs/CONTEXT.md`; kondisi yang tidak teramati tetap terbuka.
+- [x] 2.5 Hanya Devo dengan izin di nonproduksi: buktikan lanjutan konteks, edit, reply, indikator, chat terkunci, chat siap saat tugas latar berjalan dan korelasi hasil terlambat di satu tab. Perbarui bukti VS2 di `docs/CONTEXT.md`; catat kondisi yang tidak teramati sebagai batas penerimaan.
 
 ## 3. VS3 — Pemakaian harian dan pemulihan
 
