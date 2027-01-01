@@ -10,6 +10,7 @@ import { runInNewContext } from 'node:vm';
 import { AbortController } from 'abort-controller';
 import { GrammyError, HttpError } from 'grammy';
 import { runApp } from '../src/app.ts';
+import { mirrorMessage } from '../src/features/messaging/replies.ts';
 import { BrowserSession } from '../src/browser/browser-session.ts';
 import { lockLinuxController } from '../src/browser/linux-controller-lock.ts';
 import { LocalBrowserControl, type ManagedBrowser } from '../src/browser/local-browser-control.ts';
@@ -313,6 +314,110 @@ for (const mode of ['background only', 'mapped reply', 'lost late receipt', 'saf
     assert.deepEqual(edits, idleEdit ? [{ messageId: lateReceipt, text: editedLate.text }] : []);
     if (idleEdit || noAnswer || mode === 'safe late 429') assert.equal(secondReleasedAfterLate, mode !== 'idle late edit');
   });
+
+for (const mode of ['released', 'persisted hold', 'ambiguous receipt', 'edited progress', 'unreadable', 'unstable', 'wrong epoch', 'wrong target',
+  'wrong turn', 'extra row', 'changed prompt', 'explicit origin', 'changed identity'] as const) {
+  test(`app restores a neutral background append on restart: ${mode}`, { timeout: 6000 }, async () => {
+    using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-progress-'));
+    const path = join(directory.path, 'bridge.sqlite');
+    const config = parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile');
+    const input = readGeneralText(synthetic.botId, incoming(1));
+    assert.ok(input);
+    const { principal } = input;
+    const conversationId = 'general';
+    const targetId = 'main';
+    const documentEpoch = 1000;
+    const history = Array.from({ length: 45 }, (_, index) => ({ id: `old-${index}`, turn: `old-turn-${index}`, role: 'assistant' as const }));
+    const request = { id: 'request', turn: 'request-turn', role: 'user' } as const;
+    const progress = { id: 'progress', turn: 'work-turn', role: 'assistant' } as const;
+    const final = { ...progress, id: 'final' };
+    const progressBody = { ...progress, text: 'Almost done' };
+    const finalBody = { ...final, text: 'Summary\n' + 'Visible references and findings. '.repeat(84) };
+    const held = mode !== 'released';
+    const succeeds = !held || mode === 'persisted hold';
+    const ambiguous = mode === 'ambiguous receipt';
+    let taskId: string;
+    {
+      using store = openBridgeStore(path, config.access);
+      store.saveRoute(principal, { conversationId, profileId: config.binding.profileId, title: 'General' });
+      const owner = store.admitGeneral(principal, { conversationId, updateId: 1, messageId: 11, text: 'Initial input' });
+      assert.ok(owner.decision === 'accepted');
+      store.finishTask(principal, owner.task.taskId, 'cancelled');
+      const admission = store.admitGeneralOperatorProbe(principal, { conversationId, text: input.text });
+      assert.ok(admission.decision === 'accepted');
+      const { task } = admission;
+      taskId = task.taskId;
+      const claim = store.claimAction(principal, { kind: 'prompt', taskId }, 'worker');
+      assert.ok(claim.won);
+      const observation = { targetId, documentEpoch, following: [progress], requiresExplicitOrigin: true };
+      const checkpoint = { history, outgoingId: request.id, turn: request.turn, observation };
+      store.confirmPrompt(principal, { actionId: claim.action.actionId, claimToken: claim.claimToken, outgoingId: request.id },
+        { expectedRevision: 0, checkpoint: JSON.stringify(checkpoint), problemCode: null });
+      const context = { store, principal, task, signal: new AbortController().signal };
+      await mirrorMessage(context, { ...progress, text: 'Working' }, 1, async () => '20', 'conversation');
+      await mirrorMessage(context, progressBody, 1, async () => '20', 'conversation');
+      store.releaseGeneralSlot(principal, taskId, { expectedRevision: 1, targetId, replies: [progressBody], backgroundProgress: progressBody });
+      if (held) {
+        assert.ok(store.resumeReleasedGeneralSlot(principal, taskId));
+        const saved = store.getTask(principal, taskId);
+        store.recordTaskCheckpoint(principal, taskId, { expectedRevision: saved.checkpointRevision, problemCode: null,
+          checkpoint: JSON.stringify({ ...checkpoint, observation: { ...observation, backgroundProgress: progress, following: [progress, final] } }) });
+        store.holdGeneralObservation(principal, taskId, 'reply-provenance-held');
+      }
+    }
+    const sends: string[] = [];
+    for (let boot = 0; boot < (succeeds || ambiguous ? 2 : 1); boot++) {
+      using store = openBridgeStore(path, config.access);
+      const stop = new AbortController();
+      const target = mode === 'wrong target' ? 'other' : targetId;
+      const epoch = mode === 'wrong epoch' ? 2000 : documentEpoch;
+      const chat: MainChat = {
+        targetId: target, baseline: { busy: false, documentEpoch: epoch, messages: [...history, request, progress, final] },
+        async submit() { assert.fail('Prompt replay'); },
+        async read(_history, _request, following) {
+          const row = { ...finalBody, turn: mode === 'wrong turn' ? 'unrelated' : final.turn,
+            id: mode === 'changed identity' ? 'other' : final.id, requestOrigin: mode === 'explicit origin' ? request : undefined };
+          return { busy: false, documentEpoch: epoch, messages: [...history, { ...request, text: mode === 'changed prompt' ? 'Other' : input.text },
+            { ...progressBody, text: mode === 'edited progress' ? 'Changed' : progressBody.text },
+            mode === 'unreadable' || following?.length === 1 ? final : row,
+            ...(mode === 'extra row' ? [{ ...row, id: 'extra' }] : [])] };
+        },
+        async readReady(...args) {
+          const snapshot = await chat.read(...args);
+          if (mode === 'unstable') snapshot.messages[47] = { ...finalBody, text: 'Changed' };
+          return snapshot;
+        },
+        async waitForChange() { assert.fail('Unexpected wait'); },
+      };
+      const exit = await runApp(stop.signal, {
+        readConfig: () => config, openStore: () => store, report() {},
+        workspace: () => ({ async recover() { return { ...chat, async resume() { return chat; } }; },
+          async prepare() { return assert.fail('Unexpected submission'); }, async disconnect() {} }),
+        transport: () => ({
+          async getMe() { return { id: 123, is_bot: true }; },
+          async getUpdates() { stop.abort(); return []; },
+          async sendMessage(_id, text, options) {
+            assert.equal(options?.reply_parameters, undefined);
+            sends.push(text);
+            if (ambiguous && text === finalBody.text) throw new Error('Receipt lost');
+            return { message_id: 21, chat: { id: 456, type: 'private' } };
+          },
+          async editMessageText() { return assert.fail('Unexpected edit'); },
+        }),
+      });
+      assert.equal(exit, 0);
+      using reopened = openBridgeStore(path, config.access);
+      assert.equal(reopened.isGeneralSlotReleased(principal, taskId), succeeds);
+      assert.equal(reopened.getTask(principal, taskId).problemCode, succeeds ? null : 'reply-provenance-held');
+      assert.deepEqual(sends.filter(text => !text.startsWith('BridgeMuse:')), succeeds || ambiguous ? [finalBody.text] : []);
+      const actions = reopened.listTaskActions(principal, taskId);
+      assert.equal(actions.length, succeeds || ambiguous ? 4 : 3);
+      if (ambiguous) assert.equal(actions.at(-1)?.status, 'uncertain');
+      const recorded = reopened.listMessages(principal, taskId).find(row => row.museMessageId === final.id);
+      assert.equal(recorded?.role, succeeds || ambiguous ? 'conversation' : undefined);
+    }
+  });
+}
 
 for (const [outcome, released, legacy = false] of [['failed', false], ['confirmed', false], ['uncertain', false],
   ['failed', true], ['confirmed', true], ['uncertain', true], ['failed', true, true]] as const) test(

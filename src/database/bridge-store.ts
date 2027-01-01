@@ -248,16 +248,35 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
       });
     }
 
+    /** Confirm the saved progress, including the exact text left by Telegram edits, before accepting a neutral append. */
+    function verifyBackgroundReceipt(principal: TelegramPrincipal, taskId: string, progress: MessageBody) {
+      const task = tasks.getTask(principal, taskId);
+      if (tasks.latestGeneralTurn(principal, task.conversationId)?.taskId !== taskId ||
+          files.listFiles(principal, taskId).length ||
+          readLateGeneralReplies(principal, taskId).length) conflict();
+      const replies = messages.listMessages(principal, taskId).filter(row => row.role !== 'requester');
+      const latest = replies.at(-1);
+      if (!latest || latest.content !== progress.text || replies.some(row => row.museMessageId !== progress.id ||
+          row.position !== 1 || row.role !== 'conversation')) conflict();
+      const parts = deliveries.listDeliveries(principal, taskId);
+      const claims = actions.listTaskActions(principal, taskId);
+      if (claims.length !== parts.length + 1 || claims.filter(action => action.kind === 'prompt').length !== 1 ||
+          claims.some(action => action.status !== 'confirmed' || (action.kind !== 'prompt' && action.kind !== 'delivery')) ||
+          parts.some(part => part.source.kind !== 'conversation-message')) conflict();
+      verifyConfirmedText(parts, new Map([[progress.id, latest]]), new Map(claims.map(action => [action.deliveryId, action.evidence])));
+    }
+
     /** Caller has stopped the original observer or is that observer, and verified stable ready UI on this target. */
     function releaseGeneralSlot(principal: Principal, taskId: string, proof: {
       expectedRevision: number; targetId: string; replies: readonly Pick<MessageBody, 'id' | 'text' | 'requestOrigin'>[]; keepDeliveryHeld?: true;
-      previousTargetId?: string; backgroundReady?: true; backgroundProgress?: MessageBody;
+      previousTargetId?: string; backgroundReady?: true; backgroundProgress?: MessageBody; verifiedBackgroundAppend?: true;
     }): void {
       transaction(database, () => {
         const task = tasks.getTask(principal, taskId);
         expectGeneralText(principal, task);
         const problemAllowed = proof.keepDeliveryHeld ? task.problemCode === 'observation-held' || tasks.isHeldDeliverySlotReleased(principal, taskId) :
-          task.problemCode === null || task.problemCode === 'observation-held';
+          task.problemCode === null || task.problemCode === 'observation-held' ||
+          (proof.verifiedBackgroundAppend && task.problemCode === REPLY_PROVENANCE_HELD);
         if (task.status !== 'running' || !problemAllowed || task.checkpointRevision !== proof.expectedRevision ||
             (proof.keepDeliveryHeld && readExternalRow(taskId)) ||
             tasks.isGeneralSlotReleased(principal, taskId) ||
@@ -280,6 +299,10 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
         if (request.length !== 1 || request[0].museMessageId !== outgoingId || request[0].position !== 0 ||
             request[0].version !== 1 || request[0].content !== task.instruction) conflict();
         const latestReplies = new Map(versions.filter(row => row.role !== 'requester').map(row => [row.museMessageId, row]));
+        if (task.problemCode === REPLY_PROVENANCE_HELD && (!observation.requiresExplicitOrigin || !observation.backgroundProgress ||
+            observation.following.length !== 2 || !sameIdentity(observation.backgroundProgress, observation.following[0]) ||
+            observation.following[1].turn !== observation.backgroundProgress.turn || observation.backgroundProgress.turn === turn ||
+            latestReplies.size !== 2 || [...latestReplies.values()].some(row => row.role !== 'conversation'))) conflict();
         const taskDeliveries = deliveries.listDeliveries(principal, taskId);
         const receipts = new Map(taskActions.map(action => [action.deliveryId, action.evidence]));
         if (latestReplies.size) verifyConfirmedText(taskDeliveries, latestReplies, receipts, heldDeliveryId);
@@ -730,7 +753,7 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
       readReleasedLateProgress,
       confirmLateGeneralReplyDelivery, readLateGeneralReplies, readPendingLateGeneralReply, claimLateGeneralHoldNotice, readTaskRecoverySnapshot,
       readEarlierGeneralHistory, confirmPrompt, reconcileObservedPrompt,
-      releaseGeneralSlot, resumeReleasedGeneralSlot, holdGeneralObservation, claimGeneralHoldNotice,
+      releaseGeneralSlot, resumeReleasedGeneralSlot, holdGeneralObservation, claimGeneralHoldNotice, verifyBackgroundReceipt,
       readProvenanceAnchor: (principal: Principal, taskId: string) => readSnapshot(() => readProvenanceAnchor(principal, taskId)),
       stageProvenanceAppend, releaseProvenanceSlot,
       readExternalContinuation, readReleasedExternalTurn, reconcileExternalContinuation,

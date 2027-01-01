@@ -53,6 +53,7 @@ class MessageElement {
     return this.computedStyle.opacity === '0' || !!this.container?.closestOpacityZero();
   }
   getClientRects() { return [1]; }
+  getAttributeNames() { return this.attributes; }
   get parentElement(): MessageElement | null { return this.nested ? this : this.container ?? null; }
   get childElementCount() { return this.childNodes.filter(child => child.nodeType === 1).length; }
   get children() { return this.childNodes.filter(child => child.nodeType === 1); }
@@ -265,7 +266,7 @@ function composer(marked = false, rows: object[] = [], columns: MessageElement[]
   const inspect = (operation: { kind: string; [key: string]: unknown }, receipt?: unknown) => {
     return runInNewContext(`(${inspectMainChat.toString()})(operation, receipt)`, {
       window: scope, HTMLButtonElement: Control, HTMLTextAreaElement: Editor, HTMLElement: MessageElement, Element: MessageElement, Event,
-      operation, receipt, setTimeout, clearTimeout, PointerEvent, MutationObserver, AbortController: globalThis.AbortController,
+      operation, receipt, URL, setTimeout, clearTimeout, PointerEvent, MutationObserver, AbortController: globalThis.AbortController,
     });
   };
   const execute = (kind: string) => {
@@ -280,7 +281,7 @@ function composer(marked = false, rows: object[] = [], columns: MessageElement[]
   return { execute, inspect, editor, editors, location, buttons, links, send, chats, effects, Control, Editor, replaceRoot, state, quoteDom, backgroundDom, commitMutation, documentEvents, highlightRows };
 }
 
-for (const mode of ['clipped', 'expanded'] as const) test(`General recovers a confirmed operator turn with ${mode} history and one assistant append`, async () => {
+for (const mode of ['clipped', 'expanded', 'released background', 'held background'] as const) test(`General recovers a confirmed operator turn with ${mode} history and one assistant append`, async () => {
   using store = openBridgeStore(':memory:', trustedAccess());
   const principal = owner('bot-a', { kind: 'main' });
   const conversationId = 'general';
@@ -300,7 +301,7 @@ for (const mode of ['clipped', 'expanded'] as const) test(`General recovers a co
   const first: MessageIdentity = { id: 'first', turn: 'assistant-turn', role: 'assistant' };
   const appended: MessageIdentity = { ...first, id: 'appended' };
   const firstText = 'Edited operator reply';
-  const appendedText = 'Fresh assistant reply';
+  const appendedText = 'Summary\n' + Array.from({ length: 6 }, (_, index) => `Source ${index}: ${'details '.repeat(54)}`).join('\n');
   const replyRow = (identity: MessageIdentity, body: string) => {
     const row = message(identity.id, identity.role, identity.turn);
     row.additionalSelectors.push('[data-message-item]');
@@ -311,6 +312,20 @@ for (const mode of ['clipped', 'expanded'] as const) test(`General recovers a co
   const promptRow = message(outgoing.id, outgoing.role, outgoing.turn, text);
   const firstRow = replyRow(first, firstText);
   const appendedRow = replyRow(appended, appendedText);
+  const [markdown] = appendedRow.childNodes;
+  markdown.additionalSelectors.push('div[dir][data-hatch-markdown-streaming]');
+  const body = new MessageElement('div[data-hatch-assistant-message-body]');
+  body.additionalSelectors.push('div');
+  body.childNodes.push(markdown);
+  appendedRow.childNodes = [body, new MessageElement('button[aria-label="More options"]')];
+  for (let index = 0; index < 6; index++) {
+    const link = new MessageElement('a', `Source ${index}`);
+    const attributes = new Map([['href', `https://example.org/articles/${index}`], ['target', '_blank'],
+      ['rel', 'noopener noreferrer'], ['class', 'citation']]);
+    link.attributes = [...attributes.keys()];
+    link.getAttribute = name => attributes.get(name) ?? null;
+    markdown.childNodes.push(link);
+  }
   const rows = [...historyRows, promptRow, firstRow];
   const { inspect, effects } = composer(true, rows);
   const page: ChatPage = {
@@ -340,7 +355,22 @@ for (const mode of ['clipped', 'expanded'] as const) test(`General recovers a co
     assert.deepEqual(change, { kind: 'edit', messageId: '2' });
     return '2';
   }, 'conversation');
-  store.holdGeneralObservation(principal, taskId, 'observation-held');
+  if (mode === 'held background' || mode === 'released background') {
+    store.recordTaskCheckpoint(principal, taskId, { expectedRevision: 1, problemCode: null,
+      checkpoint: JSON.stringify({ history, outgoingId: outgoing.id, turn: outgoing.turn,
+        observation: { targetId: workspace.targetId, documentEpoch: 1000, following: [first], requiresExplicitOrigin: true } }) });
+    store.releaseGeneralSlot(principal, taskId, { expectedRevision: 2, targetId: workspace.targetId,
+      replies: [{ ...first, text: firstText }], backgroundProgress: { ...first, text: firstText } });
+    if (mode === 'held background') {
+      assert.ok(store.resumeReleasedGeneralSlot(principal, taskId));
+      const { checkpointRevision } = store.getTask(principal, taskId);
+      store.recordTaskCheckpoint(principal, taskId, { expectedRevision: checkpointRevision, problemCode: null,
+        checkpoint: JSON.stringify({ history, outgoingId: outgoing.id, turn: outgoing.turn,
+          observation: { targetId: workspace.targetId, documentEpoch: 1000, following: [first, appended],
+            backgroundProgress: first, requiresExplicitOrigin: true } }) });
+      store.holdGeneralObservation(principal, taskId, 'reply-provenance-held');
+    }
+  } else store.holdGeneralObservation(principal, taskId, 'observation-held');
 
   const resumed = await observer.resume(text, outgoing);
   assert.equal(resumed.baseline.messages.length, 46);
@@ -366,6 +396,24 @@ for (const mode of ['clipped', 'expanded'] as const) test(`General recovers a co
   const snapshot = await read();
   assert.deepEqual(structuredClone(snapshot.messages.slice(history.length)), [{ ...outgoing, text }, { ...first, text: firstText }, appended]);
   assert.ok(resumed.readReady);
+  const link = markdown.childNodes[0];
+  const original = link.getAttribute;
+  for (const invalid of ['hidden', 'protocol', 'control', 'nested', 'handler', 'download', 'unmarked'] as const) {
+    link.visible = invalid !== 'hidden';
+    link.getAttribute = name => invalid === 'protocol' && name === 'href' ? 'javascript:void(0)' : original(name);
+    if (invalid === 'control') markdown.childNodes.push(new MessageElement('button'));
+    if (invalid === 'nested') link.childNodes.push(new MessageElement('button'));
+    if (invalid === 'handler' || invalid === 'download') link.attributes.push(invalid === 'handler' ? 'onclick' : 'download');
+    if (invalid === 'unmarked') markdown.additionalSelectors.length = 0;
+    const rejected = await resumed.readReady(history, outgoing, [first, appended]);
+    assert.deepEqual(structuredClone(rejected?.messages.at(-1)), appended, invalid);
+    link.visible = true;
+    link.getAttribute = original;
+    if (invalid === 'control') markdown.childNodes.pop();
+    link.childNodes = [];
+    link.attributes.length = 4;
+    if (invalid === 'unmarked') markdown.additionalSelectors.push('div[dir][data-hatch-markdown-streaming]');
+  }
   const readyWithAppend = await resumed.readReady(history, outgoing, [first, appended]);
   assert.equal(readyWithAppend?.busy, false);
   assert.deepEqual(structuredClone(readyWithAppend?.messages.slice(history.length)),

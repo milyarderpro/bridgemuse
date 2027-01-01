@@ -148,7 +148,11 @@ export async function recoverGeneralTask(context: PromptContext, muse: ManagedCh
       return;
     }
   }
-  if (task.problemCode === REPLY_PROVENANCE_HELD) {
+  const prompt = actions.find(action => action.kind === 'prompt');
+  const checkpoint = prompt?.status === 'confirmed' && task.checkpoint ?
+    readConfirmedCheckpoint(JSON.parse(task.checkpoint), prompt.evidence) : undefined;
+  const held = task.problemCode === REPLY_PROVENANCE_HELD;
+  if (held && !(checkpoint?.observation?.requiresExplicitOrigin && checkpoint.observation.backgroundProgress)) {
     try {
       await recoverProvenanceSlot(context, muse, send);
     } catch (error) {
@@ -157,11 +161,10 @@ export async function recoverGeneralTask(context: PromptContext, muse: ManagedCh
     }
     return;
   }
-  const prompt = actions.find(action => action.kind === 'prompt');
-  if (task.status !== 'running' || prompt?.status !== 'confirmed' || !task.checkpoint || !muse.recover ||
+  if (task.status !== 'running' || !checkpoint || !muse.recover ||
       actions.some(action => (action.kind !== 'prompt' && action.kind !== 'delivery') ||
         action.status === 'claimed' || action.status === 'uncertain')) throw new Error('Task held');
-  const { history, outgoingId, turn, observation } = readConfirmedCheckpoint(JSON.parse(task.checkpoint), prompt.evidence);
+  const { history, outgoingId, turn, observation } = checkpoint;
   const request = confirmedRequester(store.listMessages(principal, task.taskId), outgoingId, task.instruction);
   if (!request) throw new Error('Prompt mapping unverified');
   const exclusions = collectKnownExclusions(context);
@@ -201,7 +204,7 @@ export async function recoverGeneralTask(context: PromptContext, muse: ManagedCh
       restored: { history, targetId: observation.targetId, released, backgroundRelease } }, send, onIdle);
     return;
   }
-  if (released) throw new Error('Released transcript unverified');
+  if (released || held) throw new Error('Released transcript unverified');
   if (observation && observation.targetId !== chat.targetId) throw new Error('Observation target changed');
   const observer = observation?.documentEpoch && chat.resume ? await chat.resume(request.content, identity) : chat;
   if (observer.targetId !== chat.targetId) throw new Error('Observation target changed');

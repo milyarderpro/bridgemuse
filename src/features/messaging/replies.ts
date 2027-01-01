@@ -61,7 +61,7 @@ export async function mirrorReplies(context: PromptContext, accepted: {
 }, send: DeliverText, onIdle?: IdleObserver, typing?: (active: boolean) => void): Promise<void> {
   const { chat, outgoing } = accepted;
   const { store, principal, task } = context;
-  if (store.getTask(principal, task.taskId).problemCode === REPLY_PROVENANCE_HELD) throw new Error('Reply provenance held');
+  const held = store.getTask(principal, task.taskId).problemCode === REPLY_PROVENANCE_HELD;
   const { baseline, observation, exclusions } = accepted;
   if (observation && observation.targetId !== chat.targetId) throw new Error('Observation target changed');
   const canReadUnlinked = !!observation && accepted.live === true;
@@ -89,9 +89,23 @@ export async function mirrorReplies(context: PromptContext, accepted: {
     .filter(row => row.role !== 'requester').map(row => [row.museMessageId, row]));
   const mirrored = new Map<string, string | undefined>([...savedMessages.keys()].map(id => [id, undefined]));
   const resolvedUnlinked = new Set<string>();
+  const progressAnchor = observation?.backgroundProgress;
+  const hasNewBackgroundRow = accepted.restored?.released && observation?.following.length === 1 &&
+    snapshot.messages.length > baseline.messages.length + 2;
+  const hasCheckpointedBackgroundRow = accepted.restored && !accepted.restored.released &&
+    observation?.following.length === 2 && savedMessages.size === 1;
+  let recoveringAppend = !!(accepted.restored && progressAnchor && observation.requiresExplicitOrigin &&
+    (held || hasNewBackgroundRow || hasCheckpointedBackgroundRow));
+  if (held && !recoveringAppend) throw new Error('Reply provenance held');
+  let verifiedBackgroundSnapshot: ChatSnapshot | undefined;
   if (accepted.restored) {
     const eligible = observation && eligibleGeneralReplies(priorTurns, priorIds, observation).filter(row => !savedLate.has(row.id));
     // Checkpointing new identities precedes delivery. Only the saved prefix has receipts.
+    if (recoveringAppend && (!sameDocument || !progressAnchor || observation?.conversationCount || savedMessages.size !== 1 ||
+        !sameIdentity(progressAnchor, observation?.following[0]) || observation.following.length !== (accepted.restored.released ? 1 : 2) ||
+        priorTurns.has(progressAnchor.turn) || progressAnchor.turn === outgoing.turn || eligible?.length !== observation.following.length)) {
+      throw new Error('Background reply prefix unverified');
+    }
     if (!eligible || (!savedMessages.size && snapshot.activity !== 'background' && !accepted.restored.released) || eligible.length < savedMessages.size ||
         (accepted.restored.released && eligible.length !== savedMessages.size)) throw new Error('Recovery receipts incomplete');
     for (const [index, row] of eligible.slice(0, savedMessages.size).entries()) {
@@ -206,6 +220,17 @@ export async function mirrorReplies(context: PromptContext, accepted: {
       verifyingLinks = false;
       overlap ||= snapshot.activity === 'background' || !!snapshot.backgroundProgress;
       const { following, replies, late, hasUnverifiedOrigin } = verifyTurn(snapshot);
+      if (verifiedBackgroundSnapshot && !sameIdleSnapshot(verifiedBackgroundSnapshot, snapshot)) {
+        throw new Error('Background append changed');
+      }
+      if (recoveringAppend && !verifiedBackgroundSnapshot) {
+        const [progress, final] = following;
+        if (following.length !== 2 || replies.length !== 2 || !sameIdentity(progress, progressAnchor) || final.turn !== progress.turn ||
+            late.size || hasUnverifiedOrigin || snapshot.activity || snapshot.busy || snapshot.backgroundProgress ||
+            !('text' in progress) || progress.requestOrigin || progress.replyTo ||
+            savedMessages.get(progress.id)?.content !== progress.text ||
+            ('text' in final && (final.replyTo || final.requestOrigin))) throw new Error('Background append unverified');
+      }
       const waitingForOwner = snapshot.activity === 'waiting-owner' || !!store.getActiveQuestion(principal, task.taskId);
       if (!idleSignal) typing?.(!released && !waitingForOwner && snapshot.activity === 'responding');
       if (snapshot.activity === 'failed') throw new MuseResponseFailed();
@@ -239,6 +264,7 @@ export async function mirrorReplies(context: PromptContext, accepted: {
       const newLate = following.filter(row => late.has(row.id) && !verifiedUnlinked.has(row.id));
       const newLinks = following.filter((row): row is ChatMessage => sameDocument && 'text' in row &&
         !!(row.replyTo || row.requestOrigin) && !observedLinks.has(row.id));
+      if (recoveringAppend && !verifiedBackgroundSnapshot) store.holdGeneralObservation(principal, task.taskId, REPLY_PROVENANCE_HELD);
       // Persist the hold even when shutdown races with an in-flight read.
       if (hasLateUnlinked || hasUnverifiedOrigin || unlinked.some(row => !canReadUnlinked || (overlap && !sameDocument) ||
           (verifiedUnlinked.has(row.id) && (!('text' in row) || typeof row.text !== 'string' || row.text.includes('\0'))))) {
@@ -257,6 +283,18 @@ export async function mirrorReplies(context: PromptContext, accepted: {
       }
       if (replies.some(row => !resolvedUnlinked.has(row.id) && (!('text' in row) || typeof row.text !== 'string'))) {
         throw new Error('Unverified message text');
+      }
+      if (recoveringAppend && !verifiedBackgroundSnapshot) {
+        const [progress, final] = following;
+        const saved = store.getTask(principal, task.taskId);
+        await delay(READY_STABILITY_MS, undefined, { signal: idleSignal });
+        const ready = await readReady();
+        if (signal.aborted) return;
+        if (!('text' in progress) || !('text' in final) || !final.text.trim() || final.text.includes('\0') ||
+            ready?.documentEpoch !== baseline.documentEpoch || !sameIdleSnapshot(snapshot, ready) ||
+            store.getTask(principal, task.taskId).checkpointRevision !== saved.checkpointRevision) throw new Error('Background append changed');
+        store.verifyBackgroundReceipt(principal, task.taskId, progress);
+        verifiedBackgroundSnapshot = snapshot;
       }
       for (const reply of following) {
         const owner = late.get(reply.id);
@@ -323,7 +361,8 @@ export async function mirrorReplies(context: PromptContext, accepted: {
       if (canReadUnlinked && checkpointTarget && observed && chat.readReady && !snapshot.busy && progressConfirmed && (replies.length || backgroundReady) &&
           replies.every(reply => 'text' in reply && mirrored.get(reply.id) === reply.text)) {
         const { checkpointRevision, problemCode } = store.getTask(principal, task.taskId);
-        if (problemCode === null || (accepted.restored && problemCode === 'observation-held')) {
+        if (problemCode === null || (accepted.restored && problemCode === 'observation-held') ||
+            (verifiedBackgroundSnapshot && problemCode === REPLY_PROVENANCE_HELD)) {
           const ready = await readReady();
           if (signal.aborted) return;
           if (!ready && accepted.restored) throw new Error('Recovery composer unverified');
@@ -337,8 +376,10 @@ export async function mirrorReplies(context: PromptContext, accepted: {
               if (!store.isGeneralSlotReleased(principal, task.taskId)) {
                 store.releaseGeneralSlot(principal, task.taskId, { expectedRevision: checkpointRevision, targetId: checkpointTarget,
                   replies: replies.filter((reply): reply is ChatMessage => 'text' in reply), backgroundReady: backgroundReady ? true : undefined,
-                  backgroundProgress: progress });
+                  backgroundProgress: progress, verifiedBackgroundAppend: verifiedBackgroundSnapshot ? true : undefined });
               }
+              recoveringAppend = false;
+              verifiedBackgroundSnapshot = undefined;
               if (idleSignal) {
                 released = true;
                 continue;

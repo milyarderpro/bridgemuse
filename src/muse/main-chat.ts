@@ -804,7 +804,23 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
     if (paragraphs.length > 1 || (paragraph && paragraph.childElementCount !== 0) ||
         (nativeQuote && paragraph !== nativeQuote.paragraph)) return;
     const content = candidates[0] ?? paragraph ?? row;
-    if (!visible(content) || content.querySelector(unsafe) || row.matches(unsafeRoot)) return;
+    if (!visible(content) || row.matches(unsafeRoot)) return;
+    // Only inline labels inside the marked assistant markdown are text. Never
+    // substitute the destination for the label or interact with the link.
+    if (content.querySelector(unsafe)) {
+      const body = row.querySelector('div[data-hatch-assistant-message-body]');
+      if (row.dataset.messageRole !== 'assistant' || !row.matches('[data-message-item]') ||
+          !content.matches('div[dir][data-hatch-markdown-streaming]') || !body?.contains(content)) return;
+      for (const link of content.querySelectorAll<HTMLElement>(unsafe)) {
+        if (!link.matches('a') || !visible(link) || link.childElementCount ||
+            link.getAttributeNames().some(name => !['href', 'target', 'rel', 'class'].includes(name)) ||
+            link.getAttribute('target') !== '_blank' || link.getAttribute('rel') !== 'noopener noreferrer') return;
+        const href = link.getAttribute('href');
+        const label = link.innerText;
+        if (!href || !/^https:\/\//iu.test(href) || /[\s\x00-\x1f\x7f]/u.test(href) || !URL.canParse(href) || !label.trim() ||
+            label.trim() === href || label !== link.textContent || label.includes('\0')) return;
+      }
+    }
     if (content !== row) {
       // Read only the marked body. Recognized presentation controls can sit beside it, never inside it.
       let hasOptions = false;
