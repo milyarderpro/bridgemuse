@@ -1,15 +1,14 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import type { BrowserSession } from '../browser/browser-session.ts';
 import type { WorkspaceStage } from '../browser/local-browser-platform.ts';
 import type { BlockReason, ProfilePage } from '../browser/session-control.ts';
 import type { AgentProfile } from '../config/account-access.ts';
-import { retainedHistory, type MessageIdentity } from '../database/general-checkpoint.ts';
+import { OBSERVED_HISTORY_WINDOW, readConversationAppend, retainedHistory, type MessageBody, type MessageIdentity } from '../database/general-checkpoint.ts';
 import type { MuseEvaluationPage } from './muse-session.ts';
 
 export type { MessageIdentity } from '../database/general-checkpoint.ts';
 
-export interface ChatMessage extends MessageIdentity {
-  text: string;
-}
+export type ChatMessage = MessageBody;
 
 export interface MessageExclusions {
   ids: string[];
@@ -31,16 +30,20 @@ export class BusyChat extends Error {}
 
 const IDLE_WAKE_BUDGET_MS = 25_000;
 const IDLE_WAKE_POLL_MS = 250;
+const CONVERSATION_BUSY_WAIT_MS = 5_000;
+const CONVERSATION_BUSY_POLL_MS = 250;
 
 type ReadOperation = { kind: 'read'; history?: MessageIdentity[]; outgoing?: MessageIdentity;
   following?: MessageIdentity[]; exclusions?: MessageExclusions; captureDocument?: boolean;
   anchor?: { documentEpoch: number; text: string }; checkReady?: true;
-  heldTranscript?: { documentEpoch: number; bodies: readonly ChatMessage[] } };
-type WriteOperation = { kind: 'insert' | 'send'; baseline: ChatBaseline; text: string; heldBodies?: readonly ChatMessage[] };
+  heldTranscript?: { documentEpoch: number; bodies: readonly ChatMessage[]; conversationRows?: MessageIdentity[] } };
+type WriteOperation = { kind: 'insert' | 'send'; baseline: ChatBaseline; text: string; heldBodies?: readonly ChatMessage[];
+  conversation?: 'check' | 'observe' | 'release'; rolloverWindow?: number };
 type UiProbe = { kind: 'preflight'; allowBusyObservation?: true };
 const UI_STATUSES = ['ready', 'not-main', 'page-obstructed', 'editor-unsafe', 'login-conflict', 'busy',
   'composer-unverified', 'composer-changed', 'draft-mismatch', 'chat-changed', 'chats-unverified',
-  'send-missing', 'send-ambiguous', 'send-disabled', 'send-unbound', 'input-unavailable'] as const;
+  'send-missing', 'send-ambiguous', 'send-disabled', 'send-unbound', 'input-unavailable', 'conversation-busy', 'conversation-released',
+  'idle-rollover-before-insert'] as const;
 export type UiStatus = typeof UI_STATUSES[number];
 export type SendProblem = Exclude<UiStatus, 'ready'> | BlockReason | 'workspace-changed' | 'workspace-unverified' |
   'draft-unverified' | 'send-unverified' | 'page-evaluation';
@@ -53,7 +56,8 @@ interface InsertedDraft {
 }
 type ChatInspection = ChatSnapshot | UiStatus | InsertedDraft | undefined;
 interface DraftHandle {
-  evaluate(inspect: (result: ChatInspection) => UiStatus | undefined | Promise<UiStatus | undefined>): Promise<UiStatus | undefined>;
+  evaluate(inspect: (result: ChatInspection) => UiStatus | ChatSnapshot | undefined |
+    Promise<UiStatus | ChatSnapshot | undefined>): Promise<UiStatus | ChatSnapshot | undefined>;
   dispose(): Promise<void>;
 }
 
@@ -72,9 +76,17 @@ export class PromptNotDispatched extends WorkspaceBlocked {
 }
 
 export class HeldTranscriptChanged extends Error {}
-export class PromptRejectedBeforeInsert extends Error {}
+export class PromptRejectedBeforeInsert extends Error {
+  readonly reason?: Exclude<UiStatus, 'ready'>;
 
-/** Runs entirely inside the managed page. Never navigate, clear a draft or guess a control. */
+  constructor(reason?: Exclude<UiStatus, 'ready'>) {
+    super(reason ? `Insert blocked: ${reason}` : 'Insert blocked');
+    this.reason = reason;
+  }
+}
+export class ConversationAppendedBeforeSend extends Error {}
+
+/** Runs inside the managed page. Never navigate, alter a foreign draft or guess a control. */
 export function inspectMainChat(operation: ReadOperation | WriteOperation | UiProbe, draft?: ChatInspection,
   scope: Window = window): ChatInspection {
   const { document, location } = scope;
@@ -99,6 +111,9 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   }
   // Never inspect labels inside a restored message, or a control wrapping the transcript.
   const messageSelector = '[data-message-id], [data-message-role="user"], [data-message-role="assistant"]';
+  const presentationItem = 'div[data-message-item][data-message-has-presentation]';
+  const presentationUnsafe = '[role], [contenteditable], [onclick], [formaction], [data-message-id], ' +
+    '[data-hatch-plain-text], [data-hatch-markdown-streaming]';
   const allControls = Array.from(document.querySelectorAll<HTMLElement>(
     'button, [role="button"], a, [role="link"], input[type="submit"], input[type="button"], input[type="image"], [aria-label="Send" i]',
   )).filter(control => !control.closest(messageSelector) && !control.querySelector(messageSelector));
@@ -116,14 +131,16 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
   }
   const busy = !!document.querySelector('[aria-label="Stop"], [aria-label="Stop task"]');
   const observesBusy = operation.kind === 'preflight' && operation.allowBusyObservation && busy;
+  const checksOwnedConversation = operation.kind === 'send' && operation.conversation !== undefined;
+  const cannotClick = checksOwnedConversation && operation.conversation !== 'check';
   const checksComposer = operation.kind !== 'read' || operation.checkReady;
   const sends = !checksComposer || observesBusy ? controls.filter(control => control.getAttribute('aria-label') === 'Send') :
     allControls.filter(control => labels(control).some(label => label && /^send$/iu.test(label.trim())));
-  if (sends.length > 1) return blocked('send-ambiguous');
   const [send] = sends;
   let root: Element | null = null;
   if (checksComposer) {
-    if (busy && !observesBusy) return blocked('busy');
+    if (!checksOwnedConversation && sends.length > 1) return blocked('send-ambiguous');
+    if (busy && !observesBusy && !checksOwnedConversation) return blocked('busy');
     const composerSelector = 'div[data-hatch-composer-chrome][data-hatch-composer-variant]';
     const markedRoots = Array.from(document.querySelectorAll(composerSelector)).filter(visible);
     const markedRoot = editor.closest(composerSelector);
@@ -138,13 +155,15 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
         root.closest('[inert], [aria-disabled="true"], [data-message-id]')) return blocked('composer-unverified');
     if (operation.kind === 'send' && (!draft || typeof draft !== 'object' || !('root' in draft) ||
         draft.used || draft.root !== root || draft.editor !== editor)) return blocked('composer-changed');
+    if (busy && checksOwnedConversation) return 'conversation-busy';
+    if (sends.length > 1) return blocked('send-ambiguous');
     const composer = root;
     if (controls.some(control => control !== send && composer.contains(control) &&
         control.matches('button[type="submit"], input[type="submit"], input[type="image"]'))) return blocked('send-unbound');
 
     // Only the marked composer is known to omit Send when empty.
-    if (!observesBusy && !send && (!markedRoot || operation.kind === 'send')) return blocked('send-missing');
-    if (!observesBusy && send) {
+    if (!observesBusy && !cannotClick && !send && (!markedRoot || operation.kind === 'send')) return blocked('send-missing');
+    if (!observesBusy && !cannotClick && send) {
       if (!visible(send)) return blocked('send-missing');
       if (!(send instanceof HTMLButtonElement) || !send.matches(':enabled') ||
           send.closest('[inert], [aria-disabled="true"], [data-message-id]')) return blocked('send-disabled');
@@ -153,7 +172,7 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
           (form && (!form.contains(editor) || !form.contains(send)))) return blocked('send-unbound');
     }
     if (!Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set) return blocked('input-unavailable');
-  }
+  } else if (sends.length > 1) return blocked('send-ambiguous');
 
   // Prove the complete ordered identity prefix before touching any message body.
   const messages: ChatSnapshot['messages'] = [];
@@ -182,14 +201,32 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
     Number.isFinite(documentEpoch) && documentEpoch > 0 ? { documentEpoch } : {}) };
   const history = operation.kind === 'read' ? operation.history : operation.baseline.messages;
   if (!history) return snapshot;
-  if (history.some((previous, index) => {
+  const matchesPrefix = (expected: MessageIdentity[]) => expected.every((row, index) => {
     const current = messages[index];
-    return current?.id !== previous.id || current.turn !== previous.turn || current.role !== previous.role;
-  })) return blocked('chat-changed');
+    return current?.id === row.id && current.turn === row.turn && current.role === row.role;
+  });
+  const changedPrefix = !matchesPrefix(history);
+  if (operation.kind === 'insert' && operation.rolloverWindow === messages.length && history.length > messages.length &&
+      matchesPrefix(history.slice(-messages.length))) return 'idle-rollover-before-insert';
+  if (operation.kind !== 'read' && (operation.conversation === 'observe' ||
+      (operation.conversation === 'check' && (changedPrefix || messages.length !== history.length)))) {
+    // No click. Let the controller apply the same rollover proof used by recovery, without reading new bodies.
+    return snapshot;
+  }
+  if (changedPrefix) return blocked('chat-changed');
 
   if (operation.kind === 'read') {
     if (operation.heldTranscript) {
-      return messages.length === history.length && matchesHeldBodies(operation.heldTranscript.bodies) ? snapshot : undefined;
+      if (messages.length !== history.length || !matchesHeldBodies(operation.heldTranscript.bodies)) return;
+      for (const expected of operation.heldTranscript.conversationRows ?? []) {
+        const index = messages.findIndex(row => row.id === expected.id && row.role === 'assistant' && row.turn === expected.turn);
+        if (index < 0) return;
+        const row = rows[index];
+        const text = readMessageText(row, true);
+        if (text?.trim()) messages[index] = { ...messages[index], text };
+        else if (!isConversationWidget(row) && !isConversationMedia(row)) return;
+      }
+      return snapshot;
     }
     const request = messages[history.length];
     if (!request) return operation.outgoing ? undefined : snapshot;
@@ -238,13 +275,21 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
     editor.dispatchEvent(new Event('input', { bubbles: true }));
     return { root, editor, used: false };
   }
-  if (!send || !draft || typeof draft !== 'object' || !('used' in draft)) return blocked('composer-changed');
+  if (!draft || typeof draft !== 'object' || !('used' in draft)) return blocked('composer-changed');
+  if (operation.conversation === 'release') {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    if (!setter) return blocked('input-unavailable');
+    draft.used = true;
+    setter.call(editor, '');
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+    return 'conversation-released';
+  }
+  if (!send) return blocked('composer-changed');
   draft.used = true;
   send.click();
   return 'ready';
 
   function matchesHeldBodies(bodies: readonly ChatMessage[]) {
-    if (bodies[0]?.role !== 'user') return false;
     let userTurn: string | undefined;
     let index = -1;
     for (const expected of bodies) {
@@ -254,11 +299,98 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
       if (expected.role === 'user') userTurn = expected.turn;
       const unlinked = expected.role === 'assistant' && expected.turn !== userTurn;
       if (!actual || actual.role !== expected.role || actual.turn !== expected.turn ||
-          readMessageText(row, expected.role === 'assistant' && (unlinked || row.matches('[data-message-item]'))) !== expected.text) {
+          readMessageText(row, expected.role === 'assistant' && (expected.conversationOnly || unlinked || row.matches('[data-message-item]'))) !== expected.text) {
         return false;
       }
     }
     return true;
+  }
+
+  function isConversationWidget(row: HTMLElement) {
+    const boundary = '[data-message-item], [data-hatch-plain-text], [data-hatch-markdown-streaming]';
+    if (row.matches(boundary) || row.querySelector(boundary)) return false;
+    let hasControl = false;
+    function onlyControls(parent: Element): boolean {
+      return Array.from(parent.childNodes).every(child => {
+        if (child.nodeType === 8 || (child.nodeType === 3 && !child.textContent?.trim())) return true;
+        if (!(child instanceof HTMLElement)) return false;
+        if (child.matches('button, [role="button"]')) {
+          hasControl = true;
+          return true;
+        }
+        return child.matches('div, span, section') && onlyControls(child);
+      });
+    }
+    return onlyControls(row) && hasControl;
+  }
+
+  function elementChildren(parent: Element): Element[] | undefined {
+    const children: Element[] = [];
+    for (const child of parent.childNodes) {
+      if (child instanceof Element) children.push(child);
+      else if (child.nodeType !== 8 && (child.nodeType !== 3 || child.textContent?.trim())) return;
+    }
+    return children;
+  }
+
+  function soleChild(parent: Element): Element | undefined {
+    const children = elementChildren(parent);
+    if (children?.length === 1) return children[0];
+  }
+
+  function isPresentationAction(excluded: Element) {
+    if (!excluded.matches('div[data-copy-exclude]') || excluded.matches(presentationUnsafe) || excluded.querySelector(presentationUnsafe)) return false;
+    let child = excluded;
+    for (let depth = 0; depth < 3; depth++) {
+      const wrapper = soleChild(child);
+      if (!wrapper?.matches('div')) return false;
+      child = wrapper;
+    }
+    const button = soleChild(child);
+    const label = button && soleChild(button);
+    return !!button?.matches('button[type][aria-disabled]') && !!label?.matches('span') &&
+      Array.from(label.childNodes).every(node => node.nodeType === 3 || node.nodeType === 8);
+  }
+
+  function isConversationMedia(row: HTMLElement) {
+    if (!row.matches(presentationItem) || row.querySelector(presentationUnsafe)) return false;
+    let children = elementChildren(row);
+    while (children?.length === 1 && children[0].matches('div') && !children[0].matches('[data-copy-exclude]')) {
+      children = elementChildren(children[0]);
+    }
+    if (children?.length !== 2) return false;
+    const [media, toolbar] = children;
+    if (!media.matches('div') || !toolbar.matches('div[data-copy-exclude]')) return false;
+    let hasMedia = false;
+    function mediaBranch(wrapper: Element): boolean {
+      return elementChildren(wrapper)?.every(child => {
+        if (child.matches('div')) return mediaBranch(child);
+        if (hasMedia || !child.matches('span')) return false;
+        const button = soleChild(child);
+        const parts = button && elementChildren(button);
+        if (!parts || parts.length > 2 || (parts.length === 2 &&
+            (!parts[1].matches('div') || parts[1].childNodes.length))) return false;
+        const image = parts[0];
+        hasMedia = !!button?.matches('button[data-hatch-thread-media]') && !!image?.matches('img') &&
+          elementChildren(image)?.length === 0;
+        return hasMedia;
+      }) === true;
+    }
+    let buttons = 0;
+    function iconsOnly(parent: Element): boolean {
+      return elementChildren(parent)?.every(child => child.matches('span, svg, g, path, circle, line, polyline, polygon, rect, ellipse') &&
+        iconsOnly(child)) === true;
+    }
+    function toolbarBranch(wrapper: Element): boolean {
+      return elementChildren(wrapper)?.every(child => {
+        if (child.matches('div')) return toolbarBranch(child);
+        if (!child.matches('button') || child.matches('button[data-hatch-thread-media]') || !iconsOnly(child)) return false;
+        buttons++;
+        return true;
+      }) === true;
+    }
+    return mediaBranch(media) && hasMedia && toolbarBranch(toolbar) && buttons === 3 &&
+      !row.textContent?.trim() && !row.innerText.trim();
   }
 
   function readMessageText(row: HTMLElement, requireMarkedItem = false): string | undefined {
@@ -278,8 +410,11 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
     const unsafe = `${unsafeRoot}, [data-message-id]`;
     if (!visible(content) || content.querySelector(unsafe) || row.matches(unsafeRoot)) return;
     if (content !== row) {
-      // Walk only the path to the text. A single textless action may sit beside it, never inside it.
+      // Read only the marked body. Recognized presentation controls can sit beside it, never inside it.
       let hasOptions = false;
+      let hasPresentationAction = false;
+      const presentationBody = row.dataset.messageRole === 'assistant' && row.matches(presentationItem) &&
+        content.matches('div[dir][data-hatch-markdown-streaming]') && row.querySelector('div[data-hatch-assistant-message-body]');
       function isolated(parent: Element): boolean {
         for (const child of parent.childNodes) {
           if (child === content || child.nodeType === 8) continue;
@@ -295,7 +430,10 @@ export function inspectMainChat(operation: ReadOperation | WriteOperation | UiPr
             if (style.position === 'absolute' && style.clipPath === 'inset(50%)' && style.overflow === 'hidden' &&
                 style.width === '1px' && style.height === '1px') continue;
           }
-          if (child.matches('button[aria-label="More options"]')) {
+          if (!hasPresentationAction && presentationBody && presentationBody.contains(content) && parent.contains(content) &&
+              isPresentationAction(child)) {
+            hasPresentationAction = true;
+          } else if (child.matches('button[aria-label="More options"]')) {
             if (hasOptions || child.textContent?.trim() || child.contains(content) ||
                 child.querySelector('button, a, input, [role="button"], [role="menu"]')) return false;
             hasOptions = true;
@@ -353,7 +491,7 @@ export interface ChatPage extends MuseEvaluationPage {
   evaluate(inspect: typeof waitForChatMutation, timeoutMs?: number): Promise<void>;
   evaluate(inspect: typeof inspectMainChat, operation: ReadOperation): Promise<ChatSnapshot | undefined>;
   evaluate(inspect: typeof inspectMainChat, operation: UiProbe): Promise<UiStatus>;
-  evaluate(inspect: typeof inspectMainChat, operation: WriteOperation, draft: DraftHandle): Promise<UiStatus>;
+  evaluate(inspect: typeof inspectMainChat, operation: WriteOperation, draft: DraftHandle): Promise<UiStatus | ChatSnapshot>;
   evaluateHandle(inspect: typeof inspectMainChat, operation: WriteOperation): Promise<DraftHandle>;
   evaluate(...args: Parameters<MuseEvaluationPage['evaluate']>): ReturnType<MuseEvaluationPage['evaluate']>;
 }
@@ -364,12 +502,14 @@ export interface MainChat {
   baseline: ChatBaseline;
   targetId?: string;
   wakeIfIdle?(signal: Pick<AbortSignal, 'aborted'>, timing?: ChatTiming): Promise<MainChat | void>;
-  submit(text: string, signal: Pick<AbortSignal, 'aborted'>, heldBodies?: readonly ChatMessage[], timing?: ChatTiming): Promise<void>;
+  submit(text: string, signal: Pick<AbortSignal, 'aborted'>, heldBodies?: readonly ChatMessage[], timing?: ChatTiming,
+    conversationOnly?: true, conversationHistoryLength?: number): Promise<void>;
   read(history: MessageIdentity[], outgoing?: MessageIdentity, following?: MessageIdentity[],
     exclusions?: MessageExclusions): Promise<ChatSnapshot>;
   readReady?(history: MessageIdentity[], outgoing: MessageIdentity, following: MessageIdentity[],
     exclusions?: MessageExclusions): Promise<ChatSnapshot | undefined>;
   proveHeldTranscript?(history: MessageIdentity[], bodies: readonly ChatMessage[]): Promise<boolean>;
+  readConversation?(history: MessageIdentity[], bodies: readonly ChatMessage[], rows: MessageIdentity[]): Promise<ChatSnapshot | undefined>;
   waitForChange(timeoutMs?: number): Promise<void>;
 }
 
@@ -526,7 +666,8 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         throw sendFailure(error instanceof WorkspaceBlocked ? error.reason : 'workspace-unverified');
       }
     }
-    async function submit(text: string, signal: Pick<AbortSignal, 'aborted'>, heldBodies?: readonly ChatMessage[], timing?: ChatTiming) {
+    async function submit(text: string, signal: Pick<AbortSignal, 'aborted'>, heldBodies?: readonly ChatMessage[], timing?: ChatTiming,
+      conversationOnly?: true, conversationHistoryLength?: number) {
       let stageStarted = timing ? performance.now() : 0;
       const canInsert = await recheckBeforeSend();
       if ((canInsert && !await canInsert()) || signal.aborted || !current() || attempted || !text.trim()) throw new Error('Editor changed');
@@ -536,13 +677,54 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       if (timing) stageStarted = performance.now();
       attempted = true;
       // Keep the actual DOM identities in the page, without mutating the composer to mark it.
-      const draft = await page.evaluateHandle(inspectMainChat, { kind: 'insert', baseline, text, heldBodies }).catch(() => {
+      const operation = { baseline, text, heldBodies, conversation: conversationOnly ? 'check' as const : undefined };
+      const rolloverWindow = !conversationOnly && !heldBodies && targetId && baseline.documentEpoch && !baseline.busy ? OBSERVED_HISTORY_WINDOW : undefined;
+      const draft = await page.evaluateHandle(inspectMainChat, { ...operation, kind: 'insert', rolloverWindow }).catch(() => {
         throw sendFailure('draft-unverified');
       });
       let provedNoDispatch = false;
+      function proveAppend(snapshot: ChatSnapshot) {
+        if (!targetId || !baseline.documentEpoch || conversationHistoryLength === undefined) throw new HeldTranscriptChanged();
+        try {
+          return readConversationAppend(snapshot.messages, { rows: baseline.messages,
+            history: baseline.messages.slice(0, conversationHistoryLength), trimThrough: baseline.messages.length }, targetId);
+        } catch (cause) {
+          throw new HeldTranscriptChanged('Conversation identities changed before Send', { cause });
+        }
+      }
+      async function releaseAfterAppend(status: UiStatus | ChatSnapshot): Promise<never> {
+        // The first evaluation explicitly returned before click. All further evaluations are non-clicking.
+        const deadline = performance.now() + CONVERSATION_BUSY_WAIT_MS;
+        async function verifyDraftTarget() {
+          const guard = await recheckBeforeSend(true);
+          if ((guard && !await guard()) || signal.aborted || !current() || performance.now() >= deadline) throw new HeldTranscriptChanged();
+        }
+        try {
+          while (true) {
+            if (typeof status === 'object') {
+              if (proveAppend(status).appended.length) {
+                const visibleIds = new Set(status.messages.map(row => row.id));
+                await verifyDraftTarget();
+                const released = await page.evaluate(inspectMainChat, { ...operation, kind: 'send', conversation: 'release',
+                  baseline: { ...baseline, messages: status.messages }, heldBodies: heldBodies?.filter(row => visibleIds.has(row.id)) }, draft);
+                if (released === 'conversation-released') throw new ConversationAppendedBeforeSend();
+                if (released !== 'conversation-busy') throw new HeldTranscriptChanged();
+              }
+            } else if (status !== 'conversation-busy') throw new HeldTranscriptChanged();
+            await delay(CONVERSATION_BUSY_POLL_MS);
+            await verifyDraftTarget();
+            status = await page.evaluate(inspectMainChat, { ...operation, kind: 'send', conversation: 'observe' }, draft);
+          }
+        } catch (error) {
+          if (error instanceof ConversationAppendedBeforeSend || error instanceof PromptNotDispatched || error instanceof HeldTranscriptChanged) {
+            throw error;
+          }
+          throw new HeldTranscriptChanged('Conversation could not be reverified before Send', { cause: error });
+        }
+      }
       try {
         const inserted = await draft.evaluate(async result => {
-          if (!result || typeof result !== 'object' || !('root' in result)) return typeof result === 'string' ? result : undefined;
+          if (!result || typeof result !== 'object' || !('root' in result)) return result;
           const { root } = result;
           const enabled = () => root.querySelector('button[aria-label="Send"]:enabled:not([aria-disabled="true"])');
           if (typeof MutationObserver !== 'undefined' && !enabled()) {
@@ -559,10 +741,17 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
           }
           return 'ready';
         }).catch(() => { throw sendFailure('draft-unverified'); });
+        if (inserted && typeof inserted === 'object') {
+          if (proveAppend(inserted).appended.length) throw new ConversationAppendedBeforeSend();
+          throw new HeldTranscriptChanged();
+        }
         if (heldBodies && inserted === 'chat-changed') throw new HeldTranscriptChanged();
         if (inserted !== 'ready') {
           // A recognized status returned by inspectMainChat's insert path precedes the textarea setter.
-          if (inserted && UI_STATUSES.includes(inserted)) throw new PromptRejectedBeforeInsert(`Insert blocked: ${inserted}`);
+          if (inserted && UI_STATUSES.includes(inserted)) {
+            reportSendProblem?.(inserted);
+            throw new PromptRejectedBeforeInsert(inserted);
+          }
           throw sendFailure('draft-unverified');
         }
         if (signal.aborted || !current()) throw sendFailure('workspace-changed');
@@ -572,19 +761,26 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         if ((canSend && !await canSend()) || signal.aborted || !current()) throw sendFailure('workspace-changed');
         timing?.('send-guard', stageStarted);
         if (timing) stageStarted = performance.now();
-        let status: UiStatus;
+        let status: UiStatus | ChatSnapshot;
         try {
-          status = await page.evaluate(inspectMainChat, { kind: 'send', baseline, text, heldBodies }, draft);
+          status = await page.evaluate(inspectMainChat, { ...operation, kind: 'send' }, draft);
         } catch {
           throw sendFailure('page-evaluation');
         }
+        if (conversationOnly && (status === 'conversation-busy' || typeof status === 'object')) {
+          await releaseAfterAppend(status);
+        }
+        if (conversationOnly && typeof status === 'string' && status !== 'ready' && UI_STATUSES.includes(status)) {
+          reportSendProblem?.(status);
+          throw new HeldTranscriptChanged();
+        }
         if (heldBodies && status === 'chat-changed') throw new HeldTranscriptChanged();
-        if (status !== 'ready') throw sendFailure(UI_STATUSES.includes(status) ? status : 'send-unverified');
+        if (status !== 'ready') throw sendFailure(typeof status === 'string' && UI_STATUSES.includes(status) ? status : 'send-unverified');
         submittedText = text;
         timing?.('click', stageStarted);
       } catch (error) {
         provedNoDispatch = error instanceof PromptNotDispatched || error instanceof HeldTranscriptChanged ||
-          error instanceof PromptRejectedBeforeInsert;
+          error instanceof PromptRejectedBeforeInsert || error instanceof ConversationAppendedBeforeSend;
         throw error;
       } finally {
         await draft.dispose().catch(error => {
@@ -691,11 +887,17 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
           heldTranscript: { documentEpoch, bodies } });
         return !!snapshot && !snapshot.busy && !snapshot.pendingOutgoing;
       },
+      async readConversation(history, bodies, rows) {
+        const { documentEpoch } = baseline;
+        if (!documentEpoch) return;
+        return readReadySnapshot({ kind: 'read', history, checkReady: true,
+          heldTranscript: { documentEpoch, bodies, conversationRows: rows } });
+      },
     };
   }
   return { preflight, prepare, read, waitForChange, targetId,
     async resume(text: string) {
-      const { baseline, read, readReady, proveHeldTranscript } = await prepare(text);
-      return { baseline, read, readReady, proveHeldTranscript, waitForChange, targetId };
+      const { baseline, read, readReady, proveHeldTranscript, readConversation } = await prepare(text);
+      return { baseline, read, readReady, proveHeldTranscript, readConversation, waitForChange, targetId };
     } };
 }

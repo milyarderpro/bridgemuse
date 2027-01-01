@@ -10,7 +10,7 @@ import { excludeTurnsWithOldIds, hasHistory, readConfirmedCheckpoint, readExtern
 import { messageRecords } from './messages.ts';
 import { migrate } from './migrations.ts';
 import { conflict, integer, isIdentifier, text, transaction } from './sqlite.ts';
-import { GENERAL_DELIVERY_HELD, GENERAL_HELD_DELIVERY_RELEASED, GENERAL_SLOT_RELEASED, taskRecords, type Task } from './tasks.ts';
+import { GENERAL_CHAT_RELEASED, GENERAL_DELIVERY_HELD, GENERAL_HELD_DELIVERY_RELEASED, REPLY_PROVENANCE_HELD, taskRecords, type Task } from './tasks.ts';
 
 /** Opens the local store in a private directory with the caller's current trusted authorization policy. */
 export function openBridgeStore(path: string, access: AccountAccess, { readOnly = false } = {}) {
@@ -57,7 +57,7 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
         const task = tasks.getTask(principal, action.taskId);
         writePromptMapping(principal, task, receipt.outgoingId, checkpoint);
         writeOutcome(principal, action.actionId, receipt.claimToken, 'confirmed', receipt.outgoingId);
-        if (checkpoint.problemCode === 'reply-provenance-held' && tasks.isGeneralTextTask(principal, task.taskId)) {
+        if (checkpoint.problemCode === REPLY_PROVENANCE_HELD && tasks.isGeneralTextTask(principal, task.taskId)) {
           saveHoldNotice(task.taskId, 'observation');
         }
       });
@@ -71,12 +71,12 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
       database.prepare('INSERT INTO general_hold_notices (task_id, kind) VALUES (?, ?) ON CONFLICT DO NOTHING').run(taskId, kind);
     }
 
-    function holdGeneralObservation(principal: Principal, taskId: string, reason: 'observation-held' | 'reply-provenance-held') {
+    function holdGeneralObservation(principal: Principal, taskId: string, reason: 'observation-held' | typeof REPLY_PROVENANCE_HELD) {
       transaction(database, () => {
         const task = tasks.getTask(principal, taskId);
         expectGeneralText(principal, task);
         if (['completed', 'failed', 'cancelled'].includes(task.status) || tasks.isGeneralSlotReleased(principal, taskId) ||
-            task.problemCode === GENERAL_DELIVERY_HELD || task.problemCode === 'reply-provenance-held' ||
+            task.problemCode === GENERAL_DELIVERY_HELD || task.problemCode === REPLY_PROVENANCE_HELD ||
             task.problemCode === reason) return;
         const taskActions = actions.listTaskActions(principal, taskId);
         if (!taskActions.some(action => action.kind === 'prompt' && action.status !== 'failed')) return;
@@ -95,7 +95,7 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
         const task = tasks.getTask(principal, taskId);
         expectGeneralText(principal, task);
         if (['completed', 'failed', 'cancelled'].includes(task.status) || (task.problemCode !== 'observation-held' &&
-            task.problemCode !== 'reply-provenance-held' && task.problemCode !== GENERAL_DELIVERY_HELD)) return;
+            task.problemCode !== REPLY_PROVENANCE_HELD && task.problemCode !== GENERAL_DELIVERY_HELD)) return;
         const kind = database.prepare('UPDATE general_hold_notices SET claimed = 1 WHERE task_id = ? AND claimed = 0 RETURNING kind')
           .get(taskId)?.kind;
         if (kind === 'delivery' || kind === 'observation') return kind;
@@ -107,15 +107,17 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
       if (routes.getRoute(principal, task.conversationId).navigation.kind !== 'main') conflict();
       const ids = new Set<string>();
       const turns = new Set<string>();
-      const checkpoints: { rows: MessageIdentity[]; history: MessageIdentity[]; released: boolean; confirmed: boolean }[] = [];
+      const checkpoints: { rows: MessageIdentity[]; history: MessageIdentity[]; released: boolean; confirmed: boolean; trimThrough?: number;
+        cancelledUnsent?: true }[] = [];
       let heldHandoff: { taskId: string; targetId: string; outgoingId: string; turn: string;
-        externalBodies?: MessageBody[] } | undefined;
+        exactBodies?: MessageBody[]; conversationOnly?: true } | undefined;
       const conversationTasks = tasks.listTasks(principal, task.conversationId);
       if (requireLatest && tasks.latestGeneralTurn(principal, task.conversationId)?.taskId !== taskId) conflict();
       for (const previous of conversationTasks) {
         if (previous.queuePosition >= task.queuePosition) break;
         const heldDelivery = tasks.isHeldDeliverySlotReleased(principal, previous.taskId);
-        const released = heldDelivery || tasks.isGeneralSlotReleased(principal, previous.taskId);
+        const provenanceReleased = previous.problemCode === REPLY_PROVENANCE_HELD && tasks.isProvenanceSlotReleased(principal, previous.taskId);
+        const released = heldDelivery || provenanceReleased || tasks.isGeneralSlotReleased(principal, previous.taskId);
         if (!released && !['completed', 'cancelled', 'failed'].includes(previous.status)) conflict();
         const earlierActions = actions.listTaskActions(principal, previous.taskId);
         if (earlierActions.some(action => action.status === 'claimed' ||
@@ -129,7 +131,9 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
         if (!hasHistory(saved)) conflict();
         // Only discard a redundant baseline. A failed first prompt may still be our only transcript anchor.
         const prior = checkpoints.at(-1);
-        if (previous.status === 'cancelled' && prior?.released && isCancelledUnsentPrompt(principal, previous.taskId) &&
+        const cancelledUnsent = previous.status === 'cancelled' && (prior?.released || prior?.cancelledUnsent) &&
+          isCancelledUnsentPrompt(principal, previous.taskId);
+        if (cancelledUnsent && prior?.released &&
             prior.rows.length === saved.history.length && prior.rows.every((row, i) => sameIdentity(row, saved.history[i]))) continue;
         const rows = [...saved.history];
         if (prompt) {
@@ -142,17 +146,24 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
           ids.add(row.id);
           turns.add(row.turn);
         }
-        if (rows.length) checkpoints.push({ rows, history: saved.history, released, confirmed: !!prompt });
+        const anchor = provenanceReleased ? readProvenanceAnchor(principal, previous.taskId) : undefined;
+        if (rows.length) checkpoints.push({ rows, history: saved.history, released, confirmed: !!prompt, trimThrough: anchor?.trimThrough,
+          cancelledUnsent: cancelledUnsent ? true : undefined });
         const external = heldDelivery && readExternalContinuation(principal, previous.taskId);
         if (external) {
           if (!heldHandoff) conflict();
-          heldHandoff = { ...heldHandoff, targetId: external.targetId, externalBodies: external.bodies };
+          heldHandoff = { ...heldHandoff, targetId: external.targetId, exactBodies: external.bodies };
           const externalRows = [...external.history, ...external.pair];
           for (const row of externalRows) {
             ids.add(row.id);
             turns.add(row.turn);
           }
           checkpoints.push({ rows: externalRows, history: external.history, released: true, confirmed: true });
+        }
+        if (anchor) {
+          const [request] = anchor.bodies;
+          heldHandoff = { taskId: previous.taskId, targetId: anchor.targetId, outgoingId: request.id, turn: request.turn,
+            conversationOnly: true };
         }
       }
       return { exclusions: { ids: [...ids], turns: [...turns] }, checkpoints, heldHandoff };
@@ -195,7 +206,7 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
             (proof.keepDeliveryHeld && readExternalRow(taskId)) ||
             tasks.isGeneralSlotReleased(principal, taskId) ||
             database.prepare(`SELECT 1 FROM tasks WHERE conversation_id = ? AND task_id <> ?
-              AND status NOT IN ('completed', 'failed', 'cancelled') AND NOT (${GENERAL_SLOT_RELEASED})
+              AND status NOT IN ('completed', 'failed', 'cancelled') AND NOT (${GENERAL_CHAT_RELEASED})
               AND NOT (${GENERAL_HELD_DELIVERY_RELEASED})`)
               .get(task.conversationId, taskId)) conflict();
         const taskActions = actions.listTaskActions(principal, taskId);
@@ -246,6 +257,96 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
         ON CONFLICT (task_id) DO UPDATE SET checkpoint_revision = excluded.checkpoint_revision,
           message_versions = excluded.message_versions, deliveries = excluded.deliveries`)
         .run(task.taskId, task.checkpointRevision, messageVersions, deliveryCount);
+    }
+
+    function readProvenanceAnchor(principal: Principal, taskId: string) {
+      const task = tasks.getTask(principal, taskId);
+      expectGeneralText(principal, task);
+      const taskActions = actions.listTaskActions(principal, taskId);
+      const [prompt, ...deliveryActions] = taskActions;
+      if (task.status !== 'running' || task.problemCode !== REPLY_PROVENANCE_HELD || prompt?.kind !== 'prompt' ||
+          prompt.status !== 'confirmed' || !deliveryActions.length || deliveryActions.some(action => action.kind !== 'delivery' ||
+            action.status === 'claimed' || action.status === 'uncertain')) conflict();
+      const { history, outgoingId, turn, observation } = readConfirmedCheckpoint(JSON.parse(task.checkpoint ?? 'null'), prompt.evidence);
+      const following = observation?.following;
+      if (!following?.length || !observation) conflict();
+      const versions = messages.listMessages(principal, taskId);
+      const requests = versions.filter(row => row.role === 'requester');
+      const [request] = requests;
+      if (requests.length !== 1 || request.museMessageId !== outgoingId || request.position !== 0 || request.version !== 1 ||
+          request.content !== task.instruction) conflict();
+      const replies = new Map(versions.filter(row => row.role !== 'requester').map(row => [row.museMessageId, row]));
+      const taskDeliveries = deliveries.listDeliveries(principal, taskId);
+      if (!replies.size || taskDeliveries.some(({ source }) => {
+        if (source.kind !== 'message' && source.kind !== 'conversation-message') return true;
+        const reply = replies.get(source.museMessageId);
+        return !reply || (reply.role === 'conversation') !== (source.kind === 'conversation-message');
+      })) conflict();
+      const receipts = new Map(deliveryActions.map(action => [action.deliveryId, action.evidence]));
+      if (!observation.conversationCount) verifyConfirmedText(taskDeliveries, replies, receipts);
+      const outgoing: MessageBody = { id: outgoingId, turn, role: 'user', text: request.content };
+      const bodies: MessageBody[] = [outgoing];
+      const followingPositions = new Map(following.map((row, index) => [row.id, index]));
+      let lastPosition = -1;
+      for (const [position, reply] of [...replies.values()].entries()) {
+        const index = followingPositions.get(reply.museMessageId);
+        if (index === undefined || index <= lastPosition || reply.position !== position + 1) conflict();
+        const row = following[index];
+        bodies.push({ ...row, text: reply.content, ...(reply.role === 'conversation' ? { conversationOnly: true } : {}) });
+        lastPosition = index;
+      }
+      // Only previously classified and fully delivered rows may leave the visible window.
+      const allConfirmed = taskDeliveries.length === deliveryActions.length && deliveryActions.every(action => action.status === 'confirmed');
+      const firstUnknown = following.findIndex(row => !replies.has(row.id));
+      const trimThrough = history.length + 1 + (observation.conversationCount ?? (firstUnknown < 0 ? following.length : firstUnknown));
+      return { task, history, outgoing, following, rows: [...history, outgoing, ...following], bodies, replies, receipts,
+        targetId: observation.targetId, trimThrough, classified: !!observation.conversationCount, allConfirmed, lastPosition,
+        messageVersions: versions.length, taskDeliveries };
+    }
+
+    function verifyProvenanceReservation(principal: Principal, proof: ReturnType<typeof readProvenanceAnchor>, successorId?: string) {
+      const { task } = proof;
+      const fresh = readProvenanceAnchor(principal, task.taskId);
+      if (!isDeepStrictEqual(fresh, proof)) conflict();
+      const latest = tasks.latestGeneralTurn(principal, task.conversationId);
+      if (latest?.taskId !== (successorId ?? task.taskId) || (successorId && latest.status !== 'queued')) conflict();
+      if (principal.kind !== 'telegram' || tasks.listActiveGeneralTasks(principal, task.conversationId)
+        .some(active => active.taskId !== task.taskId && active.taskId !== successorId)) conflict();
+      return readEarlierGeneralHistory(principal, task.taskId).exclusions;
+    }
+
+    function stageProvenanceAppend(principal: Principal, proof: ReturnType<typeof readProvenanceAnchor>,
+      appended: MessageIdentity[], observed: (MessageIdentity | MessageBody)[], successorId?: string) {
+      transaction(database, () => {
+        const { task, history, outgoing, following, replies, targetId } = proof;
+        const knownIds = new Set(verifyProvenanceReservation(principal, proof, successorId).ids);
+        if ([outgoing, ...following, ...appended].some(row => knownIds.has(row.id))) conflict();
+        const next = [...following, ...appended];
+        const expected = [...(proof.classified ? [] : following.filter(row => !replies.has(row.id))), ...appended];
+        if (expected.length !== observed.length || expected.some((row, i) => !sameIdentity(row, observed[i]))) conflict();
+        let position = replies.size;
+        for (const row of observed) {
+          if (!('text' in row)) continue;
+          // Sending behind a later confirmed message would change Telegram's conversation order.
+          const index = next.findIndex(identity => identity.id === row.id);
+          if (index <= proof.lastPosition) conflict();
+          writeMessage(principal, { taskId: task.taskId, museMessageId: row.id, role: 'conversation',
+            position: ++position, version: 1, content: row.text });
+        }
+        writeTaskCheckpoint(principal, task.taskId, { expectedRevision: task.checkpointRevision, problemCode: REPLY_PROVENANCE_HELD,
+          checkpoint: JSON.stringify({ history, outgoingId: outgoing.id, turn: outgoing.turn,
+            observation: { targetId, following: next, conversationCount: next.length } }) });
+      });
+    }
+
+    function releaseProvenanceSlot(principal: Principal, proof: ReturnType<typeof readProvenanceAnchor>, successorId?: string) {
+      transaction(database, () => {
+        verifyProvenanceReservation(principal, proof, successorId);
+        if (!proof.classified || !proof.allConfirmed) conflict();
+        verifyConfirmedText(proof.taskDeliveries, proof.replies, proof.receipts);
+        saveSlotRelease(proof.task, proof.messageVersions, proof.taskDeliveries.length);
+        if (!tasks.isProvenanceSlotReleased(principal, proof.task.taskId)) conflict();
+      });
     }
 
     function readOperatorTurn(principal: TelegramPrincipal, taskId: string, kind: 'held' | 'external' | 'released-hold'): OperatorTurn {
@@ -399,6 +500,8 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
 
     return { ...records, ...actions, readTaskRecoverySnapshot, readEarlierGeneralHistory, confirmPrompt, reconcileObservedPrompt,
       releaseGeneralSlot, resumeReleasedGeneralSlot, holdGeneralObservation, claimGeneralHoldNotice,
+      readProvenanceAnchor: (principal: Principal, taskId: string) => readSnapshot(() => readProvenanceAnchor(principal, taskId)),
+      stageProvenanceAppend, releaseProvenanceSlot,
       readExternalContinuation, readReleasedExternalTurn, reconcileExternalContinuation,
       inspectExternalContinuation: (principal: TelegramPrincipal, taskId: string, external: OperatorTurn) =>
         readSnapshot(() => inspectExternalContinuation(principal, taskId, external)),

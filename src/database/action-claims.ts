@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { conversationRoutes, Navigation, Principal } from './conversation-routes.ts';
 import type { deliveryRecords } from './deliveries.ts';
 import { selectCurrentQuestion } from './messages.ts';
-import { GENERAL_DELIVERY_HELD, GENERAL_HELD_DELIVERY_RELEASED, GENERAL_SLOT_RELEASED, type taskRecords, type Task } from './tasks.ts';
+import { GENERAL_CHAT_RELEASED, GENERAL_DELIVERY_HELD, GENERAL_HELD_DELIVERY_RELEASED, type taskRecords, type Task } from './tasks.ts';
 import { conflict, denied, integer, nullableText, requireId, requireInteger, text, transaction, type Row } from './sqlite.ts';
 
 type ActionKind = 'create' | 'prompt' | 'choice' | 'delivery';
@@ -94,7 +94,7 @@ export function actionClaims(
     if (task.status !== 'queued' || task.problemCode !== null) conflict();
     const earlier = database.prepare(`SELECT 1 FROM tasks WHERE conversation_id = ? AND queue_position < ?
       AND status NOT IN ('completed', 'failed', 'cancelled')
-      AND NOT (? AND ((${GENERAL_SLOT_RELEASED}) OR (${GENERAL_HELD_DELIVERY_RELEASED})))`)
+      AND NOT (? AND ((${GENERAL_CHAT_RELEASED}) OR (${GENERAL_HELD_DELIVERY_RELEASED})))`)
       .get(task.conversationId, task.queuePosition, Number(isGeneralPrompt));
     if (earlier) conflict();
     const ready = database.prepare("SELECT count(*) AS total FROM files WHERE task_id = ? AND direction = 'input' AND state = 'stored'")

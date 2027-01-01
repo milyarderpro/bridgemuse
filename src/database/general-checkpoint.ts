@@ -8,6 +8,7 @@ export interface MessageIdentity {
 
 export interface MessageBody extends MessageIdentity {
   text: string;
+  conversationOnly?: true;
 }
 
 export function readExternalSuccessor(value: unknown) {
@@ -28,18 +29,19 @@ export class KnownHistoryUnverified extends Error {
   constructor(options?: ErrorOptions) { super(KNOWN_HISTORY_UNVERIFIED, options); }
 }
 
-const OBSERVED_HISTORY_WINDOW = 40;
+export const OBSERVED_HISTORY_WINDOW = 40;
 const MAX_LEADING_ASSISTANT_TRIM = 2;
 const MAX_LEADING_ASSISTANT_RELABELS = 2;
 /** Admission and recovery share the same bounded rollover proof; never trim the prompt or its replies. */
 export function retainedHistory(current: MessageIdentity[], proof: {
-  rows: MessageIdentity[]; history: MessageIdentity[]; confirmed: boolean; released: boolean;
+  rows: MessageIdentity[]; history: MessageIdentity[]; confirmed: boolean; released: boolean; trimThrough?: number;
 }, targetId?: string, allowAppendedReplies = false) {
   const { rows: known, history: previousBaseline, confirmed, released } = proof;
-  const spansWindow = released ? known.length >= OBSERVED_HISTORY_WINDOW : confirmed && previousBaseline.length === OBSERVED_HISTORY_WINDOW;
+  const spansWindow = released ? known.length >= OBSERVED_HISTORY_WINDOW || (allowAppendedReplies && proof.trimThrough !== undefined) :
+    confirmed && previousBaseline.length === OBSERVED_HISTORY_WINDOW;
   const rollover = !!targetId && spansWindow && current.length === OBSERVED_HISTORY_WINDOW;
   const trim = known.findIndex(row => row.id === current[0]?.id);
-  const allowedTrim = released ? trim <= previousBaseline.length : trim <= MAX_LEADING_ASSISTANT_TRIM &&
+  const allowedTrim = released ? trim <= (proof.trimThrough ?? previousBaseline.length) : trim <= MAX_LEADING_ASSISTANT_TRIM &&
     known.slice(0, trim).every(row => row.role === 'assistant');
   if (trim < 0 || (trim > 0 && (!rollover || !allowedTrim))) throw new KnownHistoryUnverified();
   let canRelabel = rollover;
@@ -47,7 +49,7 @@ export function retainedHistory(current: MessageIdentity[], proof: {
   for (const [index, row] of retained.entries()) {
     const visible = current[index];
     if (visible?.id !== row.id || visible.role !== row.role) throw new KnownHistoryUnverified();
-    canRelabel = canRelabel && row.role === 'assistant' && index < MAX_LEADING_ASSISTANT_RELABELS;
+    canRelabel = canRelabel && row.role === 'assistant' && index < MAX_LEADING_ASSISTANT_RELABELS && trim + index < previousBaseline.length;
     // When a group is clipped, Muse can regroup the entire leading assistant fragment
     // under its first remaining ID. Only history may regroup, never a prompt or its reply.
     const regrouped = rollover && trim > 0 && trim + index < previousBaseline.length &&
@@ -66,9 +68,21 @@ export function retainedHistory(current: MessageIdentity[], proof: {
   return { trim, length: retained.length };
 }
 
+/** Only the established leading history rollover can change retained identities. */
+export function readConversationAppend(current: MessageIdentity[], proof: {
+  rows: MessageIdentity[]; history: MessageIdentity[]; trimThrough: number;
+}, targetId: string) {
+  const { trim, length } = retainedHistory(current, { ...proof, confirmed: true, released: true }, targetId, true);
+  const appended = current.slice(length);
+  const knownIds = new Set(proof.rows.map(row => row.id));
+  if (!hasHistory({ history: current }) || appended.some(row => knownIds.has(row.id))) throw new KnownHistoryUnverified();
+  return { trim, appended };
+}
+
 export interface ChatObservation {
   targetId: string;
   following: MessageIdentity[];
+  conversationCount?: number;
 }
 
 export function isMessageIdentity(value: unknown): value is MessageIdentity {
@@ -93,7 +107,9 @@ export function hasHistory(value: unknown): value is { history: MessageIdentity[
 
 function isChatObservation(value: unknown): value is ChatObservation {
   return !!value && typeof value === 'object' && 'targetId' in value && isIdentifier(value.targetId) &&
-    'following' in value && Array.isArray(value.following) && value.following.every(row => isMessageIdentity(row) && row.role === 'assistant');
+    'following' in value && Array.isArray(value.following) && value.following.every(row => isMessageIdentity(row) && row.role === 'assistant') &&
+    (!('conversationCount' in value) || (typeof value.conversationCount === 'number' && Number.isSafeInteger(value.conversationCount) &&
+      value.conversationCount > 0 && value.conversationCount === value.following.length));
 }
 
 export function readConfirmedCheckpoint(value: unknown, outgoingId: unknown) {

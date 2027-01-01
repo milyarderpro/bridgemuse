@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { TelegramPrincipal } from '../../database/conversation-routes.ts';
-import { excludeTurnsWithOldIds, hasHistory, isMessageIdentity, sameIdentity, retainedHistory, KnownHistoryUnverified } from '../../database/general-checkpoint.ts';
-import type { Task } from '../../database/tasks.ts';
-import { HeldTranscriptChanged, PromptNotDispatched, PromptRejectedBeforeInsert, WorkspaceBlocked, type ChatMessage, type ChatSnapshot, type ChatTiming, type MainChat, type MessageExclusions, type MessageIdentity } from '../../muse/main-chat.ts';
+import { excludeTurnsWithOldIds, hasHistory, isMessageIdentity, readConversationAppend, sameIdentity, retainedHistory, KnownHistoryUnverified,
+  OBSERVED_HISTORY_WINDOW } from '../../database/general-checkpoint.ts';
+import { REPLY_PROVENANCE_HELD, type Task } from '../../database/tasks.ts';
+import { ConversationAppendedBeforeSend, HeldTranscriptChanged, PromptNotDispatched, PromptRejectedBeforeInsert, WorkspaceBlocked, type ChatMessage, type ChatSnapshot, type ChatTiming, type MainChat, type MessageExclusions, type MessageIdentity } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { BridgeStore } from './general.ts';
+import { recheckConversation, refreshConversation } from './provenance.ts';
+import type { DeliverText } from './text-delivery.ts';
 
 export interface PromptContext {
   principal: TelegramPrincipal;
@@ -19,7 +22,7 @@ export interface PromptContext {
 
 export { KnownHistoryUnverified, KNOWN_HISTORY_UNVERIFIED } from '../../database/general-checkpoint.ts';
 
-export const REPLY_PROVENANCE_HELD = 'reply-provenance-held';
+export { REPLY_PROVENANCE_HELD };
 const MAX_OUTGOING_HYDRATION_READS = 3;
 
 /** Require an append to the observed history, never just a matching last line. */
@@ -46,15 +49,25 @@ export function collectKnownExclusions(context: PromptContext): MessageExclusion
   return readKnownHistory(context).exclusions;
 }
 
-function verifyKnownHistory(context: PromptContext, history: MessageIdentity[], targetId?: string) {
+function isExactHistoryRollover(previous: MessageIdentity[], current: MessageIdentity[]) {
+  return previous.length > OBSERVED_HISTORY_WINDOW && current.length === OBSERVED_HISTORY_WINDOW &&
+    previous.slice(-OBSERVED_HISTORY_WINDOW).every((row, index) => sameIdentity(row, current[index]));
+}
+
+function verifyKnownHistory(context: PromptContext, history: MessageIdentity[], targetId?: string, proof = readKnownHistory(context)) {
   if (!hasHistory({ history })) throw new KnownHistoryUnverified();
-  const { exclusions, checkpoints, heldHandoff } = readKnownHistory(context);
+  const { exclusions, checkpoints, heldHandoff } = proof;
   if (heldHandoff && targetId !== heldHandoff.targetId) throw new KnownHistoryUnverified();
   const checkpointIds = new Set<string>();
   let current = history;
   let retainedEnd = 0;
-  for (const checkpoint of checkpoints.reverse()) {
+  for (const checkpoint of checkpoints.toReversed()) {
     for (const row of checkpoint.rows) checkpointIds.add(row.id);
+    // An unsent baseline adds no turn. Check its exact suffix and still verify the older release against the same view.
+    if (checkpoint.cancelledUnsent && targetId && isExactHistoryRollover(checkpoint.rows, current)) {
+      retainedEnd = current.length;
+      continue;
+    }
     const retained = retainedHistory(current, checkpoint, targetId);
     retainedEnd = Math.max(retainedEnd, retained.length);
     if (checkpoint.released) {
@@ -83,9 +96,9 @@ async function verifyHeldTurn(context: PromptContext, muse: ManagedChat, chat: M
   if (resumed.targetId !== chat.targetId || resumed.baseline.documentEpoch !== chat.baseline.documentEpoch) {
     throw new KnownHistoryUnverified();
   }
-  if (handoff.externalBodies) {
-    if (!await resumed.proveHeldTranscript?.(history, handoff.externalBodies)) throw new KnownHistoryUnverified();
-    return handoff.externalBodies;
+  if (handoff.exactBodies) {
+    if (!await resumed.proveHeldTranscript?.(history, handoff.exactBodies)) throw new KnownHistoryUnverified();
+    return handoff.exactBodies;
   }
   const snapshot = await resumed.readReady?.(history.slice(0, index), history[index], history.slice(index + 1));
   if (!snapshot || snapshot.busy || snapshot.pendingOutgoing || appendedMessages({ messages: history }, snapshot).length) {
@@ -101,59 +114,118 @@ async function verifyHeldTurn(context: PromptContext, muse: ManagedChat, chat: M
   return bodies;
 }
 
-export async function submitPrompt(context: PromptContext, muse: ManagedChat) {
+async function prepareSubmission(context: PromptContext, muse: ManagedChat, send?: DeliverText, expectedEpoch?: number, expectedTargetId?: string) {
   const { principal, task, store, signal } = context;
-  const { taskId, instruction } = task;
-  if (task.problemCode === REPLY_PROVENANCE_HELD) return;
   const preparedChat = await muse.prepare();
   if (context.receivedAt !== undefined) context.timing?.('prepared', context.receivedAt);
   if (signal.aborted) throw new Error('Stopping');
   const initial = preparedChat.baseline;
-  let known = verifyKnownHistory(context, initial.messages, initial.documentEpoch !== undefined ? preparedChat.targetId : undefined);
+  const initialProof = readKnownHistory(context);
+  const handoff = initialProof.heldHandoff;
+  let conversationHistoryLength: number | undefined;
+  const initialTarget = initial.documentEpoch !== undefined ? preparedChat.targetId : undefined;
+  if ((expectedTargetId !== undefined && (initialTarget !== expectedTargetId || initial.busy)) ||
+      (expectedEpoch !== undefined && initial.documentEpoch !== expectedEpoch)) throw new KnownHistoryUnverified();
+  if (handoff?.conversationOnly) {
+    if (!initialTarget || initialTarget !== handoff.targetId) throw new KnownHistoryUnverified();
+    const anchor = store.readProvenanceAnchor(principal, handoff.taskId);
+    const { trim } = readConversationAppend(initial.messages, anchor, initialTarget);
+    conversationHistoryLength = Math.max(0, anchor.history.length - trim);
+  } else verifyKnownHistory(context, initial.messages, initialTarget, initialProof);
   const refreshed = await preparedChat.wakeIfIdle?.(signal, context.timing);
   if (signal.aborted) throw new Error('Stopping');
   if (refreshed) {
     const { baseline, targetId } = refreshed;
     if (!targetId || targetId !== preparedChat.targetId || initial.documentEpoch === undefined ||
         baseline.documentEpoch !== initial.documentEpoch || baseline.busy) throw new KnownHistoryUnverified();
-    // Wake may clip the leading history, but must never add or change a retained row.
+    // Only an anchored conversation may accept appends or a leading relabel during wake.
     if (initial.messages.length || baseline.messages.length) {
-      const { trim } = retainedHistory(baseline.messages,
-        { rows: initial.messages, history: initial.messages, confirmed: false, released: true }, targetId);
-      if (!initial.messages.slice(trim).every((row, index) => sameIdentity(row, baseline.messages[index]))) {
-        throw new KnownHistoryUnverified();
+      if (handoff?.conversationOnly) {
+        readConversationAppend(baseline.messages, { rows: initial.messages, history: initial.messages.slice(0, conversationHistoryLength),
+          trimThrough: initial.messages.length }, targetId);
+      } else {
+        const { trim } = retainedHistory(baseline.messages,
+          { rows: initial.messages, history: initial.messages, confirmed: false, released: true }, targetId);
+        if (!initial.messages.slice(trim).every((row, index) => sameIdentity(row, baseline.messages[index]))) throw new KnownHistoryUnverified();
       }
     }
-    known = verifyKnownHistory(context, baseline.messages, targetId);
   }
   const chat = refreshed ?? preparedChat;
   const { baseline } = chat;
   const history = baseline.messages.map(({ id, turn, role }) => ({ id, turn, role }));
   const targetId = baseline.documentEpoch !== undefined ? chat.targetId : undefined;
-  const { exclusions, heldHandoff } = known;
-  const priorTurns = new Set([...exclusions.turns, ...history.map(row => row.turn)]);
-  const priorIds = new Set(exclusions.ids);
-  const heldBodies = heldHandoff && !signal.aborted ? await verifyHeldTurn(context, muse, chat, history, heldHandoff) : undefined;
+  let heldBodies;
+  if (handoff?.conversationOnly) {
+    if (!send) throw new KnownHistoryUnverified();
+    const conversation = await refreshConversation({ ...context, task: store.getTask(principal, handoff.taskId) }, chat, send, task.taskId);
+    heldBodies = conversation.bodies;
+    conversationHistoryLength = conversation.historyLength;
+  } else if (handoff) heldBodies = await verifyHeldTurn(context, muse, chat, history, handoff);
+  const { exclusions } = refreshed || handoff?.conversationOnly ? verifyKnownHistory(context, history, targetId) : initialProof;
   if (signal.aborted) throw new Error('Stopping');
-  const prepared = store.recordTaskCheckpoint(principal, taskId, {
-    expectedRevision: task.checkpointRevision, checkpoint: JSON.stringify({ history }), problemCode: null,
+  return { chat, baseline, history, targetId, exclusions, heldBodies, conversationOnly: handoff?.conversationOnly, conversationHistoryLength };
+}
+
+export async function submitPrompt(context: PromptContext, muse: ManagedChat, send?: DeliverText) {
+  const { principal, task, store, signal } = context;
+  const { taskId, instruction } = task;
+  if (task.problemCode === REPLY_PROVENANCE_HELD) return;
+  function prepareWithRechecks(expectedEpoch?: number, expectedTargetId?: string) {
+    return recheckConversation(signal, epoch => prepareSubmission(context, muse, send, epoch, expectedTargetId), expectedEpoch);
+  }
+  let submission = await prepareWithRechecks();
+  let prepared = store.recordTaskCheckpoint(principal, taskId, {
+    expectedRevision: task.checkpointRevision, checkpoint: JSON.stringify({ history: submission.history }), problemCode: null,
   });
   const claim = store.claimAction(principal, { kind: 'prompt', taskId }, randomUUID());
   if (!claim.won) return;
   const { action, claimToken } = claim;
-  try {
-    await chat.submit(instruction, signal, heldBodies, context.timing);
-    if (context.receivedAt !== undefined) context.timing?.('submitted', context.receivedAt);
-  } catch (error) {
-    if (error instanceof PromptNotDispatched || error instanceof HeldTranscriptChanged || error instanceof PromptRejectedBeforeInsert) {
-      const reason = error instanceof PromptRejectedBeforeInsert ? 'muse-rejected-before-insert' :
-        error instanceof HeldTranscriptChanged ? 'held-transcript-changed-before-send' : 'muse-logout-before-send';
-      store.cancelUnsentPrompt(principal, action.actionId, claimToken, reason);
-      throw error;
+  let retriedRollover = false;
+  while (true) {
+    try {
+      await submission.chat.submit(instruction, signal, submission.heldBodies, context.timing, submission.conversationOnly,
+        submission.conversationHistoryLength);
+      break;
+    } catch (error) {
+      const appendedBeforeSend = submission.conversationOnly && error instanceof ConversationAppendedBeforeSend;
+      const rolledBeforeInsert = !submission.conversationOnly && error instanceof PromptRejectedBeforeInsert &&
+        error.reason === 'idle-rollover-before-insert';
+      if (appendedBeforeSend || (rolledBeforeInsert && !retriedRollover)) {
+        // Keep the same claim and owner input; the adapter proved that no click ran.
+        try {
+          const { targetId, baseline: { documentEpoch } } = submission;
+          if (!targetId || documentEpoch === undefined) throw new KnownHistoryUnverified();
+          const fresh = await prepareWithRechecks(documentEpoch, targetId);
+          if (rolledBeforeInsert) {
+            if (!isExactHistoryRollover(submission.history, fresh.history)) throw new KnownHistoryUnverified();
+            retriedRollover = true;
+          } else if (!readConversationAppend(fresh.history, { rows: submission.history,
+            history: submission.history.slice(0, submission.conversationHistoryLength),
+            trimThrough: submission.history.length }, targetId).appended.length) throw new KnownHistoryUnverified();
+          submission = fresh;
+          prepared = store.recordTaskCheckpoint(principal, taskId, { expectedRevision: prepared.checkpointRevision,
+            checkpoint: JSON.stringify({ history: submission.history }), problemCode: null });
+        } catch (cause) {
+          store.cancelUnsentPrompt(principal, action.actionId, claimToken,
+            rolledBeforeInsert ? 'muse-rejected-before-insert' : 'held-transcript-changed-before-send');
+          throw cause;
+        }
+        continue;
+      }
+      if (error instanceof PromptNotDispatched || error instanceof HeldTranscriptChanged || error instanceof PromptRejectedBeforeInsert) {
+        const reason = error instanceof PromptRejectedBeforeInsert ? 'muse-rejected-before-insert' :
+          error instanceof HeldTranscriptChanged ? 'held-transcript-changed-before-send' : 'muse-logout-before-send';
+        store.cancelUnsentPrompt(principal, action.actionId, claimToken, reason);
+        throw error;
+      }
+      store.recordOutcome(principal, action.actionId, claimToken, 'uncertain');
+      throw new Error('Prompt outcome unknown');
     }
-    store.recordOutcome(principal, action.actionId, claimToken, 'uncertain');
-    throw new Error('Prompt outcome unknown');
   }
+  if (context.receivedAt !== undefined) context.timing?.('submitted', context.receivedAt);
+  const { chat, baseline, history, targetId, exclusions } = submission;
+  const priorTurns = new Set([...exclusions.turns, ...history.map(row => row.turn)]);
+  const priorIds = new Set([...exclusions.ids, ...history.map(row => row.id)]);
   try {
     let pending: MessageIdentity | undefined;
     let pendingFollowing: MessageIdentity[] | undefined;

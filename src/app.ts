@@ -11,7 +11,7 @@ import { WorkspaceBlocked } from './muse/main-chat.ts';
 import { createManagedChat } from './muse/managed-chat.ts';
 import { readGeneralText } from './telegram/general.ts';
 import { generalSender } from './telegram/delivery.ts';
-import { pollTelegram, type TelegramApi } from './telegram/polling.ts';
+import { classifyPollingFailure, pollTelegram, type TelegramApi } from './telegram/polling.ts';
 import { classifyGetMeFailure, readBotIdentity } from './telegram/bot-identity.ts';
 
 type PreflightMode = boolean | 'check';
@@ -38,7 +38,8 @@ export async function runApp(signal: AbortSignal, {
   const checkOnly = preflight === 'check';
   let telegramAgent: Agent | undefined;
   let workspaceStage: WorkspaceStage | undefined;
-  let stage: 'config' | 'transport' | 'getMe' | 'identity' | 'controller' | 'workspace' | 'service' = 'config';
+  let stage: 'config' | 'transport' | 'getMe' | 'identity' | 'controller' | 'workspace' | 'store' |
+    'startup-recovery' | 'polling' | 'receive' | 'worker-drain' | 'disconnect' = 'config';
   try {
     if (signal.aborted) throw new Error('Startup cancelled');
     const config = readConfig();
@@ -118,7 +119,7 @@ export async function runApp(signal: AbortSignal, {
         await muse.reconnectAtStartup?.();
         if (signal.aborted) return 0;
       }
-      stage = 'service';
+      stage = 'store';
       const path = fileURLToPath(new URL('../storage/private/bridge.sqlite', import.meta.url));
       using store = openStore(path, config.access);
       const send = generalSender(api, String(bot.id), config.ownerTelegramUserId);
@@ -128,22 +129,26 @@ export async function runApp(signal: AbortSignal, {
       const messaging = createMessaging({ store, access: config.access, muse, notify, send, signal: worker.signal, report,
         timing: timing ? (stage, start) => report(`BridgeMuse timing: ${stage} ${(performance.now() - start).toFixed(1)} ms`) : undefined });
       try {
+        stage = 'startup-recovery';
         const accepting = await messaging.prepareToPoll({ kind: 'telegram', botId: String(bot.id), senderUserId: config.ownerTelegramUserId,
           chatId: config.ownerTelegramUserId, chatType: 'private', location: { kind: 'main' } }, preflight);
         if (signal.aborted) return 0;
         if (preflight) report(accepting ? 'BridgeMuse preflight: ready to poll.' :
           'BridgeMuse preflight: recovery pending; do not send input.');
+        stage = 'polling';
         await pollTelegram(api, signal, async update => {
+          stage = 'receive';
           const input = readGeneralText(String(bot.id), update);
           if (input) await messaging.receive(input);
+          stage = 'polling';
         });
       } finally {
         signal.removeEventListener('abort', stopping);
         worker.abort();
-        await messaging.drain();
+        await messaging.drain().catch(error => { stage = 'worker-drain'; throw error; });
       }
     } finally {
-      await muse.disconnect();
+      await muse.disconnect().catch(error => { stage = 'disconnect'; throw error; });
     }
     return 0;
   } catch (error) {
@@ -152,6 +157,7 @@ export async function runApp(signal: AbortSignal, {
       return checkOnly ? 1 : 0;
     }
     const category = stage === 'getMe' ? classifyGetMeFailure(error) :
+      stage === 'polling' ? classifyPollingFailure(error) :
       stage === 'controller' && error instanceof ControllerAlreadyRunning ? 'already-running' :
       stage === 'workspace' && workspaceStage ? workspaceStage :
       stage === 'identity' ? 'mismatch' : 'unavailable';

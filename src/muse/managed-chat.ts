@@ -11,7 +11,7 @@ import { observeMuse } from './muse-session.ts';
 import { bindMainChat, prepareMainChat, WorkspaceBlocked, type ChatPage, type MainChat, type SendProblem, type UiStatus } from './main-chat.ts';
 
 type RecoveryStore = Parameters<typeof planTaskRecovery>[0]['store'] & Pick<ReturnType<typeof openBridgeStore>, 'isGeneralSlotReleased'>;
-export type ChatObserver = Pick<MainChat, 'read' | 'readReady' | 'proveHeldTranscript' | 'waitForChange' | 'targetId'> & {
+export type ChatObserver = Pick<MainChat, 'read' | 'readReady' | 'proveHeldTranscript' | 'readConversation' | 'waitForChange' | 'targetId'> & {
   resume?(text: string): Promise<ChatObserver & Pick<MainChat, 'baseline'>>;
 };
 

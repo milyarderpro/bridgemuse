@@ -129,6 +129,11 @@ export async function mirrorReplies(context: PromptContext, accepted: {
         }
       }
       const { following, replies } = verifyTurn(snapshot);
+      const priorFollowing = observed ?? [];
+      const hasLateUnlinked = released && replies.some(row => row.turn !== outgoing.turn &&
+        following.indexOf(row) >= priorFollowing.length &&
+        priorFollowing.some(prior => prior.turn === row.turn && mirrored.get(prior.id) !== undefined));
+      if (hasLateUnlinked && checkpointTarget !== observation?.targetId) throw new Error('Late reply target unverified');
       if (released) {
         const changed = snapshot.busy || following.length !== observed?.length ||
           replies.some(row => 'text' in row && mirrored.get(row.id) !== row.text);
@@ -150,7 +155,7 @@ export async function mirrorReplies(context: PromptContext, accepted: {
       }
       const newUnlinked = unlinked.filter(row => !verifiedUnlinked.has(row.id));
       // Persist the hold even when shutdown races with an in-flight read.
-      if (unlinked.some(row => !canReadUnlinked || (verifiedUnlinked.has(row.id) && !('text' in row)))) {
+      if (hasLateUnlinked || unlinked.some(row => !canReadUnlinked || (verifiedUnlinked.has(row.id) && !('text' in row)))) {
         store.holdGeneralObservation(principal, task.taskId, REPLY_PROVENANCE_HELD);
         throw new Error('Turn changed');
       }

@@ -142,7 +142,7 @@ test('an explicit insert rejection cancels its claimed prompt with no uncertain 
   const { task } = admitted;
   await assert.rejects(submitPrompt({ store, principal, task, signal: { aborted: false } }, {
     async prepare() {
-      return { baseline: { messages: [], busy: false }, async submit() { throw new PromptRejectedBeforeInsert('Insert blocked: chat-changed'); },
+      return { baseline: { messages: [], busy: false }, async submit() { throw new PromptRejectedBeforeInsert('chat-changed'); },
         async read() { return assert.fail('No prompt inserted'); }, async waitForChange() {} };
     },
     async disconnect() {},

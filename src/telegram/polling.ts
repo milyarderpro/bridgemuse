@@ -14,6 +14,15 @@ export interface TelegramApi extends Pick<Api, 'getUpdates'> {
   deleteMessage?: Api['deleteMessage'];
 }
 
+export function classifyPollingFailure(error: unknown) {
+  if (error instanceof HttpError) return 'transport';
+  if (!(error instanceof GrammyError)) return 'unexpected';
+  if (error.error_code === 429) return 'rate-limited';
+  if (error.error_code === 409) return 'conflict';
+  if (error.error_code >= 500 && error.error_code < 600) return 'telegram-unavailable';
+  return 'api-rejected';
+}
+
 /** Advance the offset only after the receiver has persisted its decision. */
 export async function pollTelegram(api: TelegramApi, signal: AbortSignal,
   receive: (update: Update) => Promise<void>): Promise<void> {

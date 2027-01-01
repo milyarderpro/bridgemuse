@@ -36,6 +36,11 @@ const GENERAL_RELEASE_SNAPSHOT = `status = 'running' AND EXISTS (
 export const GENERAL_SLOT_RELEASED = `${GENERAL_RELEASE_SNAPSHOT} AND problem_code IS NULL
   AND NOT EXISTS (SELECT 1 FROM action_claims WHERE task_id = tasks.task_id AND status <> 'confirmed')`;
 
+export const REPLY_PROVENANCE_HELD = 'reply-provenance-held';
+export const GENERAL_PROVENANCE_SLOT_RELEASED = `${GENERAL_RELEASE_SNAPSHOT} AND problem_code IS '${REPLY_PROVENANCE_HELD}'
+  AND NOT EXISTS (SELECT 1 FROM action_claims WHERE task_id = tasks.task_id AND status <> 'confirmed')`;
+export const GENERAL_CHAT_RELEASED = `(${GENERAL_SLOT_RELEASED}) OR (${GENERAL_PROVENANCE_SLOT_RELEASED})`;
+
 export const GENERAL_DELIVERY_HELD = 'telegram-delivery-held';
 export const GENERAL_HELD_DELIVERY_RELEASED = `${GENERAL_RELEASE_SNAPSHOT} AND problem_code IS '${GENERAL_DELIVERY_HELD}'
   AND EXISTS (SELECT 1 FROM action_claims WHERE task_id = tasks.task_id AND kind = 'prompt' AND status = 'confirmed')
@@ -136,7 +141,7 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
   function listActiveGeneralTasks(principal: TelegramPrincipal, conversationId: string): Task[] {
     if (principal.kind !== 'telegram' || routes.getRoute(principal, conversationId).navigation.kind !== 'main') denied();
     return database.prepare(`${selectTask} WHERE conversation_id = ? AND status IN ('queued', 'running', 'waiting-input')
-      AND NOT (${GENERAL_SLOT_RELEASED}) AND NOT (${GENERAL_HELD_DELIVERY_RELEASED})
+      AND NOT (${GENERAL_CHAT_RELEASED}) AND NOT (${GENERAL_HELD_DELIVERY_RELEASED})
       AND ${GENERAL_TEXT_ORIGIN} ORDER BY queue_position`).all(conversationId).map(readTask);
   }
 
@@ -173,6 +178,11 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
       !!database.prepare(`SELECT 1 FROM tasks WHERE task_id = ? AND (${GENERAL_HELD_DELIVERY_RELEASED})`).get(taskId);
   }
 
+  function isProvenanceSlotReleased(principal: Principal, taskId: string): boolean {
+    return isGeneralTextTask(principal, taskId) &&
+      !!database.prepare(`SELECT 1 FROM tasks WHERE task_id = ? AND (${GENERAL_PROVENANCE_SLOT_RELEASED})`).get(taskId);
+  }
+
   function enqueueTask(principal: Principal, input: TaskInput): Task {
     routes.getRoute(principal, input.conversationId);
     validateTask(principal, input);
@@ -182,7 +192,7 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
 
   function occupiedGeneralSlot(conversationId: string, allowHeldDelivery: 'none' | 'external' | 'all') {
     return database.prepare(`SELECT problem_code FROM tasks WHERE conversation_id = ?
-      AND status NOT IN ('completed', 'failed', 'cancelled') AND NOT (${GENERAL_SLOT_RELEASED})
+      AND status NOT IN ('completed', 'failed', 'cancelled') AND NOT (${GENERAL_CHAT_RELEASED})
       AND NOT ((${GENERAL_HELD_DELIVERY_RELEASED}) AND (? = 'all' OR (? = 'external' AND EXISTS (
         SELECT 1 FROM general_external_successors WHERE task_id = tasks.task_id)))) LIMIT 1`)
       .get(conversationId, allowHeldDelivery, allowHeldDelivery);
@@ -301,6 +311,6 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
   }
 
   return { admitGeneral, admitGeneralOperatorProbe, enqueueTask, getTask, listTasks, listQueue, listActiveGeneralTasks, isCancelledUnsentPrompt,
-    isGeneralTextTask, isGeneralSlotReleased, isHeldDeliverySlotReleased, latestGeneralTurn, finishTask, recordTaskCheckpoint,
+    isGeneralTextTask, isGeneralSlotReleased, isHeldDeliverySlotReleased, isProvenanceSlotReleased, latestGeneralTurn, finishTask, recordTaskCheckpoint,
     writeTaskCheckpoint, writeTaskOutcome };
 }

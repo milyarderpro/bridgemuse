@@ -1,11 +1,12 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import { excludeTurnsWithOldIds, readConfirmedCheckpoint, retainedHistory, sameIdentity } from '../../database/general-checkpoint.ts';
-import type { ChatMessage, MessageIdentity } from '../../muse/main-chat.ts';
+import { WorkspaceBlocked, type ChatMessage, type MessageIdentity } from '../../muse/main-chat.ts';
 import { proveExternalContinuation } from '../../recovery/external-continuation.ts';
 import { appendedMessages, collectKnownExclusions, REPLY_PROVENANCE_HELD, type PromptContext } from './prompt.ts';
 import { mirrorReplies, READY_STABILITY_MS, sameIdleSnapshot, type IdleObserver } from './replies.ts';
 import { deliverStoredReply, isStoredReplyDelivered, retryDeadline, type DeliverText } from './text-delivery.ts';
+import { recheckConversation, refreshConversation } from './provenance.ts';
 
 function waitForRetry(waitMs: number, signal: AbortSignal | undefined): Promise<void> {
   return new Promise(resolve => {
@@ -162,7 +163,15 @@ export async function recoverGeneralTask(context: PromptContext, muse: ManagedCh
       return;
     }
   }
-  if (task.problemCode === REPLY_PROVENANCE_HELD) throw new Error('Reply provenance held');
+  if (task.problemCode === REPLY_PROVENANCE_HELD) {
+    try {
+      await recoverProvenanceSlot(context, muse, send);
+    } catch (error) {
+      if (error instanceof WorkspaceBlocked) throw error;
+      throw new Error('Reply provenance held', { cause: error });
+    }
+    return;
+  }
   const prompt = actions.find(action => action.kind === 'prompt');
   if (task.status !== 'running' || prompt?.status !== 'confirmed' || !task.checkpoint || !muse.recover ||
       actions.some(action => (action.kind !== 'prompt' && action.kind !== 'delivery') ||
@@ -205,4 +214,17 @@ export async function recoverGeneralTask(context: PromptContext, muse: ManagedCh
   const snapshot = await chat.read(history, identity, observation?.following, exclusions);
   await mirrorReplies(context, { chat, snapshot, baseline: { messages: history }, observation, exclusions,
     outgoing }, send);
+}
+
+async function recoverProvenanceSlot(context: PromptContext, muse: ManagedChat, send: DeliverText) {
+  const { store, principal, task, signal } = context;
+  const proof = store.readProvenanceAnchor(principal, task.taskId);
+  const chat = await muse.recover?.(store, principal, task.taskId);
+  const resume = chat?.resume?.bind(chat);
+  if (chat?.targetId !== proof.targetId || !resume || signal.aborted) throw new Error('Provenance target unverified');
+  await recheckConversation(signal, async documentEpoch => {
+    const resumed = await resume(proof.outgoing.text);
+    if (documentEpoch !== undefined && documentEpoch !== resumed.baseline.documentEpoch) throw new Error('Provenance document changed');
+    await refreshConversation(context, resumed, send);
+  });
 }

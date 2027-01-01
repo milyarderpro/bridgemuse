@@ -13,9 +13,13 @@ import type { CloseCapableBrowser } from '../../src/browser/owned-browser-genera
 import type { OwnerAlert } from '../../src/browser/session-control.ts';
 import { parseTelegramConfig } from '../../src/config/telegram.ts';
 import { openBridgeStore } from '../../src/database/bridge-store.ts';
+import { REPLY_PROVENANCE_HELD } from '../../src/database/tasks.ts';
+import { refreshConversation } from '../../src/features/messaging/provenance.ts';
+import { createMessaging } from '../../src/features/messaging/service.ts';
 import { bindManagedChat } from '../../src/muse/managed-chat.ts';
-import { bindMainChat, HeldTranscriptChanged, inspectMainChat, inspectMuseConnection, prepareMainChat, PromptNotDispatched, PromptRejectedBeforeInsert, type ChatPage } from '../../src/muse/main-chat.ts';
+import { bindMainChat, ConversationAppendedBeforeSend, HeldTranscriptChanged, inspectMainChat, inspectMuseConnection, prepareMainChat, PromptNotDispatched, PromptRejectedBeforeInsert, type ChatPage } from '../../src/muse/main-chat.ts';
 import { readGeneralText } from '../../src/telegram/general.ts';
+import { owner, trustedAccess } from '../database/fixtures.ts';
 
 class MessageElement {
   nodeType = 1;
@@ -144,7 +148,7 @@ function composer(marked = false, rows: object[] = [], columns: MessageElement[]
   let draft: unknown;
   const inspect = (operation: { kind: string; [key: string]: unknown }, receipt?: unknown) => {
     return runInNewContext(`(${inspectMainChat.toString()})(operation, receipt)`, {
-      window: scope, HTMLButtonElement: Control, HTMLTextAreaElement: Editor, HTMLElement: MessageElement, Event,
+      window: scope, HTMLButtonElement: Control, HTMLTextAreaElement: Editor, HTMLElement: MessageElement, Element: MessageElement, Event,
       operation, receipt,
     });
   };
@@ -502,6 +506,352 @@ test('the exact continuation read and final Send protect two consecutive transcr
   assert.equal(effects.clicks, 0);
 });
 
+test('held transcript proof checks the delivered body without reading later text or widgets', () => {
+  const outgoing = { id: 'out', role: 'user', turn: 'prompt', text: 'Prompt' } as const;
+  const answer = { id: 'answer', role: 'assistant', turn: 'new', text: '0123456789' } as const;
+  const marked = message(answer.id, answer.role, answer.turn);
+  marked.additionalSelectors.push('[data-message-item]');
+  marked.childNodes.push(new MessageElement('[data-hatch-plain-text]', answer.text));
+  const late = message('late', 'assistant', 'new');
+  late.additionalSelectors.push('[data-message-item]');
+  class UnprovenBody extends MessageElement {
+    override get innerText(): never { return assert.fail('read unproven body'); }
+  }
+  late.childNodes.push(new UnprovenBody('[data-hatch-plain-text]', 'x'.repeat(453)));
+  const widget = new UnprovenBody('[data-message-id]');
+  widget.dataset = { messageId: 'widget', messageRole: 'assistant', messageTurnId: 'new' };
+  for (let index = 0; index < 4; index++) widget.childNodes.push(new MessageElement('button'));
+  const rows = [message(outgoing.id, outgoing.role, outgoing.turn, outgoing.text), marked, late, widget];
+  const { inspect, state, effects } = composer(true, rows);
+  const history = rows.map(row => ({ id: row.dataset.messageId, turn: row.dataset.messageTurnId, role: row.dataset.messageRole }));
+  const proof = { kind: 'read', history, checkReady: true,
+    heldTranscript: { bodies: [outgoing, answer], documentEpoch: state.timeOrigin } };
+  const snapshot = inspect(proof);
+  assert.ok(snapshot && typeof snapshot === 'object' && 'messages' in snapshot);
+  assert.equal(JSON.stringify(snapshot.messages), JSON.stringify(history));
+  assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
+});
+
+test('conversation reads marked text and proves a control-only row without reading its labels', () => {
+  const marked = message('marked', 'assistant', 'any-turn');
+  marked.additionalSelectors.push('[data-message-item]');
+  marked.childNodes.push(new MessageElement('[data-hatch-plain-text]', 'Daily text'));
+  class UnreadableControl extends MessageElement {
+    override get innerText(): never { return assert.fail('read a control label'); }
+  }
+  const widget = message('widget', 'assistant', 'other-turn');
+  widget.childNodes.push(new UnreadableControl('button'));
+  const rows = [marked, widget];
+  const { inspect, state, effects } = composer(true, rows);
+  const history = rows.map(({ dataset }) => ({ id: dataset.messageId, turn: dataset.messageTurnId, role: dataset.messageRole }));
+  const proof = { kind: 'read', checkReady: true, history,
+    heldTranscript: { documentEpoch: state.timeOrigin, bodies: [], conversationRows: history } };
+  const snapshot = inspect(proof);
+  assert.ok(snapshot && typeof snapshot === 'object' && 'messages' in snapshot);
+  assert.equal(JSON.stringify(snapshot.messages), JSON.stringify([{ ...history[0], text: 'Daily text' }, history[1]]));
+  widget.childNodes.push(new UnreadableControl('span'));
+  widget.childNodes[1].childNodes.push(new UnreadableControl('img'));
+  assert.equal(inspect(proof), undefined);
+  assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
+});
+
+test('managed conversation stages only the presentation text and proves the saved body beside media', async () => {
+  const prompt = { id: 'prompt', role: 'user', turn: 'owner-turn', text: 'First prompt' } as const;
+  const answer = { id: 'answer', role: 'assistant', turn: 'assistant-turn', text: 'First answer' } as const;
+  const textIdentity = { id: 'daily-text', role: 'assistant', turn: 'daily-turn' } as const;
+  const mediaIdentity = { ...textIdentity, id: 'daily-media' };
+  const text = 'A'.repeat(424);
+  const label = 'L'.repeat(27);
+  const textNode = (value: string) => Object.assign(new MessageElement('text', value), { nodeType: 3 });
+  const element = (tag: string, ...children: MessageElement[]) => Object.assign(new MessageElement(tag), { childNodes: children });
+  class UnreadableControl extends MessageElement {
+    override get innerText(): never { return assert.fail('read a presentation control'); }
+  }
+  const control = (selector: string, ...children: MessageElement[]) => Object.assign(new UnreadableControl('button'), {
+    childNodes: children, additionalSelectors: [selector],
+  });
+  const presentation = (identity: typeof textIdentity | typeof mediaIdentity, rowText = '') => {
+    const row = message(identity.id, identity.role, identity.turn, rowText);
+    row.additionalSelectors.push('div', '[data-message-item]', 'div[data-message-item][data-message-has-presentation]');
+    return row;
+  };
+  const stream = new MessageElement('div', text);
+  stream.additionalSelectors.push('[data-hatch-markdown-streaming]', 'div[dir][data-hatch-markdown-streaming]');
+  stream.childNodes.push(element('p', element('strong', textNode(text))));
+  const body = element('div', element('div', element('div', stream)));
+  body.additionalSelectors.push('div[data-hatch-assistant-message-body]');
+  const action = control('button[type][aria-disabled]', element('span', textNode(label)));
+  const excludedAction = element('div', element('div', element('div', element('div', action))));
+  excludedAction.additionalSelectors.push('div[data-copy-exclude]');
+  const marked = presentation(textIdentity, `${text}\n${label}`);
+  marked.childNodes.push(body, excludedAction, control('button[aria-label="More options"]'));
+  const media = presentation(mediaIdentity);
+  const mediaButton = control('button[data-hatch-thread-media]', element('img'), element('div'));
+  const mediaContent = element('div', element('div', element('span', mediaButton), element('div')));
+  const toolbar = element('div', element('div', ...Array.from({ length: 3 }, () => control('button', element('svg', element('path'))))));
+  toolbar.additionalSelectors.push('div[data-copy-exclude]');
+  media.childNodes.push(element('div', element('div', mediaContent, toolbar)));
+  const first = message(answer.id, answer.role, answer.turn);
+  first.additionalSelectors.push('[data-message-item]');
+  first.childNodes.push(new MessageElement('[data-hatch-plain-text]', answer.text));
+  const rows = [message(prompt.id, prompt.role, prompt.turn, prompt.text), first, marked, media];
+  const { inspect, effects, buttons, send } = composer(true, rows);
+  let draft: ReturnType<typeof inspectMainChat>;
+  const page: ChatPage = {
+    async evaluate(probe: unknown, operation?: unknown, handle?: unknown) {
+      assert.equal(probe, inspectMainChat);
+      assert.ok(operation && typeof operation === 'object' && 'kind' in operation && typeof operation.kind === 'string');
+      return structuredClone(inspect({ ...operation, kind: operation.kind }, handle ? draft : undefined));
+    },
+    async evaluateHandle(probe, operation) {
+      assert.equal(probe, inspectMainChat);
+      draft = inspect(operation);
+      buttons.push(send);
+      return { async evaluate(read) { return read(draft); }, async dispose() {} };
+    },
+  };
+  const workspace = { page, profileId: 'profile-a', targetId: 'original' };
+  const ready = async () => ({ status: 'ready' as const, page: workspace });
+  const chat = await bindMainChat({ recheckReadyPage: ready, recheckDraftPage: ready }, workspace, () => true).prepare();
+  assert.ok(chat.readConversation);
+  const principal = owner('bot-a', { kind: 'main' });
+  using store = openBridgeStore(':memory:', trustedAccess());
+  const { conversationId } = store.saveRoute(principal, { conversationId: 'general', profileId: workspace.profileId, title: 'General' });
+  const admitted = store.admitGeneral(principal, { conversationId, updateId: 1, messageId: 1, text: prompt.text });
+  assert.equal(admitted.decision, 'accepted');
+  const { taskId } = admitted.task;
+  const promptClaim = store.claimAction(principal, { kind: 'prompt', taskId }, 'seed');
+  assert.ok(promptClaim.won);
+  const { messages: history } = chat.baseline;
+  store.confirmPrompt(principal, { actionId: promptClaim.action.actionId, claimToken: promptClaim.claimToken, outgoingId: prompt.id }, {
+    expectedRevision: 0, problemCode: null, checkpoint: JSON.stringify({ history: [], outgoingId: prompt.id, turn: prompt.turn,
+      observation: { targetId: workspace.targetId, following: history.slice(1) } }),
+  });
+  store.saveMessage(principal, { taskId, museMessageId: answer.id, role: 'conversation', position: 1, version: 1, content: answer.text });
+  const delivery = store.prepareDelivery(principal, { taskId, deliveryId: 'first-answer', version: 1, part: 0,
+    source: { kind: 'conversation-message', museMessageId: answer.id }, telegramTextPart: { kind: 'send', text: answer.text } });
+  const deliveryClaim = store.claimAction(principal, { kind: 'delivery', deliveryId: delivery.deliveryId }, 'seed');
+  assert.ok(deliveryClaim.won);
+  store.recordOutcome(principal, deliveryClaim.action.actionId, deliveryClaim.claimToken, 'confirmed', '1');
+  store.holdGeneralObservation(principal, taskId, REPLY_PROVENANCE_HELD);
+  const { task, bodies } = store.readProvenanceAnchor(principal, taskId);
+  const candidates = [textIdentity, mediaIdentity];
+  const read = () => chat.readConversation?.(history, bodies, candidates);
+  for (const [parent, unsafe] of [[body, textNode('stray text')], [excludedAction, element('button')],
+    [mediaContent, textNode('stray text')], [mediaButton, element('a')], [toolbar, element('button')]] as const) {
+    parent.childNodes.push(unsafe);
+    assert.equal(await read(), undefined);
+    parent.childNodes.pop();
+  }
+  stream.visible = false;
+  assert.equal(await read(), undefined);
+  stream.visible = true;
+  assert.deepEqual(structuredClone((await read())?.messages.slice(-2)), [{ ...textIdentity, text }, mediaIdentity]);
+  const sent: string[] = [];
+  const signal = new AbortController().signal;
+  await refreshConversation({ store, principal, task, signal }, chat, async (_, body) => { sent.push(body); return '2'; });
+  assert.deepEqual(sent, [text]);
+  const saved = store.readProvenanceAnchor(principal, taskId);
+  assert.deepEqual(saved.bodies.at(-1), { ...textIdentity, conversationOnly: true, text });
+  assert.ok(store.isProvenanceSlotReleased(principal, taskId));
+  assert.ok(await chat.readConversation(history, saved.bodies, []));
+  assert.equal(await chat.readConversation(history, [...bodies, { ...textIdentity, conversationOnly: true, text: `${text}\n${label}` }], []), undefined);
+  assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
+  await chat.submit('Next prompt', signal, saved.bodies, undefined, true, 0);
+  assert.deepEqual(effects, { writes: 1, inputs: 1, clicks: 1 });
+});
+
+for (const mode of ['exact rollover', 'changed row', 'changed after guard', 'changed target', 'changed document', 'lost insert receipt', 'lost click receipt',
+  'persisted cancellation', 'persisted cancellation with changed row'] as const) {
+  test(`ordinary General submission after a released turn handles late rollover (${mode})`, async t => {
+    const access = trustedAccess();
+    const principal = owner('bot-a', { kind: 'main' });
+    using store = openBridgeStore(':memory:', access);
+    const { conversationId } = store.saveRoute(principal, { conversationId: 'general', profileId: 'profile-a', title: 'General' });
+    const rows = Array.from({ length: 40 }, (_, index) => message(`history-${index}`, 'assistant', `old-${index}`));
+    const { inspect, state, editor, effects } = composer(false, rows);
+    const stop = new globalThis.AbortController();
+    t.after(() => stop.abort());
+    const sent: string[] = [], notices: string[] = [], diagnostics: string[] = [], dispatched: string[] = [];
+    const insertionClaims: { id: string; historyLength: number }[] = [];
+    const persisted = mode.startsWith('persisted');
+    let rolloverSeen = false;
+    let woke = false;
+    let draft: ReturnType<typeof inspectMainChat>;
+    const page: ChatPage = {
+      async evaluate(probe: unknown, operation?: unknown, handle?: unknown) {
+        assert.equal(probe, inspectMainChat);
+        assert.ok(operation && typeof operation === 'object' && 'kind' in operation && typeof operation.kind === 'string');
+        const result = inspect({ ...operation, kind: operation.kind }, handle ? draft : undefined);
+        if (operation.kind === 'send' && result === 'ready') {
+          const index = dispatched.push(editor.value);
+          rows.push(message(`owner-${index}`, 'user', `turn-${index}`, editor.value),
+            message(`reply-${index}`, 'assistant', `turn-${index}`, `Answer ${index}`));
+          editor.draft = '';
+          if (index === 2 && mode === 'lost click receipt') throw new Error('Synthetic lost click response');
+        }
+        return structuredClone(result);
+      },
+      async evaluateHandle(probe, operation) {
+        assert.equal(probe, inspectMainChat);
+        const latest = store.latestGeneralTurn(principal, conversationId);
+        assert.ok(latest);
+        const [action] = store.listTaskActions(principal, latest.taskId);
+        assert.equal(action.status, 'claimed');
+        if (operation.text === 'Next owner input') {
+          insertionClaims.push({ id: action.actionId, historyLength: operation.baseline.messages.length });
+          if (!persisted && !rolloverSeen) {
+            assert.equal(woke, true);
+            assert.equal(rows.length, 42);
+            rows.splice(0, 2); // After wake's refreshed snapshot, before the actual DOM insertion guard.
+            if (mode === 'changed row') rows[5] = message('unknown', 'user', 'unrelated');
+            rolloverSeen = true;
+          }
+        }
+        draft = inspect(operation);
+        if (draft === 'idle-rollover-before-insert') {
+          assert.deepEqual(effects, { writes: 1, inputs: 1, clicks: 1 });
+          if (mode === 'changed after guard') rows[0].dataset.messageTurnId = 'changed-visible-label';
+          if (mode === 'changed target') workspace = { ...workspace, targetId: 'replacement' };
+          if (mode === 'changed document') state.timeOrigin++;
+          if (mode === 'lost insert receipt') throw new Error('Synthetic lost insert response');
+        }
+        return { async evaluate(read) { return read(draft); }, async dispose() {} };
+      },
+    };
+    let workspace = { page, profileId: 'profile-a', targetId: 'original' };
+    const ready = async () => ({ status: 'ready' as const, page: workspace });
+    const service = createMessaging({ store, access, signal: stop.signal, report() {}, async notify(text) { notices.push(text); },
+      async send(_, text) { sent.push(text); return String(sent.length); },
+      muse: {
+        async prepare() {
+          const bound = bindMainChat({ recheckReadyPage: ready, recheckDraftPage: ready }, workspace, () => true, code => diagnostics.push(code));
+          const chat = await bound.prepare();
+          return { ...chat, async wakeIfIdle() {
+            if (rows.length !== 42 || woke) return;
+            woke = true;
+            return bound.prepare();
+          } };
+        },
+        async disconnect() {},
+      },
+    });
+    const input = (id: number, text: string) => ({ principal, updateId: id, messageId: id, text });
+    await service.receive(input(1, 'First owner input'));
+    await service.drain();
+    const [first] = store.listTasks(principal, conversationId);
+    assert.ok(store.isGeneralSlotReleased(principal, first.taskId));
+    assert.deepEqual(sent, ['Answer 1']);
+    let cancelledId: string | undefined;
+    if (persisted) {
+      const cancelled = store.admitGeneral(principal, { conversationId, updateId: 2, messageId: 2, text: 'Stale cancelled input' });
+      assert.equal(cancelled.decision, 'accepted');
+      cancelledId = cancelled.task.taskId;
+      const history = rows.map(({ dataset }) => ({ id: dataset.messageId, turn: dataset.messageTurnId, role: dataset.messageRole }));
+      history[0].turn = 'retired-label'; // Nonredundant checkpoint; the old leading row is no longer rendered.
+      store.recordTaskCheckpoint(principal, cancelledId, { expectedRevision: 0, checkpoint: JSON.stringify({ history }), problemCode: null });
+      const claim = store.claimAction(principal, { kind: 'prompt', taskId: cancelledId }, 'old-worker');
+      assert.ok(claim.won);
+      store.cancelUnsentPrompt(principal, claim.action.actionId, claim.claimToken, 'muse-rejected-before-insert');
+      assert.equal(store.latestGeneralTurn(principal, conversationId)?.taskId, first.taskId);
+      rows.splice(0, 2);
+      if (mode === 'persisted cancellation with changed row') rows[0].dataset.messageTurnId = 'changed-visible-label';
+      await service.receive(input(2, 'Stale cancelled input'));
+    }
+    const next = input(3, 'Next owner input');
+    await service.receive(next);
+    await service.drain();
+    await service.receive(next);
+    const task = store.listTasks(principal, conversationId).at(-1);
+    assert.ok(task);
+    assert.equal(task.instruction, next.text);
+    const matches = mode === 'exact rollover' || mode === 'persisted cancellation';
+    const uncertain = mode === 'lost insert receipt' || mode === 'lost click receipt';
+    const actions = store.listTaskActions(principal, task.taskId).filter(row => row.kind === 'prompt');
+    assert.deepEqual(actions.map(({ status, attempt }) => [status, attempt]), mode === 'persisted cancellation with changed row' ? [] :
+      [[matches ? 'confirmed' : uncertain ? 'uncertain' : 'failed', 1]]);
+    assert.deepEqual(dispatched, matches || mode === 'lost click receipt' ? ['First owner input', next.text] : ['First owner input']);
+    assert.deepEqual(sent, matches ? ['Answer 1', 'Answer 2'] : ['Answer 1']);
+    assert.deepEqual(insertionClaims.map(row => row.historyLength), mode === 'persisted cancellation with changed row' ? [] :
+      mode === 'persisted cancellation' ? [40] : mode === 'exact rollover' || mode === 'lost click receipt' ? [42, 40] : [42]);
+    assert.ok(insertionClaims.every(({ id }) => id === actions[0]?.actionId));
+    assert.deepEqual(diagnostics, mode === 'changed row' ? ['chat-changed'] : mode === 'lost insert receipt' ? ['draft-unverified'] :
+      persisted ? [] : mode === 'lost click receipt' ? ['idle-rollover-before-insert', 'page-evaluation'] : ['idle-rollover-before-insert']);
+    if (matches) {
+      assert.ok(store.isGeneralSlotReleased(principal, task.taskId));
+      assert.deepEqual(notices, []);
+    } else assert.equal(notices.length, 1);
+    if (cancelledId) {
+      assert.equal(store.getTask(principal, cancelledId).status, 'cancelled');
+      assert.equal(store.listTaskActions(principal, cancelledId)[0].evidence, 'muse-rejected-before-insert');
+    }
+    stop.abort();
+    await service.drain();
+  });
+}
+
+for (const mode of ['verified', 'foreign draft', 'document changed', 'interior relabel', 'unknown user', 'lost evaluation'] as const) {
+  test(`conversation Send rechecks the owned draft after Stop (${mode})`, async () => {
+    const rows = Array.from({ length: 40 }, (_, index) => message(`old-${index}`, 'assistant', `turn-${index}`));
+    const { inspect, state, buttons, send, effects, editor } = composer(true, rows);
+    const text = 'Owner input';
+    let draft: ReturnType<typeof inspectMainChat>;
+    let checkedBusy = false;
+    let insertions = 0;
+    const page: ChatPage = {
+      async evaluate(probe: unknown, operation?: unknown, handle?: unknown) {
+        assert.equal(probe, inspectMainChat);
+        assert.ok(operation && typeof operation === 'object' && 'kind' in operation && typeof operation.kind === 'string');
+        if (operation.kind === 'send' && state.busy) {
+          assert.ok(handle);
+          const status = inspect({ ...operation, kind: 'send' }, draft);
+          assert.equal(status, 'conversation-busy'); // Stop is visible and Send is still absent.
+          assert.deepEqual(effects, { writes: 1, inputs: 1, clicks: 0 });
+          checkedBusy = true;
+          state.busy = false;
+          if (mode === 'foreign draft') editor.draft = 'Owner-edited draft';
+          if (mode === 'document changed') state.timeOrigin++;
+          if (mode === 'lost evaluation') throw new Error('Response lost');
+          return status;
+        }
+        return inspect({ ...operation, kind: operation.kind }, handle ? draft : undefined);
+      },
+      async evaluateHandle(probe, operation) {
+        assert.equal(probe, inspectMainChat);
+        draft = inspect(operation);
+        if (++insertions === 1) {
+          state.busy = true;
+          rows.splice(0, 2);
+          rows[0].dataset.messageTurnId = 'leading-one';
+          rows[1].dataset.messageTurnId = 'leading-two';
+          if (mode === 'interior relabel') rows[3].dataset.messageTurnId = 'interior';
+          rows.push(message('first-append', mode === 'unknown user' ? 'user' : 'assistant', 'independent'),
+            message('second-append', 'assistant', 'another-turn'));
+        } else buttons.push(send);
+        return { async evaluate(read) { return read(draft); }, async dispose() {} };
+      },
+    };
+    const workspace = { page, profileId: 'profile', targetId: 'original' };
+    const ready = async () => ({ status: 'ready' as const, page: workspace });
+    const chat = bindMainChat({ recheckReadyPage: ready, recheckDraftPage: ready }, workspace, () => true);
+    const signal = new AbortController().signal;
+    const initial = await chat.prepare();
+    await assert.rejects(initial.submit(text, signal, [], undefined, true, 36), mode === 'verified' ? ConversationAppendedBeforeSend :
+      mode === 'lost evaluation' ? /Send unconfirmed: page-evaluation/ : HeldTranscriptChanged);
+    assert.equal(checkedBusy, true);
+    if (mode === 'verified') {
+      assert.equal(editor.value, '');
+      assert.deepEqual(effects, { writes: 2, inputs: 2, clicks: 0 });
+      const refreshed = await chat.prepare();
+      await refreshed.submit(text, signal, [], undefined, true, 34);
+      assert.deepEqual(effects, { writes: 3, inputs: 3, clicks: 1 });
+    } else {
+      assert.equal(editor.value, mode === 'foreign draft' ? 'Owner-edited draft' : text);
+      assert.deepEqual(effects, { writes: 1, inputs: 1, clicks: 0 });
+    }
+  });
+}
+
 test('a silent binding change inside DOM evaluation invalidates both baseline and composer snapshots', async () => {
   const { inspect } = composer(true);
   let stable = true;
@@ -770,7 +1120,7 @@ for (const [change, reason] of [
     const reachedInsert = Number(change !== 'target before insertion' && !logoutBeforeDraft);
     const inserted = change === 'history before insert' ? 0 : reachedInsert;
     assert.equal(disposals, reachedInsert);
-    assert.deepEqual(reports, inserted && reason ? [reason] : []);
+    assert.deepEqual(reports, reachedInsert && reason ? [reason] : []);
     assert.deepEqual(alerts, reason === 'muse-login-required' ? [{ profileId: profile.profileId, reason }] : []);
     if (change === 'logged out') {
       assert.deepEqual(await session.ensureExistingReady(profile.profileId), { status: 'blocked', reason: 'manual-login-paused' });

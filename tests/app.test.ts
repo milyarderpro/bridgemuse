@@ -1050,6 +1050,27 @@ test('one grammY poller verifies identity and stops on shutdown', async () => {
   assert.deepEqual(calls, ['getMe', 'getUpdates']);
 });
 
+for (const stage of ['polling', 'receive'] as const) test(`runtime diagnostics identify ${stage} without private data`, async () => {
+  const config = parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile');
+  using store = openBridgeStore(':memory:', config.access);
+  const reports: string[] = [];
+  const result = await runApp(new AbortController().signal, {
+    readConfig: () => config, openStore: () => store, report: line => reports.push(line),
+    workspace: () => ({ async prepare() { return assert.fail('Unexpected browser'); }, async disconnect() {} }),
+    transport: token => ({
+      async getMe() { return { id: 123, is_bot: true }; },
+      async sendMessage() { return assert.fail('Unexpected delivery'); },
+      async getUpdates() {
+        if (stage === 'polling') throw new GrammyError(token, { ok: false, error_code: 409, description: token }, 'getUpdates', { token });
+        store.close();
+        return [incoming(1, token)];
+      },
+    }),
+  });
+  assert.equal(result, 1);
+  assert.deepEqual(reports, [stage === 'polling' ? 'BridgeMuse: polling (conflict).' : 'BridgeMuse: receive (unavailable).']);
+});
+
 test('startup reports fixed diagnostics without exposing errors, payloads or identity', async () => {
   for (const [scenario, label] of [
     ['config', 'config (unavailable)'], ['transport', 'transport (unavailable)'],

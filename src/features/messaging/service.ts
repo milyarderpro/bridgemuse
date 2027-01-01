@@ -6,7 +6,7 @@ import { BusyChat, WorkspaceBlocked } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { GeneralText } from '../../telegram/general.ts';
 import { admitGeneralText, type BridgeStore } from './general.ts';
-import { KNOWN_HISTORY_UNVERIFIED, KnownHistoryUnverified, submitPrompt, type PromptContext } from './prompt.ts';
+import { KNOWN_HISTORY_UNVERIFIED, KnownHistoryUnverified, REPLY_PROVENANCE_HELD, submitPrompt, type PromptContext } from './prompt.ts';
 import { mirrorReplies, type IdleObserver } from './replies.ts';
 import type { DeliverText } from './text-delivery.ts';
 import { findHeldDeliveryCandidate, recoverGeneralTask, recoverStoredDelivery, releaseHeldDeliverySlot } from './recover.ts';
@@ -19,6 +19,7 @@ const UNSENT = 'BridgeMuse: pesan belum dikirim. Periksa sesi dan editor Muse.';
 const RESUMED_UNSENT = 'BridgeMuse: sesi Muse siap. Pesan ini belum dikirim; silakan kirim ulang.';
 const MANUAL_LOGIN_WINDOW_MS = 120_000;
 const MANUAL_LOGIN_RECHECK_MS = 2_000;
+const CONVERSATION_RECHECK_MS = 1_000;
 
 function needsManualLogin(error: unknown) {
   return error instanceof WorkspaceBlocked && error.reason === 'muse-login-required';
@@ -43,10 +44,13 @@ export function createMessaging(options: {
   let manualLogin: { original?: PromptContext; checking: boolean } | undefined;
   let idle: { stop: AbortController; done: Promise<void>; unchanged: () => Promise<boolean>; restart: () => void } | undefined;
   let restoringRelease: Promise<void> | undefined;
+  let restoringConversation: Promise<void> | undefined;
+  let conversationWatch: NodeJS.Timeout | undefined;
   let needsReleaseProof = false;
 
   function startWorker(work: Promise<void>) {
-    const worker = work.catch(() => report('messaging: operation held')).finally(() => workers.delete(worker));
+    const worker = work.catch(error => report(needsManualLogin(error) ? 'messaging: worker login held' :
+      needsReconnect(error) ? 'messaging: worker workspace held' : 'messaging: worker failed')).finally(() => workers.delete(worker));
     workers.add(worker);
     return worker;
   }
@@ -121,6 +125,18 @@ export function createMessaging(options: {
     }
   }
 
+  function watchConversation(principal: TelegramPrincipal, taskId: string) {
+    clearTimeout(conversationWatch);
+    if (signal.aborted) return;
+    conversationWatch = setTimeout(() => {
+      if (signal.aborted || manualLogin || workers.size) return;
+      const route = store.findTelegramRoute(principal);
+      if (route && store.latestGeneralTurn(principal, route.conversationId)?.taskId === taskId) {
+        recoverAtStartup(principal, 'input');
+      }
+    }, CONVERSATION_RECHECK_MS).unref();
+  }
+
   function recoverAtStartup(principal: TelegramPrincipal, trigger: 'startup' | 'preflight' | 'input' = 'startup') {
     if (restoringRelease) return restoringRelease;
     const route = store.findTelegramRoute(principal);
@@ -131,43 +147,63 @@ export function createMessaging(options: {
     if (!task || !store.isGeneralTextTask(principal, task.taskId)) return;
     const released = store.isGeneralSlotReleased(principal, task.taskId);
     const heldReleased = store.isHeldDeliverySlotReleased(principal, task.taskId);
-    if (!tasks.length && !released && !heldReleased) return;
-    // Wait briefly for a previously released slot or an unsent reservation to be restored.
+    const provenance = task.problemCode === REPLY_PROVENANCE_HELD;
+    const provenanceReleased = provenance && store.isProvenanceSlotReleased(principal, task.taskId);
+    if (!tasks.length && !released && !heldReleased && !provenanceReleased) return;
+    // Wait for a released slot, a verifiable hold or an unsent reservation to be restored.
     // Unresolved work keeps the usual slot guard.
     const unsent = task.status === 'queued' && !store.listTaskActions(principal, task.taskId).length;
     const context = { store, principal, task, signal, report };
     const heldDelivery = !!findHeldDeliveryCandidate(context);
-    if (trigger === 'input' && !heldDelivery && !needsReleaseProof) return;
+    if (trigger === 'input' && !heldDelivery && !provenance && !needsReleaseProof) return;
+    if (provenance && muse.hasWorkspace?.() === false) {
+      needsReleaseProof = provenanceReleased;
+      return;
+    }
     if (heldDelivery && trigger === 'startup' && muse.hasWorkspace?.() === false) {
       needsReleaseProof = heldReleased;
       startWorker(notifyHold(context));
       return;
     }
-    const restoreBeforePolling = released || unsent || heldDelivery;
+    const restoreBeforePolling = released || unsent || heldDelivery || provenance;
     let heldRestored = false;
     const recovery = (async () => {
-      await notifyHold(context);
+      if (!provenance) await notifyHold(context);
       if (heldDelivery) {
         await recoverHeldDelivery(context, trigger === 'startup' ? undefined : true);
         heldRestored = true;
-      } else await recover(context);
+      } else {
+        try {
+          await recover(context);
+        } catch (error) {
+          if (provenance || store.getTask(principal, task.taskId).problemCode !== REPLY_PROVENANCE_HELD) throw error;
+          await recover(context);
+        }
+        if (store.isProvenanceSlotReleased(principal, task.taskId)) heldRestored = true;
+      }
     })();
     const worker = startWorker(recovery.catch(async () => {
       if (signal.aborted || store.isGeneralSlotReleased(principal, task.taskId)) return;
       if (heldDelivery) report('messaging: held delivery handoff unverified');
       hold(context);
+      if (store.getTask(principal, task.taskId).problemCode === REPLY_PROVENANCE_HELD) {
+        report('messaging: reply provenance held');
+      }
       await notifyHold(context);
     }).finally(async () => {
       if (restoreBeforePolling) restoringRelease = undefined;
+      if (restoringConversation === worker) restoringConversation = undefined;
       if (unsent && !signal.aborted && store.getTask(principal, task.taskId).status === 'cancelled') {
         await recoverAtStartup(principal, trigger);
       } else if (restoreBeforePolling) {
         needsReleaseProof = !idle && !signal.aborted && (store.isGeneralSlotReleased(principal, task.taskId) ||
-          (heldReleased && !heldRestored));
+          ((heldReleased || store.isProvenanceSlotReleased(principal, task.taskId)) && !heldRestored));
       }
+      if (store.isProvenanceSlotReleased(principal, task.taskId)) watchConversation(principal, task.taskId);
     }));
     if (restoreBeforePolling) {
       restoringRelease = worker;
+      if (provenance) restoringConversation = worker;
       return worker;
     }
   }
@@ -175,10 +211,9 @@ export function createMessaging(options: {
   async function prepareToPoll(principal: TelegramPrincipal, preflight = false) {
     const restore = recoverAtStartup(principal, preflight ? 'preflight' : 'startup');
     if (!restore) return canAcceptInput(principal);
-    // Recovery can run into a busy turn or need manual login. Never wait indefinitely before polling.
-    const ready = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+    // Do not pull queued updates while a restoration still owns admission. Manual login has its own deadline.
     const stopped = Promise.withResolvers<void>();
-    using listener = addAbortListener(ready, () => stopped.resolve());
+    using listener = addAbortListener(signal, () => stopped.resolve());
     await Promise.race([restore, stopped.promise]);
     return canAcceptInput(principal);
   }
@@ -205,6 +240,11 @@ export function createMessaging(options: {
     const idleSignal = AbortSignal.any([signal, stop.signal]);
     const done = observe(idleSignal, immediate).catch(async () => {
       if (idleSignal.aborted || store.isGeneralSlotReleased(context.principal, context.task.taskId)) return;
+      if (store.getTask(context.principal, context.task.taskId).problemCode === REPLY_PROVENANCE_HELD) {
+        idle = undefined;
+        recoverAtStartup(context.principal);
+        return;
+      }
       hold(context);
       await notifyHold(context);
     }).catch(() => report('messaging: idle observation held'));
@@ -219,7 +259,7 @@ export function createMessaging(options: {
         // The last edit can land between idle checks without changing the message ID.
         if (signal.aborted || !await previous.unchanged()) throw new KnownHistoryUnverified();
       }
-      const accepted = await submitPrompt(context, muse);
+      const accepted = await submitPrompt(context, muse, options.send);
       if (accepted) await mirrorReplies(context, { ...accepted, live: true }, options.send,
         (observe, unchanged) => observeIdle(context, observe, unchanged));
     } catch (error) {
@@ -240,6 +280,10 @@ export function createMessaging(options: {
           else previous.restart();
         }
       } else {
+        if (snapshot.task.problemCode === REPLY_PROVENANCE_HELD && !signal.aborted) {
+          await recoverAtStartup(principal);
+          return;
+        }
         if (!signal.aborted && confirmed && (loginRequired || needsReconnect(error))) {
           try {
             await recover(context, loginRequired);
@@ -297,6 +341,10 @@ export function createMessaging(options: {
       try {
         await recoverGeneralTask(original, muse, options.send,
           (observe, unchanged) => observeIdle(original, observe, unchanged));
+        if (store.isProvenanceSlotReleased(original.principal, original.task.taskId)) {
+          needsReleaseProof = false;
+          watchConversation(original.principal, original.task.taskId);
+        }
       } catch (error) {
         if (needsManualLogin(error)) manualLogin ??= { original, checking: false };
         hold(original);
@@ -307,6 +355,20 @@ export function createMessaging(options: {
 
   async function receive(input: GeneralText) {
     const receivedAt = performance.now();
+    const { principal } = input;
+    if (principal.location.kind === 'main' && access.resolveTelegramBinding(principal.botId, principal.senderUserId, principal.chatType)) {
+      // Do not persist a rejection for an update waiting on an in-flight append observation.
+      if (restoringConversation && !manualLogin) await restoringConversation;
+      else if (!manualLogin && !workers.size) {
+        const route = store.findTelegramRoute(principal);
+        const latest = route && store.latestGeneralTurn(principal, route.conversationId);
+        if (latest?.problemCode === REPLY_PROVENANCE_HELD &&
+            (needsReleaseProof || !store.isProvenanceSlotReleased(principal, latest.taskId))) {
+          await recoverAtStartup(principal, 'input');
+        }
+      }
+      if (signal.aborted) return;
+    }
     const pending = manualLogin;
     const result = admitGeneralText(store, access, input, !!pending || !!restoringRelease || needsReleaseProof);
     if (pending && result?.decision === 'held' && !pending.checking) {
@@ -319,6 +381,7 @@ export function createMessaging(options: {
     }
     if (result?.decision === 'busy') return notify(BUSY);
     if (result?.decision !== 'accepted') return;
+    clearTimeout(conversationWatch);
     // The durable slot is occupied before the first browser await. Polling can reject the next update now.
     const previous = idle;
     idle = undefined;
