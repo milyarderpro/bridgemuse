@@ -16,6 +16,7 @@ node_modules/
 dist/
 coverage/
 *.tsbuildinfo
+.bun-*.so
 
 # Reviewed research sources and fixtures are versioned.
 # Keep runtime output, private downloads and the nested SDK clone local.
