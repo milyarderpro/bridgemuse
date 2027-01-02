@@ -54,7 +54,7 @@ Setiap fitur diawali dengan contoh penggunaan. Percakapan dan nama bot hanya ilu
 
 **Batas yang menahan integrasi**
 
-- **Respons bot:** Dalam simulasi di cabang tiket, hilangnya bukti pengiriman balasan penolakan masih bisa menahan pesan berikutnya bahkan setelah restart. Perubahan draf sebelum klik juga bisa memicu pemberitahuan tidak pasti meski klik terbukti tidak terjadi. Respons bot nyata saat Muse belum siap belum terbukti.
+- **Respons bot:** Di cabang tiket, simulasi menunjukkan pesan aman berikutnya tetap diproses meski bukti pengiriman balasan hilang, termasuk setelah restart. Draf yang berubah sebelum klik juga tetap utuh dan mendapat balasan standar. Review menemukan jalur penghentian aplikasi yang bisa mencatat balasan sebagai terkirim padahal bot belum mengirimnya. Kandidat belum digabung dan respons bot nyata saat Muse belum siap belum terbukti.
 - **Penautan:** Muse menampilkan ID pesan, tetapi belum ada bukti yang mengikat identitas chat utama dengan batas awal riwayatnya. Penautan, pencerminan dan pengiriman lewat desain baru masih ditahan agar riwayat lama tidak ikut tersalin dan pesan tidak salah tujuan.
 - **Akhir pesan:** Dalam uji nyata, teks masih bertambah setelah penanda streaming berubah menjadi `false` dan kedua tombol Stop hilang. Verifikasi ditahan sampai ada bukti baru tentang akhir tiap pesan atau contoh pekerjaan latar yang bisa diulang. Kesiapan editor saat pekerjaan itu berlangsung belum terbukti. Mode pratinjau tidak disetujui.
 
