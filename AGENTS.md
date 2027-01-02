@@ -54,6 +54,11 @@ Hindari `tid`, `data2` atau `processData()` bila nama bisa menjelaskan maksudnya
 - Saat review, telusuri alur yang berubah dari input sampai hasil dan tesnya. Bandingkan perubahan dengan modul terkait dan rapikan duplikasi aturan sebelum menyatakan fitur selesai. Jika fungsi bersama berubah, uji juga alur lain yang terdampak.
 - Risiko tinggi seperti akses tanpa izin, salah tujuan, kehilangan data atau aksi ganda wajib mendapat review independen. Simulasi tidak menggantikan integrasi yang disyaratkan.
 
+**Izin uji nyata FT01:** Owner mengizinkan agen pelaksana FT01 menggunakan profil browser Muse asli dan bot Telegram privat yang dikonfigurasi di nonproduksi. Lakukan tindakan yang diperlukan untuk riset dan pengujian FT01, termasuk uji berulang, tanpa meminta izin ulang dalam lingkup ini sampai izin dicabut.
+
+- **Jangan logout dari Muse atau melakukan tindakan yang dapat menghapus sesi login**, termasuk menghapus cookie autentikasi atau mereset profil. Jika sesi kedaluwarsa sendiri, minta Owner login manual.
+- Pastikan profil, bot dan chat privat tujuan benar serta hanya satu pelaksana memakai sesi. Patuhi batas §7. Catat hasil uji nyata terpisah dari simulasi, termasuk kegagalan dan skenario yang belum terbukti, tanpa data privat.
+
 ## 7. Alur kerja Matt Pocock
 
 [BRIDGEMUSE.md](BRIDGEMUSE.md) adalah satu-satunya dokumen yang perlu dibaca Owner. Catat keputusan produk yang disepakati, status fitur dan batas yang berdampak pada Owner di sana. Gunakan GitHub Issues untuk spesifikasi yang siap diterbitkan, tiket, dependensi dan status pekerjaan teknis. Ikuti cakupan permintaan Owner. Pilih jalur sesuai pekerjaan:
