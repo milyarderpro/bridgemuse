@@ -59,6 +59,7 @@ export async function runApp(signal: AbortSignal, {
       return checkOnly ? 1 : 0;
     }
     async function notify(text: string) {
+      if (signal.aborted) return;
       await api.sendMessage(config.ownerTelegramUserId, text);
     }
     stage = 'controller';
