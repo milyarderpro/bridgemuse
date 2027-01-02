@@ -9,6 +9,7 @@ const STARTUP_BATCH_SIZE = 10;
 const MAX_STARTUP_BATCHES = 4;
 
 class StartupBacklogRemaining extends Error {}
+class InvalidUpdateBatch extends Error {}
 
 export interface TelegramApi extends Pick<Api, 'getUpdates'> {
   getMe(signal: AbortSignal): Promise<{ id: number; is_bot: boolean }>;
@@ -23,6 +24,7 @@ export interface TelegramApi extends Pick<Api, 'getUpdates'> {
 
 export function classifyPollingFailure(error: unknown) {
   if (error instanceof StartupBacklogRemaining) return 'startup-backlog-remaining';
+  if (error instanceof InvalidUpdateBatch) return 'invalid-update-batch';
   if (error instanceof HttpError) return 'transport';
   if (!(error instanceof GrammyError)) return 'unexpected';
   if (error.error_code === 429) return 'rate-limited';
@@ -31,9 +33,25 @@ export function classifyPollingFailure(error: unknown) {
   return 'api-rejected';
 }
 
-/** Advance the offset only after the receiver has persisted its decision. */
+function nextBatchOffset(updates: unknown, offset: number): number {
+  if (!Array.isArray(updates)) throw new InvalidUpdateBatch();
+  let nextOffset = offset;
+  for (const update of updates) {
+    if (!update || typeof update !== 'object' || Array.isArray(update) || !('update_id' in update)) {
+      throw new InvalidUpdateBatch();
+    }
+    const id: unknown = update.update_id;
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(id + 1)) {
+      throw new InvalidUpdateBatch();
+    }
+    nextOffset = Math.max(nextOffset, id + 1);
+  }
+  return nextOffset;
+}
+
+/** Validate the entire batch first, and acknowledge it only after every decision is durable. */
 export async function pollTelegram(api: TelegramApi, signal: AbortSignal,
-  receive: (update: Update, isStartupBacklog: boolean) => Promise<void>): Promise<void> {
+  receive: (update: Update, isStartupBacklog: boolean) => Promise<void>, onAdmissionReady?: () => void): Promise<void> {
   let offset = 0;
   let failures = 0;
   let isCatchingUp = true;
@@ -59,9 +77,11 @@ export async function pollTelegram(api: TelegramApi, signal: AbortSignal,
     }
     failures = 0;
     if (signal.aborted) return;
+    const nextOffset = nextBatchOffset(updates, offset);
     if (isCatchingUp && updates.length === 0) {
       // Only a successful empty response at the current offset establishes the admission boundary.
       isCatchingUp = false;
+      onAdmissionReady?.();
     } else if (isCatchingUp) {
       if (startupBatches >= MAX_STARTUP_BATCHES) throw new StartupBacklogRemaining();
       startupBatches++;
@@ -69,7 +89,7 @@ export async function pollTelegram(api: TelegramApi, signal: AbortSignal,
     for (const update of updates) {
       if (signal.aborted) return;
       await receive(update, isCatchingUp);
-      offset = Math.max(offset, update.update_id + 1);
     }
+    offset = nextOffset;
   }
 }

@@ -10,7 +10,8 @@ import { eligibleGeneralReplies, hasHistory, readCheckpointWorkspace, readConfir
 import { messageRecords } from './messages.ts';
 import { migrate } from './migrations.ts';
 import { conflict, integer, isIdentifier, text, transaction } from './sqlite.ts';
-import { GENERAL_DELIVERY_HELD, GENERAL_PROMPT_SLOT_RELEASED, REPLY_PROVENANCE_HELD, taskRecords, type Task } from './tasks.ts';
+import { GENERAL_DELIVERY_HELD, GENERAL_PROMPT_SLOT_RELEASED, REPLY_PROVENANCE_HELD, taskRecords,
+  type GeneralRejectionNotice, type Task } from './tasks.ts';
 
 /** Opens the local store in a private directory with the caller's current trusted authorization policy. */
 export function openBridgeStore(path: string, access: AccountAccess, { readOnly = false } = {}) {
@@ -719,14 +720,68 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
       });
     }
 
+    function armRejectedTaskNotice(task: Task) {
+      database.prepare(`UPDATE telegram_updates SET notice_state = 'pending' WHERE task_id = ? AND notice_state IS NULL`)
+        .run(task.taskId);
+    }
+
+    function cancelUnstartedPrompt(principal: TelegramPrincipal, taskId: string) {
+      transaction(database, () => {
+        const task = tasks.getTask(principal, taskId);
+        if (task.status !== 'queued' || actions.listTaskActions(principal, taskId).length) conflict();
+        armRejectedTaskNotice(writeTaskOutcome(principal, taskId, 'cancelled'));
+      });
+    }
+
     function cancelUnsentPrompt(principal: Principal, actionId: string, claimToken: string,
-      reason: 'muse-logout-before-send' | 'held-transcript-changed-before-send' | 'muse-rejected-before-insert' | 'muse-send-disabled' = 'muse-logout-before-send') {
+      reason: 'muse-logout-before-send' | 'held-transcript-changed-before-send' | 'muse-rejected-before-insert' |
+        'muse-send-disabled' | 'muse-send-missing' | 'muse-control-lost-before-send' = 'muse-logout-before-send') {
       transaction(database, () => {
         const action = actions.getAction(principal, actionId);
         if (action.kind !== 'prompt' || action.status !== 'claimed' || tasks.getTask(principal, action.taskId).status !== 'queued') conflict();
         writeOutcome(principal, actionId, claimToken, 'failed', reason);
-        writeTaskOutcome(principal, action.taskId, 'cancelled');
+        armRejectedTaskNotice(writeTaskOutcome(principal, action.taskId, 'cancelled'));
       });
+    }
+
+    function noticeKey(principal: TelegramPrincipal, notice: GeneralRejectionNotice) {
+      if (routes.getRoute(principal, notice.conversationId).navigation.kind !== 'main') conflict();
+      return [principal.botId, notice.conversationId, notice.updateId] as const;
+    }
+
+    function readGeneralRejectionNotice(principal: TelegramPrincipal, notice: GeneralRejectionNotice) {
+      const row = database.prepare(`SELECT notice_state, notice_attempt, notice_retry_at_ms FROM telegram_updates
+        WHERE bot_id = ? AND conversation_id = ? AND update_id = ?`).get(...noticeKey(principal, notice));
+      if (!row) conflict();
+      // A pre-migration rejection had no receipt journal. It is also unsafe to resend.
+      const state = row.notice_state ?? 'in-flight';
+      if (state !== 'pending' && state !== 'in-flight' && state !== 'confirmed' && state !== 'rejected') conflict();
+      return { state, attempts: integer(row, 'notice_attempt'),
+        retryAtMs: row.notice_retry_at_ms === null ? undefined : integer(row, 'notice_retry_at_ms') };
+    }
+
+    function claimGeneralRejectionNotice(principal: TelegramPrincipal, notice: GeneralRejectionNotice, priorAttempts: number, nowMs: number) {
+      return database.prepare(`UPDATE telegram_updates SET notice_state = 'in-flight', notice_attempt = notice_attempt + 1,
+        notice_retry_at_ms = NULL WHERE bot_id = ? AND conversation_id = ? AND update_id = ? AND notice_state = 'pending'
+        AND notice_attempt = ? AND (notice_retry_at_ms IS NULL OR notice_retry_at_ms <= ?)`)
+        .run(...noticeKey(principal, notice), priorAttempts, nowMs).changes === 1;
+    }
+
+    function finishGeneralRejectionNotice(principal: TelegramPrincipal, notice: GeneralRejectionNotice, attempt: number,
+      outcome: 'confirmed' | 'rejected' | { retryAtMs: number }) {
+      const outcomeState = typeof outcome === 'string' ? outcome : 'pending';
+      const retryAtMs = typeof outcome === 'string' ? null : outcome.retryAtMs;
+      if (database.prepare(`UPDATE telegram_updates SET notice_state = ?, notice_retry_at_ms = ?
+        WHERE bot_id = ? AND conversation_id = ? AND update_id = ? AND notice_state = 'in-flight' AND notice_attempt = ?`)
+        .run(outcomeState, retryAtMs, ...noticeKey(principal, notice), attempt).changes !== 1) conflict();
+    }
+
+    function listUnresolvedTaskNotices(principal: TelegramPrincipal): GeneralRejectionNotice[] {
+      const route = routes.findTelegramRoute(principal);
+      if (!route || route.navigation.kind !== 'main') return [];
+      return database.prepare(`SELECT update_id FROM telegram_updates WHERE bot_id = ? AND conversation_id = ?
+        AND task_id IS NOT NULL AND notice_state IN ('pending', 'in-flight', 'rejected') ORDER BY update_id`)
+        .all(principal.botId, route.conversationId).map(row => ({ conversationId: route.conversationId, updateId: integer(row, 'update_id') }));
     }
 
     /** Reads the authorized recovery state in one snapshot that ends before returning. */
@@ -759,7 +814,8 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
       readExternalContinuation, readReleasedExternalTurn, reconcileExternalContinuation,
       inspectExternalContinuation: (principal: TelegramPrincipal, taskId: string, external: OperatorTurn) =>
         readSnapshot(() => inspectExternalContinuation(principal, taskId, external)),
-      cancelUnsentPrompt, close, [Symbol.dispose]: close };
+      cancelUnstartedPrompt, cancelUnsentPrompt, readGeneralRejectionNotice, claimGeneralRejectionNotice, finishGeneralRejectionNotice,
+      listUnresolvedTaskNotices, close, [Symbol.dispose]: close };
   } catch (error) {
     database.close();
     throw error;

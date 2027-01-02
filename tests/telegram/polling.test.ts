@@ -4,6 +4,49 @@ import { AbortController } from 'abort-controller';
 import { GrammyError, HttpError } from 'grammy';
 import { classifyPollingFailure, pollTelegram } from '../../src/telegram/polling.ts';
 
+test('polling validates the entire response before receiving any update or acknowledging it', async () => {
+  for (const startup of [true, false]) {
+    for (const response of [null, {}, [{ update_id: 7 }, {}], [{ update_id: 7 }, null],
+      [{ update_id: 7 }, { update_id: 8.5 }], [{ update_id: 7 }, { update_id: -1 }],
+      [{ update_id: 7 }, { update_id: Number.MAX_SAFE_INTEGER }]]) {
+      const offsets: number[] = [];
+      const stop = new AbortController();
+      await assert.rejects(pollTelegram({
+        async getMe() { return assert.fail('Unexpected identity check'); },
+        async sendMessage() { return assert.fail('Unexpected send'); },
+        async getUpdates(options) {
+          offsets.push(options?.offset ?? -1);
+          if (offsets.length > (startup ? 1 : 2)) { stop.abort(); return []; }
+          if (!startup && offsets.length === 1) return [];
+          // Deliberately violate the statically typed API at the transport boundary.
+          return JSON.parse(JSON.stringify(response));
+        },
+      }, stop.signal, async () => assert.fail('Even the valid prefix must not be received')),
+      error => classifyPollingFailure(error) === 'invalid-update-batch');
+      assert.deepEqual(offsets, startup ? [0] : [0, 0]);
+    }
+  }
+});
+
+test('a valid batch is handled in supplied order with a safe offset after all decisions', async () => {
+  const stop = new AbortController();
+  const lastIdWithSuccessor = Number.MAX_SAFE_INTEGER - 1;
+  const received: number[] = [];
+  const offsets: number[] = [];
+  await pollTelegram({
+    async getMe() { return assert.fail('Unexpected identity check'); },
+    async sendMessage() { return assert.fail('Unexpected send'); },
+    async getUpdates(options) {
+      offsets.push(options?.offset ?? -1);
+      if (offsets.length === 1) return [{ update_id: lastIdWithSuccessor }, { update_id: 4 }, { update_id: 4 }];
+      stop.abort();
+      return [];
+    },
+  }, stop.signal, async update => { received.push(update.update_id); });
+  assert.deepEqual(received, [lastIdWithSuccessor, 4, 4]);
+  assert.deepEqual(offsets, [0, Number.MAX_SAFE_INTEGER]);
+});
+
 test('startup catch-up is bounded and leaves the excess batch unacknowledged', async () => {
   const offsets: number[] = [];
   const received: number[] = [];

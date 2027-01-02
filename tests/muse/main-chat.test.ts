@@ -2703,7 +2703,8 @@ test('a split-turn answer needs a confirmed anchor, unchanged document and obser
 });
 
 for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled late row', 'changed target', 'lost receipt', 'foreign lane',
-  'pre-insert target proof lost', 'insert response lost', 'send disabled', 'click response lost',
+  'pre-insert target proof lost', 'insert response lost', 'send disabled', 'send missing', 'send missing interrupted before notice',
+  'control lost before send evaluation', 'send evaluation response lost without click', 'click response lost',
   'bounded history', 'bounded history with internal gap'] as const) {
   test(`managed app observes split-turn text in the original General (${mode})`, { timeout: 5000 }, async () => {
     using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-split-turn-'));
@@ -2758,6 +2759,7 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
       row.childNodes.push(body);
     }
     let targetId = 'original-target';
+    let sendEvaluations = 0;
     if (bounded) {
       using seed = openBridgeStore(database, config.access);
       const { conversationId } = seed.saveRoute(principal, { conversationId: 'original-general',
@@ -2804,6 +2806,10 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
         assert.ok(typeof operation === 'object' && 'kind' in operation && typeof operation.kind === 'string');
         if (mode === 'foreign lane' && operation.kind === 'read' && 'outgoing' in operation && operation.outgoing &&
             !rows.includes(foreign)) rows.push(foreign);
+        if (operation.kind === 'send') {
+          sendEvaluations++;
+          if (mode === 'send evaluation response lost without click') throw new Error('Synthetic lost response');
+        }
         const result = inspect({ ...operation, kind: operation.kind }, receipt);
         if ('checkReady' in operation && result) {
           if (++readyReads === 1 && mode === 'bounded history' && rows.length > 40) {
@@ -2830,6 +2836,8 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
         receipt = inspect(operation);
         if (mode === 'insert response lost') throw new Error('Synthetic insert response lost after the setter');
         if (mode === 'send disabled') send.enabled = false;
+        if (mode === 'send missing' || mode === 'send missing interrupted before notice') send.visible = false;
+        if (mode === 'control lost before send evaluation') targetId = 'replacement-target';
         return { async evaluate(readReceipt) { return readReceipt(receipt); }, async dispose() {} };
       },
     };
@@ -2842,11 +2850,18 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
     };
     const messages: string[] = [];
     const reports: string[] = [];
+    const interruptedNotice = mode === 'send missing interrupted before notice';
     async function run(restart: boolean) {
       const stop = new AbortController();
       let polls = 0;
-      return runApp(stop.signal, { preflight: restart && mode !== 'already present' && mode !== 'held on restart', readConfig: () => config,
-        openStore: () => openBridgeStore(database, config.access), report: code => reports.push(code),
+      return runApp(stop.signal, { preflight: restart && !interruptedNotice && mode !== 'already present' && mode !== 'held on restart',
+        readConfig: () => config, openStore: () => openBridgeStore(database, config.access), report(code) {
+          reports.push(code);
+          if (interruptedNotice && !restart && code === 'messaging: prompt not sent (send-missing)') {
+            stop.abort();
+            done.resolve();
+          }
+        },
         workspace: (binding, alertOwner) => bindManagedChat(binding, {
           async start() {}, async disconnect() {},
           async observe() {
@@ -2867,7 +2882,7 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
           async getMe() { return { id: 123, is_bot: true }; },
           async getUpdates({ timeout } = {}) {
             if (timeout === 0) return [];
-            if (++polls === 1) return [update, update, { ...update, update_id: 2,
+            if (++polls === 1 && !(restart && interruptedNotice)) return [update, update, { ...update, update_id: 2,
               message: { ...update.message, message_id: 11, message_thread_id: 7 } }];
             if (!restart || mode !== 'lost receipt') await done.promise;
             stop.abort();
@@ -2885,14 +2900,25 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
       });
     }
     assert.equal(await run(false), 0);
+    if (interruptedNotice) {
+      assert.deepEqual(messages, []);
+      done = Promise.withResolvers<void>();
+      assert.equal(await run(true), 0);
+    }
     assert.equal(foreignBodyReads, 0);
     assert.equal(oldBodyReads, 0);
-    if (mode === 'pre-insert target proof lost' || mode === 'insert response lost' || mode === 'send disabled' || mode === 'click response lost') {
+    if (mode === 'pre-insert target proof lost' || mode === 'insert response lost' || mode === 'send disabled' ||
+        mode === 'send missing' || interruptedNotice || mode === 'control lost before send evaluation' ||
+        mode === 'send evaluation response lost without click' || mode === 'click response lost') {
       const isPreInsert = mode === 'pre-insert target proof lost';
-      const isProvenUnsent = isPreInsert || mode === 'send disabled';
+      const missingSend = mode === 'send missing' || interruptedNotice;
+      const preClickProof = mode === 'send disabled' || missingSend || mode === 'control lost before send evaluation';
+      const isProvenUnsent = isPreInsert || preClickProof;
       assert.deepEqual(messages, [isProvenUnsent ? unsent : held]);
       assert.deepEqual(effects, { writes: Number(!isPreInsert), inputs: Number(!isPreInsert), clicks: Number(mode === 'click response lost') });
-      if (mode === 'send disabled') assert.equal(editor.value, instruction);
+      if (preClickProof) assert.equal(editor.value, instruction);
+      if (mode === 'control lost before send evaluation') assert.equal(sendEvaluations, 0);
+      if (missingSend || mode === 'send evaluation response lost without click') assert.equal(sendEvaluations, 1);
       using store = openBridgeStore(database, config.access);
       const route = store.findTelegramRoute(principal);
       assert.ok(route);
@@ -2900,15 +2926,18 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
       assert.equal(task.status, isProvenUnsent ? 'cancelled' : 'queued');
       const [action] = store.listTaskActions(principal, task.taskId);
       assert.equal(action.status, isProvenUnsent ? 'failed' : 'uncertain');
-      if (mode === 'send disabled') {
-        assert.equal(action.evidence, 'muse-send-disabled');
+      if (preClickProof) {
+        assert.equal(action.evidence, mode === 'send disabled' ? 'muse-send-disabled' :
+          missingSend ? 'muse-send-missing' : 'muse-control-lost-before-send');
         assert.equal(store.latestGeneralTurn(principal, route.conversationId), undefined);
+        assert.equal(store.readGeneralRejectionNotice(principal, { conversationId: route.conversationId, updateId: 1 }).state, 'confirmed');
       }
       return;
     }
     if (mode === 'bounded history with internal gap') {
       assert.deepEqual(messages, [unsent]);
-      assert.deepEqual(reports, ['messaging: startup recovery checked', 'messaging: prompt not sent (known-history-unverified)']);
+      assert.deepEqual(reports, ['messaging: startup recovery checked', 'BridgeMuse: Telegram admission ready (startup queue empty).',
+        'messaging: prompt not sent (known-history-unverified)']);
       assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
       using store = openBridgeStore(database, config.access);
       const task = store.listTasks(principal, 'original-general').at(-1);

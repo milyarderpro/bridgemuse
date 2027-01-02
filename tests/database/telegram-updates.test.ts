@@ -61,6 +61,31 @@ test('upgrade preserves existing route and outstanding prompt claim', context =>
   }).decision, 'busy');
 });
 
+test('an old durable rejection cannot acquire a notice claim without prior delivery evidence', context => {
+  const path = databaseFile(context);
+  const principal = owner('bot-a', { kind: 'main' });
+  const input = { conversationId: 'general', updateId: 3, messageId: 7, text: 'Synthetic rejected text' };
+  {
+    using store = openBridgeStore(path, trustedAccess());
+    store.saveRoute(principal, { conversationId: input.conversationId, profileId: 'profile-a', title: 'General' });
+    assert.equal(store.admitGeneral(principal, input, true).decision, 'held');
+  }
+  {
+    using database = new DatabaseSync(path);
+    database.exec(`ALTER TABLE telegram_updates DROP COLUMN notice_state;
+      ALTER TABLE telegram_updates DROP COLUMN notice_attempt;
+      ALTER TABLE telegram_updates DROP COLUMN notice_retry_at_ms;
+      PRAGMA user_version = 16`);
+  }
+  using migrated = openBridgeStore(path, trustedAccess());
+  const replay = migrated.admitGeneral(principal, input);
+  assert.equal(replay.decision, 'duplicate');
+  assert.ok(replay.notice);
+  assert.equal(migrated.readGeneralRejectionNotice(principal, replay.notice).state, 'in-flight');
+  assert.equal(migrated.claimGeneralRejectionNotice(principal, replay.notice, 0, Date.now()), false);
+  assert.deepEqual(migrated.listTasks(principal, input.conversationId), []);
+});
+
 for (const operator of [false, true]) test(`reconcile only the original observed prompt (${operator ? 'probe' : 'owner'})`, () => {
   using store = openBridgeStore(':memory:', trustedAccess());
   const principal = owner('bot-a', { kind: 'main' });

@@ -2,7 +2,8 @@ import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AccountAccess } from '../../config/account-access.ts';
 import type { TelegramPrincipal } from '../../database/conversation-routes.ts';
-import { BusyChat, PromptRejectedBeforeInsert, SendDisabledBeforeClick, WorkspaceBlocked } from '../../muse/main-chat.ts';
+import type { GeneralRejectionNotice } from '../../database/tasks.ts';
+import { BusyChat, PromptRejectedBeforeInsert, SendBlockedBeforeClick, WorkspaceBlocked } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { GeneralText } from '../../telegram/general.ts';
 import { admitGeneralText, claimGeneralEdit, type BridgeStore } from './general.ts';
@@ -11,8 +12,8 @@ import { mirrorReplies, MuseResponseFailed, type IdleObserver } from './replies.
 import { recoverLateDelivery, type DeliverText } from './text-delivery.ts';
 import { findHeldDeliveryCandidate, recoverGeneralTask, recoverStoredDelivery, releaseHeldDeliverySlot } from './recover.ts';
 import { trackTyping } from './typing.ts';
+import { deliverRejectionNotice } from './rejection-notice.ts';
 
-const MUSE_NOT_READY = '⚠️ Muse not ready. Silakan coba lagi nanti.';
 const EDIT_NOTICE = 'Suntingan tidak diteruskan ke Muse. Kirim pesan baru untuk mengoreksi.';
 const HELD = 'BridgeMuse: status belum pasti. Perlu pemeriksaan.';
 const HELD_DELIVERY_NOTICE = 'BridgeMuse: pengiriman balasan ke Telegram belum terkonfirmasi. Perlu pemeriksaan.';
@@ -37,7 +38,8 @@ export function createMessaging(options: {
   access: AccountAccess;
   muse: ManagedChat;
   send: DeliverText;
-  notify(text: string): Promise<void>;
+  /** Resolves only after the private Telegram receipt is validated. */
+  notify(text: string): Promise<unknown>;
   typing?(destination: PromptContext['task']['destination'], signal: AbortSignal): Promise<unknown>;
   signal: AbortSignal;
   report(code: string): void;
@@ -54,9 +56,9 @@ export function createMessaging(options: {
   let conversationWatch: NodeJS.Timeout | undefined;
   let needsReleaseProof = false;
 
-  async function rejectPrompt(reason: string) {
-    report(`messaging: prompt not sent (${reason})`);
-    if (!signal.aborted) await notify(MUSE_NOT_READY).catch(() => report('messaging: notice unavailable'));
+  async function rejectPrompt(principal: TelegramPrincipal, notice: GeneralRejectionNotice, reason?: string) {
+    if (reason) report(`messaging: prompt not sent (${reason})`);
+    await deliverRejectionNotice(options, principal, notice);
   }
 
   function startWorker(work: Promise<void>) {
@@ -64,6 +66,17 @@ export function createMessaging(options: {
       needsReconnect(error) ? 'messaging: worker workspace held' : 'messaging: worker failed')).finally(() => workers.delete(worker));
     workers.add(worker);
     return worker;
+  }
+
+  function restoreTaskRejectionNotices(principal: TelegramPrincipal) {
+    const notices = store.listUnresolvedTaskNotices(principal);
+    if (!notices.length) return;
+    startWorker((async () => {
+      for (const notice of notices) {
+        if (signal.aborted) return;
+        await rejectPrompt(principal, notice).catch(() => report('messaging: task rejection notice held'));
+      }
+    })());
   }
 
   async function waitForManualLogin(once: boolean, finishPreparation?: true): Promise<boolean> {
@@ -296,7 +309,7 @@ export function createMessaging(options: {
     idle = { stop, done, unchanged, workspace, restart: () => observeIdle(context, observe, unchanged, workspace, true) };
   }
 
-  async function processText(context: PromptContext, previous?: typeof idle) {
+  async function processText(context: PromptContext, notice: GeneralRejectionNotice, previous?: typeof idle) {
     const { principal, task } = context;
     using typing = trackTyping(request => options.typing?.(task.destination, request) ?? Promise.resolve(), signal, report);
     try {
@@ -327,7 +340,7 @@ export function createMessaging(options: {
       const cancelled = snapshot.task.status === 'cancelled';
       if (!attempted || cancelled) noteWorkspaceBlock(error);
       if (!attempted) {
-        store.finishTask(principal, task.taskId, 'cancelled');
+        store.cancelUnstartedPrompt(principal, task.taskId);
       }
       if (!attempted || cancelled) {
         // The rejected successor has no prompt effect. Let the old observer reconcile edits from the handoff read.
@@ -371,10 +384,11 @@ export function createMessaging(options: {
           return;
         }
       }
-      if (signal.aborted) return;
-      if (attempted && !cancelled) await notifyHold(context);
-      else await rejectPrompt(error instanceof WorkspaceBlocked || error instanceof PromptRejectedBeforeInsert ? error.reason ?? 'unavailable' :
-        error instanceof SendDisabledBeforeClick ? 'send-disabled' : error instanceof KnownHistoryUnverified ? KNOWN_HISTORY_UNVERIFIED :
+      if (attempted && !cancelled) {
+        if (!signal.aborted) await notifyHold(context);
+      } else await rejectPrompt(principal, notice,
+        error instanceof WorkspaceBlocked || error instanceof PromptRejectedBeforeInsert || error instanceof SendBlockedBeforeClick ? error.reason ?? 'unavailable' :
+        error instanceof KnownHistoryUnverified ? KNOWN_HISTORY_UNVERIFIED :
           error instanceof BusyChat ? 'editor-busy' : 'unavailable');
     }
   }
@@ -407,16 +421,17 @@ export function createMessaging(options: {
 
   async function receive(input: GeneralText, polling?: { isCheckingWorkspace: boolean; isStartupBacklog?: boolean }) {
     if (signal.aborted) return;
+    const { principal } = input;
     if (polling && (polling.isStartupBacklog || polling.isCheckingWorkspace || restoringRelease)) {
-      if (admitGeneralText(store, access, input, true)?.decision === 'held') {
+      const result = admitGeneralText(store, access, input, true);
+      if (result?.decision !== 'accepted' && result?.notice) {
         const reason = polling.isStartupBacklog ? 'telegram-startup-catch-up' :
           polling.isCheckingWorkspace ? 'startup-workspace-check' : 'recovery-held';
-        await rejectPrompt(reason);
+        await rejectPrompt(principal, result.notice, result.decision === 'duplicate' ? undefined : reason);
       }
       return;
     }
     const receivedAt = performance.now();
-    const { principal } = input;
     if (principal.location.kind === 'main' && access.resolveTelegramBinding(principal.botId, principal.senderUserId, principal.chatType)) {
       if (restoringConversation && !manualLogin) await restoringConversation;
       else if (!manualLogin && !workers.size) {
@@ -436,10 +451,12 @@ export function createMessaging(options: {
       if (pending?.original && !pending.checking && !restoringLogin) {
         restoringLogin = startWorker(recheckOnOwnerMessage(pending.original).finally(() => { restoringLogin = undefined; }));
       } else if (!restoringRelease && !workers.size && !pending) recoverAtStartup(input.principal, 'input');
-      return rejectPrompt('recovery-held');
     }
-    if (result?.decision === 'busy') return rejectPrompt('editor-busy');
-    if (result?.decision !== 'accepted') return;
+    if (result?.decision !== 'accepted') {
+      if (result?.notice) return rejectPrompt(principal, result.notice,
+        result.decision === 'busy' ? 'editor-busy' : result.decision === 'held' ? 'recovery-held' : undefined);
+      return;
+    }
     clearTimeout(conversationWatch);
     // The durable slot is occupied before the first browser await. Polling can reject the next update now.
     const previous = idle;
@@ -447,7 +464,7 @@ export function createMessaging(options: {
     previous?.stop.abort();
     const context = { store, principal: input.principal, task: result.task, signal, receivedAt,
       replyToMessageId: input.replyToMessageId, timing: options.timing, report };
-    startWorker(processText(context, previous));
+    startWorker(processText(context, { conversationId: result.task.conversationId, updateId: input.updateId }, previous));
   }
 
   async function receiveEdit(input: GeneralText, isStartupBacklog = false) {
@@ -456,7 +473,7 @@ export function createMessaging(options: {
     }
   }
 
-  return { receive, receiveEdit, recoverAtStartup, prepareToPoll, noteWorkspaceBlock, drain: async () => {
+  return { receive, receiveEdit, recoverAtStartup, prepareToPoll, restoreTaskRejectionNotices, noteWorkspaceBlock, drain: async () => {
     while (workers.size) await Promise.all(workers);
     if (signal.aborted) await idle?.done;
   } };

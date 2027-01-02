@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { AbortController } from 'abort-controller';
-import { GrammyError } from 'grammy';
+import { GrammyError, HttpError } from 'grammy';
 import { runApp } from '../src/app.ts';
 import { parseTelegramConfig } from '../src/config/telegram.ts';
 import { openBridgeStore } from '../src/database/bridge-store.ts';
@@ -14,6 +14,7 @@ import { WorkspaceBlocked, type ChatMessage, type MainChat, type UiStatus } from
 const config = parseTelegramConfig(JSON.stringify({ token: '123:synthetic_secret', botId: '123',
   ownerTelegramUserId: '456', museAccountId: 'sample' }), 'sample-profile');
 const notReady = '⚠️ Muse not ready. Silakan coba lagi nanti.';
+const admissionCue = 'BridgeMuse: Telegram admission ready (startup queue empty).';
 const TEST_START_MS = 1_700_000_000_500;
 
 function textUpdate(updateId: number, text: string) {
@@ -56,6 +57,7 @@ test('FT01: a successful empty Telegram poll, not clocks or a failed poll, begin
       async getMe() { nowMs += 10_000; return { id: 123, is_bot: true }; },
       async getUpdates({ offset, timeout } = {}) {
         const poll = ++polls;
+        assert.equal(reports.filter(line => line === admissionCue).length, Number(poll >= 5));
         if (poll === 1) {
           assert.equal(offset, 0);
           nowMs += 5_000;
@@ -102,6 +104,78 @@ test('FT01: a successful empty Telegram poll, not clocks or a failed poll, begin
   assert.equal(preparations, 1);
   assert.equal(reports.filter(line => line === 'messaging: prompt not sent (telegram-startup-catch-up)').length, 3);
 });
+
+for (const mode of ['unattempted', 'lost receipt', 'invalid receipt', 'safe retry', 'retry exhausted'] as const) {
+  test(`FT01: a committed startup rejection survives restart (${mode})`, { timeout: 5_000 }, async t => {
+    using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-rejection-notice-'));
+    const path = join(directory.path, 'state.sqlite');
+    let nowMs = TEST_START_MS;
+    t.mock.method(Date, 'now', () => nowMs);
+    const rejected = textUpdate(3, 'Synthetic rejected text must never be persisted.');
+    const attempts: string[] = [];
+    const confirmed: string[] = [];
+    const rateLimited = new GrammyError('Synthetic rate limit', { ok: false, error_code: 429,
+      description: 'Rate limited', parameters: { retry_after: 31 } }, 'sendMessage', {});
+    async function run(first: boolean, canAcknowledge: boolean, empty = false) {
+      const stop = new AbortController();
+      const offsets: number[] = [];
+      const reports: string[] = [];
+      const result = await runApp(stop.signal, {
+        readConfig: () => config,
+        openStore: (_, access) => openBridgeStore(path, access),
+        report(line) {
+          reports.push(line);
+          if (first && mode === 'unattempted' && line.includes('prompt not sent')) stop.abort();
+        },
+        workspace: () => ({ async prepare() { assert.fail('Rejected prompt reached Muse'); }, async disconnect() {} }),
+        transport: () => ({
+          async getMe() { return { id: 123, is_bot: true }; },
+          async getUpdates({ offset = -1 } = {}) {
+            offsets.push(offset);
+            if (offsets.length === 1) return [rejected, rejected];
+            if (offsets.length === 2 && empty) return [];
+            stop.abort();
+            return [];
+          },
+          async sendMessage(chatId, text) {
+            assert.equal(chatId, '456');
+            assert.equal(text, notReady);
+            attempts.push(text);
+            if (first && mode === 'lost receipt') {
+              throw new HttpError('Synthetic loss after possible send', new Error('Connection closed'));
+            }
+            if (first && mode === 'invalid receipt') return { message_id: 85, chat: { id: 457, type: 'private' } };
+            if ((first && mode === 'safe retry') || (mode === 'retry exhausted' && attempts.length <= 2)) {
+              stop.abort(); // Stop after the Bot API responded, before the next attempt or acknowledgment.
+              throw rateLimited;
+            }
+            confirmed.push(text);
+            return { message_id: 85, chat: { id: 456, type: 'private' } };
+          },
+        }),
+      });
+      assert.equal(result, canAcknowledge || stop.signal.aborted ? 0 : 1);
+      assert.deepEqual(offsets, canAcknowledge ? (empty ? [0, 4, 4] : [0, 4]) : [0]);
+      assert.equal(reports.includes(admissionCue), empty && canAcknowledge);
+      using database = new DatabaseSync(path, { readOnly: true });
+      assert.deepEqual(database.prepare('SELECT update_id FROM telegram_updates WHERE task_id IS NULL')
+        .all().map(row => row.update_id), [3]);
+      assert.equal(database.prepare('SELECT count(*) AS count FROM tasks').get()?.count, 0);
+    }
+    await run(true, false);
+    if (mode === 'safe retry' || mode === 'retry exhausted') {
+      await run(false, false);
+      assert.equal(attempts.length, 1, 'Restart cannot shorten Telegram retry_after');
+      nowMs += 31_000;
+    }
+    const canAcknowledge = mode === 'unattempted' || mode === 'safe retry';
+    await run(false, canAcknowledge, canAcknowledge);
+    if (mode === 'retry exhausted') { nowMs += 60_000; await run(false, false); }
+    if (canAcknowledge) await run(false, true); // A confirmed receipt must never be sent again.
+    assert.equal(attempts.length, mode === 'safe retry' || mode === 'retry exhausted' ? 2 : 1);
+    assert.deepEqual(confirmed, canAcknowledge ? [notReady] : []);
+  });
+}
 
 test('FT01: the verified bot replies once while the startup reconnect is pending and then fails', { timeout: 5_000 }, async t => {
   t.mock.method(Date, 'now', () => TEST_START_MS);

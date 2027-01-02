@@ -516,7 +516,10 @@ for (const [outcome, released, legacy = false] of [['failed', false], ['confirme
     }
     if (legacy) {
       using database = new DatabaseSync(path);
-      database.exec('DROP TABLE telegram_edits; ALTER TABLE general_late_replies DROP COLUMN request_origin_id; PRAGMA user_version = 14');
+      database.exec(`ALTER TABLE telegram_updates DROP COLUMN notice_state;
+        ALTER TABLE telegram_updates DROP COLUMN notice_attempt;
+        ALTER TABLE telegram_updates DROP COLUMN notice_retry_at_ms;
+        DROP TABLE telegram_edits; ALTER TABLE general_late_replies DROP COLUMN request_origin_id; PRAGMA user_version = 14`);
     }
 
     const stop = new AbortController();
@@ -1432,7 +1435,7 @@ for (const interruption of ['logout', 'unknown-login', 'control-loss'] as const)
       assert.deepEqual(confirmedActions, [['prompt', 'confirmed', 1]]);
       assert.deepEqual(notices, interruption === 'logout' ? ['BridgeMuse: silakan login manual di profil 01.', heldNotice] : [heldNotice]);
       assert.equal(recoveries, interruption === 'control-loss' ? 2 : 0);
-      assert.deepEqual(reports, ['messaging: startup recovery checked',
+      assert.deepEqual(reports, ['messaging: startup recovery checked', 'BridgeMuse: Telegram admission ready (startup queue empty).',
         ...(interruption === 'unknown-login' ? [] : ['messaging: recovery held'])]);
       assert.ok([...reports, ...notices].every(line => !line.includes(privateSentinel)));
     });
@@ -1707,13 +1710,15 @@ for (const stage of ['polling', 'receive'] as const) test(`runtime diagnostics i
   const config = parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile');
   using store = openBridgeStore(':memory:', config.access);
   const reports: string[] = [];
+  const offsets: number[] = [];
   const result = await runApp(new AbortController().signal, {
     readConfig: () => config, openStore: () => store, report: line => reports.push(line),
     workspace: () => ({ async prepare() { return assert.fail('Unexpected browser'); }, async disconnect() {} }),
     transport: token => ({
       async getMe() { return { id: 123, is_bot: true }; },
       async sendMessage() { return assert.fail('Unexpected delivery'); },
-      async getUpdates() {
+      async getUpdates({ offset = -1 } = {}) {
+        offsets.push(offset);
         if (stage === 'polling') throw new GrammyError(token, { ok: false, error_code: 409, description: token }, 'getUpdates', { token });
         store.close();
         return [incoming(1, token)];
@@ -1721,6 +1726,7 @@ for (const stage of ['polling', 'receive'] as const) test(`runtime diagnostics i
     }),
   });
   assert.equal(result, 1);
+  assert.deepEqual(offsets, [0], 'No batch is acknowledged after a polling or persistence failure');
   assert.deepEqual(reports, ['messaging: startup recovery checked',
     stage === 'polling' ? 'BridgeMuse: polling (conflict).' : 'BridgeMuse: receive (unavailable).']);
 });

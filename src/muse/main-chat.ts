@@ -118,8 +118,13 @@ export class PromptNotDispatched extends WorkspaceBlocked {
 }
 
 /** The DOM returned before click. The inserted draft still belongs to the Owner. */
-export class SendDisabledBeforeClick extends Error {
-  constructor() { super('Send blocked: send-disabled'); }
+export class SendBlockedBeforeClick extends Error {
+  readonly reason: 'send-disabled' | 'send-missing' | 'workspace-changed' | 'workspace-unverified' | BlockReason;
+
+  constructor(reason: SendBlockedBeforeClick['reason'], options?: ErrorOptions) {
+    super(`Send blocked: ${reason}`, options);
+    this.reason = reason;
+  }
 }
 
 export class HeldTranscriptChanged extends Error {}
@@ -1123,6 +1128,11 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       reportSendProblem?.(reason);
       return new Error(`Send ${reason === 'page-evaluation' ? 'unconfirmed' : 'blocked'}: ${reason}`);
     }
+    function sendGuardFailure(cause?: unknown) {
+      const reason = cause instanceof WorkspaceBlocked ? cause.reason : cause === undefined ? 'workspace-changed' : 'workspace-unverified';
+      reportSendProblem?.(reason);
+      return new SendBlockedBeforeClick(reason, { cause });
+    }
     async function recheckBeforeSend(hasInsertedDraft = false) {
       try {
         return await recheckTarget(hasInsertedDraft ? 'send' : 'insert');
@@ -1131,8 +1141,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
           if (hasInsertedDraft) reportSendProblem?.(error.reason);
           throw new PromptNotDispatched();
         }
-        if (!hasInsertedDraft) throw error;
-        throw sendFailure(error instanceof WorkspaceBlocked ? error.reason : 'workspace-unverified');
+        throw error;
       }
     }
     async function submit(text: string, signal: Pick<AbortSignal, 'aborted'>, heldBodies?: readonly ChatMessage[], timing?: ChatTiming,
@@ -1308,11 +1317,19 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
           }
           throw sendFailure('draft-unverified');
         }
-        if (signal.aborted || !current()) throw sendFailure('workspace-changed');
+        if (signal.aborted || !current()) throw sendGuardFailure();
         timing?.('draft-ready', stageStarted);
         if (timing) stageStarted = performance.now();
-        const canSend = await recheckBeforeSend(true);
-        if ((canSend && !await canSend()) || signal.aborted || !current()) throw sendFailure('workspace-changed');
+        let canSend: boolean;
+        try {
+          const guard = await recheckBeforeSend(true);
+          canSend = !guard || await guard();
+        } catch (error) {
+          if (error instanceof PromptNotDispatched) throw error;
+          // This guard only checks the binding. The first evaluation that could click is below.
+          throw sendGuardFailure(error);
+        }
+        if (!canSend || signal.aborted || !current()) throw sendGuardFailure();
         timing?.('send-guard', stageStarted);
         if (timing) stageStarted = performance.now();
         let status: UiStatus | ChatSnapshot;
@@ -1324,9 +1341,9 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         if (conversationOnly && (status === 'conversation-busy' || typeof status === 'object')) {
           await releaseAfterAppend(status);
         }
-        if (status === 'send-disabled') {
+        if (status === 'send-disabled' || status === 'send-missing') {
           reportSendProblem?.(status);
-          throw new SendDisabledBeforeClick();
+          throw new SendBlockedBeforeClick(status);
         }
         if (conversationOnly && typeof status === 'string' && status !== 'ready' && UI_STATUSES.includes(status)) {
           reportSendProblem?.(status);
@@ -1339,7 +1356,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         if (replyParent) submittedQuote = { parent: replyParent, signal };
         timing?.('click', stageStarted);
       } catch (error) {
-        provedNoDispatch = error instanceof PromptNotDispatched || error instanceof SendDisabledBeforeClick || error instanceof HeldTranscriptChanged ||
+        provedNoDispatch = error instanceof PromptNotDispatched || error instanceof SendBlockedBeforeClick || error instanceof HeldTranscriptChanged ||
           error instanceof PromptRejectedBeforeInsert || error instanceof ConversationAppendedBeforeSend;
         throw error;
       } finally {
