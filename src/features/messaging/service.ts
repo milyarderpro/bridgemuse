@@ -38,8 +38,8 @@ export function createMessaging(options: {
   access: AccountAccess;
   muse: ManagedChat;
   send: DeliverText;
-  /** Resolves only after the private Telegram receipt is validated. */
-  notify(text: string): Promise<unknown>;
+  /** Only a validated private Telegram message ID is evidence of delivery. */
+  notify(text: string): Promise<string | void>;
   typing?(destination: PromptContext['task']['destination'], signal: AbortSignal): Promise<unknown>;
   signal: AbortSignal;
   report(code: string): void;

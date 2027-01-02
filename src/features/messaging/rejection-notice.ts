@@ -10,7 +10,7 @@ const MAX_NOTICE_RETRY_WAIT_MS = 30_000;
 
 export async function deliverRejectionNotice({ store, notify, signal, report }: {
   store: BridgeStore;
-  notify(text: string): Promise<unknown>;
+  notify(text: string): Promise<string | void>;
   signal: AbortSignal;
   report(code: string): void;
 }, principal: TelegramPrincipal, notice: GeneralRejectionNotice) {
@@ -33,10 +33,15 @@ export async function deliverRejectionNotice({ store, notify, signal, report }: 
     }
     // A crash after this claim is indistinguishable from losing the Bot API response.
     if (!store.claimGeneralRejectionNotice(principal, notice, attempts, nowMs)) hold('claim changed');
-    if (signal.aborted) return;
     const attempt = attempts + 1;
+    if (signal.aborted) {
+      // Only the live claimant knows it stopped before calling Telegram.
+      store.finishGeneralRejectionNotice(principal, notice, attempt, 'skipped');
+      return;
+    }
     try {
-      await notify(MUSE_NOT_READY);
+      const receipt = await notify(MUSE_NOT_READY);
+      if (!receipt) return report('messaging: rejection notice unconfirmed');
     } catch (error) {
       const delayMs = telegramDeliveryRetryDelayMs(error);
       if (delayMs !== undefined) {

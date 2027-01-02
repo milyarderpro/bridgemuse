@@ -768,12 +768,13 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
     }
 
     function finishGeneralRejectionNotice(principal: TelegramPrincipal, notice: GeneralRejectionNotice, attempt: number,
-      outcome: 'confirmed' | 'rejected' | { retryAtMs: number }) {
-      const outcomeState = typeof outcome === 'string' ? outcome : 'pending';
+      outcome: 'confirmed' | 'rejected' | 'skipped' | { retryAtMs: number }) {
+      const outcomeState = outcome === 'confirmed' || outcome === 'rejected' ? outcome : 'pending';
       const retryAtMs = typeof outcome === 'string' ? null : outcome.retryAtMs;
-      if (database.prepare(`UPDATE telegram_updates SET notice_state = ?, notice_retry_at_ms = ?
+      const attempts = outcome === 'skipped' ? attempt - 1 : attempt;
+      if (database.prepare(`UPDATE telegram_updates SET notice_state = ?, notice_retry_at_ms = ?, notice_attempt = ?
         WHERE bot_id = ? AND conversation_id = ? AND update_id = ? AND notice_state = 'in-flight' AND notice_attempt = ?`)
-        .run(outcomeState, retryAtMs, ...noticeKey(principal, notice), attempt).changes !== 1) conflict();
+        .run(outcomeState, retryAtMs, attempts, ...noticeKey(principal, notice), attempt).changes !== 1) conflict();
     }
 
     function listUnresolvedTaskNotices(principal: TelegramPrincipal): GeneralRejectionNotice[] {

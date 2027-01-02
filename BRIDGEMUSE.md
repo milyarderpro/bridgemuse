@@ -54,7 +54,7 @@ Setiap fitur diawali dengan contoh penggunaan. Percakapan dan nama bot hanya ilu
 
 **Batas yang menahan integrasi**
 
-- **Respons bot:** Di cabang tiket, simulasi menunjukkan pesan aman berikutnya tetap diproses meski bukti pengiriman balasan hilang, termasuk setelah restart. Draf yang berubah sebelum klik juga tetap utuh dan mendapat balasan standar. Review menemukan jalur penghentian aplikasi yang bisa mencatat balasan sebagai terkirim padahal bot belum mengirimnya. Kandidat belum digabung dan respons bot nyata saat Muse belum siap belum terbukti.
+- **Respons bot:** Kandidat #2 belum digabung. Dalam simulasi dengan SQLite, penghentian sebelum bot mengirim balasan penolakan menyisakan balasan untuk dikirim sekali setelah restart. Jika bukti pengiriman hilang, bot tidak mengulang balasan dan tetap memproses pesan aman berikutnya. Draf yang berubah sebelum klik tetap utuh dan mendapat balasan standar. Review independen masih diperlukan. Respons bot nyata saat Muse belum siap belum terbukti.
 - **Penautan:** Muse menampilkan ID pesan, tetapi belum ada bukti yang mengikat identitas chat utama dengan batas awal riwayatnya. Penautan, pencerminan dan pengiriman lewat desain baru masih ditahan agar riwayat lama tidak ikut tersalin dan pesan tidak salah tujuan.
 - **Akhir pesan:** Dalam uji nyata, teks masih bertambah setelah penanda streaming berubah menjadi `false` dan kedua tombol Stop hilang. Verifikasi ditahan sampai ada bukti baru tentang akhir tiap pesan atau contoh pekerjaan latar yang bisa diulang. Kesiapan editor saat pekerjaan itu berlangsung belum terbukti. Mode pratinjau tidak disetujui.
 
@@ -120,11 +120,10 @@ export PATH="$PWD/.tools/node24/bin:$PATH"
 BRIDGEMUSE_PREFLIGHT=1 npm start
 ```
 
-- Gunakan chat privat bot setelah `Telegram admission ready (startup queue empty)`. Ini berarti Telegram sudah melaporkan antrean awal kosong; `UI ready` adalah pemeriksaan terpisah untuk editor Muse. Jika Muse belum siap, bot dapat menerima pesan dan memberi tahu Owner bahwa instruksi belum dikirim. Untuk mengirim instruksi ke Muse, pastikan juga editor siap dan pemulihan selesai. Jangan jalankan dua salinan atau `open-profile` bersamaan.
+- Tunggu `UI ready` dan `ready to poll`, lalu gunakan chat privat bot. Perintah ini langsung menerima pesan, bukan sekadar pemeriksaan. Jangan jalankan dua salinan atau `open-profile` bersamaan.
 - Untuk berhenti, tekan `Ctrl+C` sekali dan tunggu proses selesai. Untuk restart, jalankan perintah yang sama. Biarkan tab Muse terbuka; jangan logout atau mengirim ulang tugas lama.
 - Jika diminta login, lakukan sendiri di profil `01`, bukan lewat Telegram. Bila pemulihan belum selesai, jangan kirim pesan baru. Jika proses sudah berhenti, mulai lagi setelah sesi siap.
 - Kalau pengiriman tidak pasti, cek percakapan asal dan bukti pengiriman sebelum mencoba lagi. Bila masih tertahan, laporkan tahap terakhir tanpa kredensial atau isi percakapan. Jangan hapus database, draf atau lock.
-- Jika log menampilkan `rejection notice unconfirmed`, pemberitahuan mungkin sudah terkirim. BridgeMuse tidak mengirimnya ulang dan tetap memproses pembaruan lain yang aman. Periksa chat privat dan laporkan tahap tersebut.
 
 </details>
 

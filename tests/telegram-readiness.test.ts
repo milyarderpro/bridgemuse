@@ -178,7 +178,74 @@ for (const mode of ['unattempted', 'lost receipt', 'invalid receipt', 'safe retr
   });
 }
 
-for (const mode of ['lost receipt', 'lost receipt then restart', 'abort after claim'] as const) {
+test('FT01: shutdown while opening SQLite leaves a task rejection recoverable without replaying the prompt',
+  { timeout: 5_000 }, async () => {
+    using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-notice-shutdown-'));
+    const path = join(directory.path, 'state.sqlite');
+    const rejected = textUpdate(3, 'Previously rejected prompt');
+    const notices: string[] = [];
+    let preparations = 0;
+    async function run(mode: 'reject' | 'stop on open' | 'restart') {
+      const stop = new AbortController();
+      const stopped = Promise.withResolvers<void>();
+      let offered = false;
+      assert.equal(await runApp(stop.signal, {
+        readConfig: () => config,
+        openStore(_, access) {
+          const store = openBridgeStore(path, access);
+          if (mode === 'stop on open') stop.abort();
+          return store;
+        },
+        report(line) {
+          if (mode === 'reject' && line.includes('prompt not sent')) {
+            stop.abort();
+            stopped.resolve();
+          }
+        },
+        workspace: (_, alertOwner) => ({
+          async prepare() {
+            preparations++;
+            throw new WorkspaceBlocked('editor-not-ready', 'Synthetic outage');
+          },
+          async disconnect() { await alertOwner(); },
+        }),
+        transport: () => ({
+          async getMe() { return { id: 123, is_bot: true }; },
+          async getUpdates({ timeout } = {}) {
+            if (timeout === 0) return [];
+            if (mode === 'reject' && !offered) {
+              offered = true;
+              return [rejected];
+            }
+            if (mode === 'reject') await stopped.promise;
+            stop.abort();
+            return [];
+          },
+          async sendMessage(chatId, text) {
+            assert.equal(chatId, '456');
+            notices.push(text);
+            return { message_id: 85, chat: { id: 456, type: 'private' } };
+          },
+        }),
+      }), 0);
+      using store = openBridgeStore(path, config.access);
+      const principal = { kind: 'telegram', botId: '123', senderUserId: '456', chatId: '456', chatType: 'private', location: { kind: 'main' } } as const;
+      const route = store.findTelegramRoute(principal);
+      assert.ok(route);
+      assert.equal(store.listTasks(principal, route.conversationId)[0]?.status, 'cancelled');
+      return store.readGeneralRejectionNotice(principal, { conversationId: route.conversationId, updateId: 3 }).state;
+    }
+    assert.equal(await run('reject'), 'pending');
+    const stoppedState = await run('stop on open');
+    assert.deepEqual(notices, []);
+    assert.equal(stoppedState, 'pending');
+    assert.equal(await run('restart'), 'confirmed');
+    assert.equal(await run('restart'), 'confirmed');
+    assert.deepEqual(notices, [notReady]);
+    assert.equal(preparations, 1);
+  });
+
+for (const mode of ['lost receipt', 'lost receipt then restart', 'interrupted claim', 'abort after claim'] as const) {
   test(`FT01: an uncertain rejection does not block other updates or a fresh prompt (${mode})`, { timeout: 5_000 }, async () => {
     using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-notice-isolation-'));
     const path = join(directory.path, 'state.sqlite');
@@ -188,6 +255,8 @@ for (const mode of ['lost receipt', 'lost receipt then restart', 'abort after cl
     const submitted: ChatMessage[] = [];
     const answer = { id: 'answer', turn: 'new-turn', role: 'assistant', text: 'Synthetic reply' } as const;
     const sent: string[] = [];
+    const skipped = mode === 'abort after claim';
+    const stoppedBeforeSend = skipped || mode === 'interrupted claim';
     const principal = { kind: 'telegram', botId: '123', senderUserId: '456', chatId: '456', chatType: 'private', location: { kind: 'main' } } as const;
     async function run(restart: boolean) {
       const stop = new AbortController();
@@ -210,10 +279,13 @@ for (const mode of ['lost receipt', 'lost receipt then restart', 'abort after cl
         readConfig: () => config,
         openStore(_, access) {
           const store = openBridgeStore(path, access);
-          if (restart || mode !== 'abort after claim') return store;
+          if (restart || !stoppedBeforeSend) return store;
           return { ...store, claimGeneralRejectionNotice(...args) {
             const claimed = store.claimGeneralRejectionNotice(...args);
-            if (claimed) stop.abort();
+            if (claimed) {
+              stop.abort();
+              if (mode === 'interrupted claim') throw new Error('Interrupted before the claim returned');
+            }
             return claimed;
           } };
         },
@@ -234,31 +306,33 @@ for (const mode of ['lost receipt', 'lost receipt then restart', 'abort after cl
           async sendMessage(chatId, text) {
             assert.equal(chatId, '456');
             sent.push(text);
-            if (sent.length === 1 && mode !== 'abort after claim') throw new HttpError('Lost receipt', new Error('Disconnected'));
+            if (sent.length === 1 && !stoppedBeforeSend) throw new HttpError('Lost receipt', new Error('Disconnected'));
             if (text === answer.text) replied.resolve();
             return { message_id: 50 + sent.length, chat: { id: 456, type: 'private' } };
           },
         }),
       });
       assert.equal(result, 0);
-      const interrupted = !restart && mode === 'abort after claim';
+      const interrupted = !restart && stoppedBeforeSend;
       assert.deepEqual(offsets, interrupted ? [0] : sendFresh ? [0, 5, 5, 6] : [0, 5, 5]);
       assert.equal(reports.includes(admissionCue), !interrupted);
-      assert.equal(reports.includes('messaging: rejection notice unconfirmed'), !interrupted);
+      assert.equal(reports.includes('messaging: rejection notice unconfirmed'), !interrupted && !skipped);
       using store = openBridgeStore(path, config.access);
       const route = store.findTelegramRoute(principal);
       assert.ok(route);
-      assert.deepEqual(store.readGeneralRejectionNotice(principal, { conversationId: route.conversationId, updateId: 3 }),
-        { state: 'in-flight', attempts: 1, retryAtMs: undefined });
+      const notice = store.readGeneralRejectionNotice(principal, { conversationId: route.conversationId, updateId: 3 });
+      assert.equal(notice.state, skipped ? (restart ? 'confirmed' : 'pending') : 'in-flight');
+      assert.equal(notice.attempts, skipped && !restart ? 0 : 1);
+      assert.equal(notice.retryAtMs, undefined);
       assert.deepEqual(store.listTasks(principal, route.conversationId).map(task => task.instruction), sendFresh ? [fresh.message.text] : []);
     }
     await run(false);
     if (mode !== 'lost receipt') {
-      assert.deepEqual(sent, mode === 'abort after claim' ? [] : [notReady, notReady]);
+      assert.deepEqual(sent, stoppedBeforeSend ? [] : [notReady, notReady]);
       await run(true);
     }
     assert.deepEqual(submitted.map(row => row.text), [fresh.message.text]);
-    assert.deepEqual(sent, mode === 'abort after claim' ? [notReady, answer.text] : [notReady, notReady, answer.text]);
+    assert.deepEqual(sent, mode === 'interrupted claim' ? [notReady, answer.text] : [notReady, notReady, answer.text]);
   });
 }
 

@@ -59,17 +59,15 @@ export async function runApp(signal: AbortSignal, {
       if (checkOnly) report('BridgeMuse preflight: cancelled.');
       return checkOnly ? 1 : 0;
     }
-    const sendNotice = generalNotifier(api, config.ownerTelegramUserId);
-    async function notify(text: string) {
-      if (signal.aborted) return;
-      await sendNotice(text);
-    }
+    const notify = generalNotifier(api, config.ownerTelegramUserId);
+    const worker = new globalThis.AbortController();
     stage = 'controller';
     using controller = acquireController?.();
     let preflighting = Boolean(preflight);
     stage = 'workspace';
     const muse = workspace(config.binding, async () => {
-      if (stage !== 'workspace' && !preflighting) await notify('BridgeMuse: silakan login manual di profil 01.');
+      if (signal.aborted || worker.signal.aborted || stage === 'workspace' || preflighting) return;
+      await notify('BridgeMuse: silakan login manual di profil 01.');
     }, stage => {
       workspaceStage = stage;
       if (preflighting) report(`BridgeMuse preflight: stage ${stage}.`);
@@ -117,8 +115,8 @@ export async function runApp(signal: AbortSignal, {
       stage = 'store';
       const path = fileURLToPath(new URL('../storage/private/bridge.sqlite', import.meta.url));
       using store = openStore(path, config.access);
+      if (signal.aborted) return 0;
       const send = generalSender(api, String(bot.id), config.ownerTelegramUserId);
-      const worker = new globalThis.AbortController();
       const stopping = () => worker.abort();
       signal.addEventListener('abort', stopping);
       const messaging = createMessaging({ store, access: config.access, muse, notify, send, signal: worker.signal, report,
