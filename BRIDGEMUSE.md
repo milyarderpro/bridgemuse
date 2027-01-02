@@ -50,7 +50,9 @@ Setiap fitur diawali dengan contoh penggunaan. Percakapan dan nama bot hanya ilu
 
 **Desain disetujui:** Telegram mencerminkan percakapan Muse. BridgeMuse menyinkronkan setiap pesan berdasarkan identitasnya. Muse mengelola pekerjaan internalnya sendiri.
 
-**Status:** Perbaikan kesiapan bot (#2) sudah masuk ke cabang integrasi, belum terpasang di VPS. Aturan dan contoh di bawah adalah target desain baru. Pada versi yang terpasang, tugas lama masih bisa menahan pesan baru meski editor siap. Pesan spontan atau hasil yang datang belakangan bisa terlewat. Stabilitas dan pemulihan pesan belum terbukti.
+**Status:** Perbaikan kesiapan bot (#2) sudah terpasang di VPS uji. Saat mulai, bot berhasil memeriksa akun Telegram, menyelesaikan pemeriksaan antrean awal dan membuka editor Muse. Database berhasil diperbarui dari v15 ke v17 setelah cadangan v15 diverifikasi. Versi lama tidak bisa membuka v17.
+
+**Chat Mirror masih dalam pengembangan.** Aturan dan contoh di bawah adalah target desain. Tugas lama masih bisa menahan pesan baru meski editor siap. Pesan spontan atau hasil yang datang belakangan bisa terlewat. Stabilitas dan pemulihan pesan belum terbukti.
 
 **Hasil uji dan batas integrasi**
 
@@ -122,7 +124,7 @@ export PATH="$PWD/.tools/node24/bin:$PATH"
 BRIDGEMUSE_PREFLIGHT=1 npm start
 ```
 
-- Tunggu `UI ready` dan `ready to poll`, lalu gunakan chat privat bot. Perintah ini langsung menerima pesan, bukan sekadar pemeriksaan. Jangan jalankan dua salinan atau `open-profile` bersamaan.
+- Tunggu `Telegram admission ready (startup queue empty)` dan `UI ready` sebelum mengirim pesan ke bot privat. Urutannya bisa berbeda. Bot mulai menerima pesan selama pemeriksaan berlangsung dan menolak pesan yang masuk sebelum siap. Jangan jalankan dua salinan atau `open-profile` bersamaan.
 - Untuk berhenti, tekan `Ctrl+C` sekali dan tunggu proses selesai. Untuk restart, jalankan perintah yang sama. Biarkan tab Muse terbuka; jangan logout atau mengirim ulang tugas lama.
 - Jika diminta login, lakukan sendiri di profil `01`, bukan lewat Telegram. Bila pemulihan belum selesai, jangan kirim pesan baru. Jika proses sudah berhenti, mulai lagi setelah sesi siap.
 - Kalau pengiriman tidak pasti, cek percakapan asal dan bukti pengiriman sebelum mencoba lagi. Bila masih tertahan, laporkan tahap terakhir tanpa kredensial atau isi percakapan. Jangan hapus database, draf atau lock.
