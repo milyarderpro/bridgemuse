@@ -12,6 +12,7 @@ import { WorkspaceBlocked, type ChatMessage, type MainChat, type UiStatus } from
 const config = parseTelegramConfig(JSON.stringify({ token: '123:synthetic_secret', botId: '123',
   ownerTelegramUserId: '456', museAccountId: 'sample' }), 'sample-profile');
 const notReady = '⚠️ Muse not ready. Silakan coba lagi nanti.';
+const TEST_START_MS = 1_700_000_000_500;
 
 function textUpdate(updateId: number, text: string) {
   return { update_id: updateId, message: { message_id: updateId + 10, date: Math.ceil(Date.now() / 1_000),
@@ -19,7 +20,8 @@ function textUpdate(updateId: number, text: string) {
     chat: { id: 456, type: 'private', first_name: 'Owner' }, text } } as const;
 }
 
-test('FT01: the verified bot replies once while the startup reconnect is pending and then fails', { timeout: 5_000 }, async () => {
+test('FT01: the verified bot replies once while the startup reconnect is pending and then fails', { timeout: 5_000 }, async t => {
+  t.mock.method(Date, 'now', () => TEST_START_MS);
   using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-app-readiness-'));
   const stop = new AbortController();
   const releaseReconnect = Promise.withResolvers<void>();
@@ -74,7 +76,7 @@ test('FT01: the verified bot replies once while the startup reconnect is pending
 
 test('FT01: a restart ignores offline updates and does not replay the prior rejection', { timeout: 5_000 }, async t => {
   using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-app-readiness-'));
-  let nowMs = 1_700_000_000_500;
+  let nowMs = TEST_START_MS;
   t.mock.method(Date, 'now', () => nowMs);
   const rejected = textUpdate(1, 'Rejected in the first run.');
   const notices: string[] = [];
@@ -123,7 +125,8 @@ test('FT01: a restart ignores offline updates and does not replay the prior reje
   assert.deepEqual(notices, [notReady, notReady]);
 });
 
-test('FT01: only fresh private Owner edits get a correction hint, once per update across restart', { timeout: 5_000 }, async () => {
+test('FT01: only fresh private Owner edits get a correction hint, once per update across restart', { timeout: 5_000 }, async t => {
+  t.mock.method(Date, 'now', () => TEST_START_MS);
   using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-app-readiness-'));
   const editTime = Math.ceil(Date.now() / 1_000) + 10;
   const original = textUpdate(5, 'Corrected synthetic text.');
@@ -167,7 +170,8 @@ test('FT01: only fresh private Owner edits get a correction hint, once per updat
 });
 
 test('FT01: a new message reaches the same Muse chat after reconnection and manual login without restarting the app',
-  { timeout: 5_000 }, async () => {
+  { timeout: 5_000 }, async t => {
+    t.mock.method(Date, 'now', () => TEST_START_MS);
     using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-app-readiness-'));
     const stop = new AbortController();
     const disconnectNotice = Promise.withResolvers<void>();
