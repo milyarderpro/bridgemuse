@@ -15,6 +15,7 @@ import { classifyPollingFailure, pollTelegram, type TelegramApi } from './telegr
 import { classifyGetMeFailure, readBotIdentity } from './telegram/bot-identity.ts';
 
 type PreflightMode = boolean | 'check';
+const TELEGRAM_CLOCK_SKEW_MS = 1_000;
 
 export async function runApp(signal: AbortSignal, {
   readConfig = readTelegramConfig,
@@ -35,8 +36,6 @@ export async function runApp(signal: AbortSignal, {
   preflight?: PreflightMode;
   acquireController?: () => Disposable;
 } = {}): Promise<number> {
-  // Telegram timestamps have second precision. Hold the startup second too, since it may contain offline input.
-  const firstOnlineSecond = Math.ceil(Date.now() / 1_000);
   const checkOnly = preflight === 'check';
   let telegramAgent: Agent | undefined;
   let workspaceStage: WorkspaceStage | undefined;
@@ -74,7 +73,7 @@ export async function runApp(signal: AbortSignal, {
       if (preflighting) report(`BridgeMuse preflight: stage ${stage}.`);
       else if (stage === 'startup-reconnect-verified') report(`BridgeMuse: stage ${stage}.`);
     }, reason => report(`BridgeMuse: Muse Send (${reason}).`), checkOnly);
-    async function checkWorkspace() {
+    async function checkWorkspace(onBlocked?: (error: unknown) => void) {
       report('BridgeMuse preflight: bot verified; preparing workspace.');
       try {
         const status = await muse.prepare(true);
@@ -84,6 +83,7 @@ export async function runApp(signal: AbortSignal, {
         }
       } catch (error) {
         if (!signal.aborted) {
+          onBlocked?.(error);
           report(error instanceof WorkspaceBlocked ? `BridgeMuse preflight: blocked (${error.reason}).` :
             'BridgeMuse preflight: workspace unavailable.');
         }
@@ -136,10 +136,11 @@ export async function runApp(signal: AbortSignal, {
       let checkingWorkspace = Boolean(preflight || muse.reconnectAtStartup);
       const startup = (async () => {
         try {
-          if (preflight) await checkWorkspace();
+          if (preflight) await checkWorkspace(messaging.noteWorkspaceBlock);
           else if (muse.reconnectAtStartup) await muse.reconnectAtStartup();
         } catch (error) {
           if (!signal.aborted) {
+            messaging.noteWorkspaceBlock(error);
             report(`BridgeMuse: workspace (${workspaceStage ?? (error instanceof WorkspaceBlocked ? error.reason : 'unavailable')}).`);
           }
         } finally {
@@ -154,6 +155,9 @@ export async function runApp(signal: AbortSignal, {
       try {
         stage = 'polling';
         if (preflight) report('BridgeMuse preflight: ready to poll.');
+        // Only the authenticated, exclusive receiver establishes the cutoff. Keep it across long polls
+        // and retries, excluding seconds that could contain pre-admission traffic with modest clock skew.
+        const firstOnlineSecond = Math.ceil((Date.now() + TELEGRAM_CLOCK_SKEW_MS) / 1_000);
         await pollTelegram(api, signal, async update => {
           stage = 'receive';
           const general = readGeneralUpdate(String(bot.id), update, firstOnlineSecond);

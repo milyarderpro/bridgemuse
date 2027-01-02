@@ -118,11 +118,12 @@ export class PromptNotDispatched extends WorkspaceBlocked {
 }
 
 export class HeldTranscriptChanged extends Error {}
+/** The adapter stopped before dispatching Send and can safely cancel this prompt claim. */
 export class PromptRejectedBeforeInsert extends Error {
-  readonly reason?: Exclude<UiStatus, 'ready'>;
+  readonly reason?: SendProblem;
 
-  constructor(reason?: Exclude<UiStatus, 'ready'>) {
-    super(reason ? `Insert blocked: ${reason}` : 'Insert blocked');
+  constructor(reason?: SendProblem, options?: ErrorOptions) {
+    super(reason ? `Insert blocked: ${reason}` : 'Insert blocked', options);
     this.reason = reason;
   }
 }
@@ -926,6 +927,7 @@ export interface MainChat {
     exclusions?: MessageExclusions): Promise<ChatSnapshot>;
   readReady?(history: MessageIdentity[], outgoing: MessageIdentity, following: MessageIdentity[],
     exclusions?: MessageExclusions): Promise<ChatSnapshot | undefined>;
+  readReadyAfterReconnect?: MainChat['readReady'];
   proveHeldTranscript?(history: MessageIdentity[], bodies: readonly ChatMessage[]): Promise<boolean>;
   readConversation?(history: MessageIdentity[], bodies: readonly ChatMessage[], rows: MessageIdentity[]): Promise<ChatSnapshot | undefined>;
   waitForChange(timeoutMs?: number): Promise<void>;
@@ -986,18 +988,19 @@ export async function prepareMainChat(session: Session, profile: AgentProfile, p
   } } : { status };
 }
 
-export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'recheckDraftPage'>,
+export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'recheckDraftPage' | 'ensureExistingReady'>,
   workspace: ProfilePage<ChatPage>, active: () => boolean, reportSendProblem?: ReportSendProblem) {
   const profileId = workspace.profileId;
   const { page, targetId } = workspace;
   const current = () => active() && !!targetId && workspace.targetId === targetId &&
     workspace.page === page && workspace.profileId === profileId;
 
-  async function recheckTarget(phase: 'read' | 'insert' | 'send' = 'read', preflightTarget?: PreflightTarget) {
+  async function recheckTarget(phase: 'read' | 'insert' | 'send' = 'read', preflightTarget?: PreflightTarget,
+    expectedPage = workspace) {
     const checked = await (preflightTarget ? preflightTarget.recheck() :
-      phase === 'send' ? session.recheckDraftPage(workspace, phase) : session.recheckReadyPage(workspace, phase));
+      phase === 'send' ? session.recheckDraftPage(expectedPage, phase) : session.recheckReadyPage(expectedPage, phase));
     if (checked.status === 'blocked') throw new WorkspaceBlocked(checked.reason, 'Workspace changed');
-    if (checked.page.page !== page || checked.page.targetId !== targetId || checked.page.profileId !== profileId || !current()) {
+    if (checked.page.page !== expectedPage.page || checked.page.targetId !== targetId || checked.page.profileId !== profileId || !current()) {
       throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
     }
     return checked.isCurrent;
@@ -1019,7 +1022,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
     }
   }
 
-  async function inspectSnapshot(operation: ReadOperation, olderRows?: Map<string, MessageIdentity>) {
+  async function inspectSnapshot(operation: ReadOperation, olderRows?: Map<string, MessageIdentity>, readPage = page) {
     if (olderRows?.size) {
       operation = { ...operation, exclusions: { ...operation.exclusions,
         ids: [...(operation.exclusions?.ids ?? []), ...olderRows.keys()],
@@ -1029,14 +1032,14 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       if (snapshot?.messages.slice(historyLength).some(row => olderRows?.has(row.id))) throw new KnownHistoryUnverified();
       return snapshot;
     }
-    const snapshot = await page.evaluate(inspectMainChat, operation);
+    const snapshot = await readPage.evaluate(inspectMainChat, operation);
     const { history, anchor, following } = operation;
     const outgoing = operation.outgoing ?? operation.verifiedQuote?.outgoing;
     if (snapshot || operation.quoteParent || !history || !anchor || (!history.length && !outgoing)) {
       return verifyTail(snapshot, history?.length ?? 0);
     }
     // Align the live prefix before reading bodies. The original prompt and any observed replies stay protected.
-    const currentRows = await page.evaluate(inspectMainChat, { kind: 'read', captureDocument: true });
+    const currentRows = await readPage.evaluate(inspectMainChat, { kind: 'read', captureDocument: true });
     if (!currentRows || currentRows.documentEpoch !== anchor.documentEpoch) return;
     const rows = outgoing ? [...history, outgoing, ...(following ?? [])] : history;
     const align = (messages: MessageIdentity[]) => outgoing ? retainedHistory(messages, { rows, history }, targetId, true) :
@@ -1044,7 +1047,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
     const { trim, prefix } = align(currentRows.messages);
     const visible = currentRows.messages.slice(0, prefix + history.length - trim);
     const historical = [...history, ...visible];
-    const checked = await page.evaluate(inspectMainChat, { ...operation, history: visible, exclusions: {
+    const checked = await readPage.evaluate(inspectMainChat, { ...operation, history: visible, exclusions: {
       ...operation.exclusions,
       ids: [...(operation.exclusions?.ids ?? []), ...historical.map(row => row.id)],
       turns: [...(operation.exclusions?.turns ?? []), ...historical.map(row => row.turn)],
@@ -1129,10 +1132,18 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
     async function submit(text: string, signal: Pick<AbortSignal, 'aborted'>, heldBodies?: readonly ChatMessage[], timing?: ChatTiming,
       conversationOnly?: true, conversationHistoryLength?: number, replyParent?: MessageIdentity) {
       let stageStarted = timing ? performance.now() : 0;
-      const canInsert = await recheckBeforeSend();
-      if ((canInsert && !await canInsert()) || signal.aborted || !current() || attempted || !text.trim()) throw new Error('Editor changed');
+      if (attempted) throw new Error('Editor changed');
+      let isInsertAllowed: boolean;
+      try {
+        const canInsert = await recheckBeforeSend();
+        isInsertAllowed = !canInsert || await canInsert();
+      } catch (error) {
+        if (error instanceof PromptNotDispatched) throw error;
+        throw new PromptRejectedBeforeInsert(error instanceof WorkspaceBlocked ? error.reason : 'workspace-unverified', { cause: error });
+      }
+      if (!isInsertAllowed || signal.aborted || !current()) throw new PromptRejectedBeforeInsert('workspace-changed');
       // Textareas normalize CR and CRLF; do not write text the editor cannot retain exactly.
-      if (text.includes('\r')) throw new Error('Insert blocked: input-unavailable');
+      if (!text.trim() || text.includes('\r')) throw new PromptRejectedBeforeInsert('input-unavailable');
       timing?.('insert-guard', stageStarted);
       if (timing) stageStarted = performance.now();
       attempted = true;
@@ -1404,12 +1415,18 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       }
       return bindBaseline(refreshed);
     }
-    async function readReadySnapshot(operation: ReadOperation, remembered?: Map<string, MessageIdentity>) {
-      const guard = await recheckTarget();
-      const snapshot = await inspectSnapshot(operation, remembered);
-      if (!guard) await recheckTarget();
+    async function readReadySnapshot(operation: ReadOperation, remembered?: Map<string, MessageIdentity>, readWorkspace = workspace) {
+      const guard = await recheckTarget('read', undefined, readWorkspace);
+      const snapshot = await inspectSnapshot(operation, remembered, readWorkspace.page);
+      if (!guard) await recheckTarget('read', undefined, readWorkspace);
       if ((guard && !await guard()) || !current()) throw new WorkspaceBlocked('control-unavailable', 'Workspace changed');
       return snapshot;
+    }
+    function readyOperation(history: MessageIdentity[], outgoing: MessageIdentity, following: MessageIdentity[],
+      exclusions?: MessageExclusions): ReadOperation | undefined {
+      const anchor = submissionAnchor();
+      if (!anchor || (submittedQuote && !verifiedQuote)) return;
+      return { kind: 'read', history, outgoing, following, exclusions, anchor, checkReady: true, captureDocument: true, verifiedQuote };
     }
     return { baseline, targetId, submit, wakeIfIdle, waitForChange,
       async read(history, outgoing, following, exclusions) {
@@ -1435,10 +1452,18 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         throw new Error('Main chat unavailable');
       },
       async readReady(history, outgoing, following, exclusions) {
-        const anchor = submissionAnchor();
-        if (!anchor || (submittedQuote && !verifiedQuote)) return;
-        return readReadySnapshot({ kind: 'read', history, outgoing, following,
-          exclusions, anchor, checkReady: true, captureDocument: true, verifiedQuote }, olderRows);
+        const operation = readyOperation(history, outgoing, following, exclusions);
+        if (operation) return readReadySnapshot(operation, olderRows);
+      },
+      async readReadyAfterReconnect(history, outgoing, following, exclusions) {
+        const operation = readyOperation(history, outgoing, following, exclusions);
+        if (!operation || !current()) return;
+        // Legacy idle handoff can use a fresh wrapper, but only to read the original target and document.
+        const ready = await session.ensureExistingReady?.(profileId);
+        if (ready?.status !== 'ready' || ready.page.targetId !== targetId || ready.page.profileId !== profileId ||
+            ready.page.page === page || !current()) return;
+        const snapshot = await readReadySnapshot(operation, new Map(olderRows), ready.page);
+        if (snapshot?.documentEpoch === baseline.documentEpoch) return snapshot;
       },
       async proveHeldTranscript(history, bodies) {
         const { documentEpoch } = baseline;
@@ -1457,7 +1482,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
   }
   return { preflight, prepare: () => prepare(), read, readHeldQuotedPrompt, waitForChange, targetId,
     async resume(text: string, confirmedOutgoing?: MessageIdentity) {
-      const { baseline, read, readReady, proveHeldTranscript, readConversation } = await prepare(text, confirmedOutgoing);
-      return { baseline, read, readReady, proveHeldTranscript, readConversation, waitForChange, targetId };
+      const { baseline, read, readReady, readReadyAfterReconnect, proveHeldTranscript, readConversation } = await prepare(text, confirmedOutgoing);
+      return { baseline, read, readReady, readReadyAfterReconnect, proveHeldTranscript, readConversation, waitForChange, targetId };
     } };
 }

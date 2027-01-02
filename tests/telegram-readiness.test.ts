@@ -15,10 +15,62 @@ const notReady = '⚠️ Muse not ready. Silakan coba lagi nanti.';
 const TEST_START_MS = 1_700_000_000_500;
 
 function textUpdate(updateId: number, text: string) {
-  return { update_id: updateId, message: { message_id: updateId + 10, date: Math.ceil(Date.now() / 1_000),
+  return { update_id: updateId, message: { message_id: updateId + 10, date: Math.ceil(Date.now() / 1_000) + 2,
     from: { id: 456, first_name: 'Owner', is_bot: false },
     chat: { id: 456, type: 'private', first_name: 'Owner' }, text } } as const;
 }
+
+test('FT01: delayed identity and controller acquisition cannot make the first backlog fresh', async t => {
+  let nowMs = TEST_START_MS;
+  t.mock.method(Date, 'now', () => nowMs);
+  using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-app-readiness-'));
+  const stop = new AbortController();
+  const releaseReconnect = Promise.withResolvers<void>();
+  const notices: string[] = [];
+  const reports: string[] = [];
+  const update = (id: number, secondsAfterStart: number) => {
+    const original = textUpdate(id, 'Synthetic freshness boundary.');
+    return { ...original, message: { ...original.message, date: 1_700_000_000 + secondsAfterStart } };
+  };
+  let polls = 0;
+  assert.equal(await runApp(stop.signal, {
+    readConfig: () => config,
+    openStore: (_, access) => openBridgeStore(join(directory.path, 'state.sqlite'), access),
+    acquireController() {
+      nowMs += 2_000;
+      return { [Symbol.dispose]() {} };
+    },
+    workspace: () => ({
+      async reconnectAtStartup() { await releaseReconnect.promise; },
+      async prepare() { assert.fail('Pending workspace check must own admission'); },
+      async disconnect() {},
+    }),
+    report: line => reports.push(line),
+    transport: () => ({
+      async getMe() { nowMs += 10_000; return { id: 123, is_bot: true }; },
+      async getUpdates() {
+        if (++polls === 1) {
+          nowMs += 5_000;
+          return [update(1, 5), update(2, 11), update(3, 12), update(4, 13), update(5, 14), update(5, 14)];
+        }
+        if (polls === 2) {
+          nowMs += 25_000;
+          return [update(6, 18), update(6, 18)];
+        }
+        stop.abort();
+        releaseReconnect.resolve();
+        return [];
+      },
+      async sendMessage(chatId, text) {
+        assert.equal(chatId, '456');
+        notices.push(text);
+        return { message_id: 50 + notices.length, chat: { id: 456, type: 'private' } };
+      },
+    }),
+  }), 0);
+  assert.deepEqual(notices, [notReady, notReady]);
+  assert.ok(reports.includes('messaging: prompt not sent (startup-workspace-check)'));
+});
 
 test('FT01: the verified bot replies once while the startup reconnect is pending and then fails', { timeout: 5_000 }, async t => {
   t.mock.method(Date, 'now', () => TEST_START_MS);

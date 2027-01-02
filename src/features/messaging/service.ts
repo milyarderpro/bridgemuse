@@ -21,7 +21,11 @@ const MANUAL_LOGIN_RECHECK_MS = 2_000;
 const CONVERSATION_RECHECK_MS = 1_000;
 
 function needsManualLogin(error: unknown) {
-  return error instanceof WorkspaceBlocked && error.reason === 'muse-login-required';
+  return (error instanceof WorkspaceBlocked || error instanceof PromptRejectedBeforeInsert) && error.reason === 'muse-login-required';
+}
+
+function isManualLoginPaused(error: unknown) {
+  return (error instanceof WorkspaceBlocked || error instanceof PromptRejectedBeforeInsert) && error.reason === 'manual-login-paused';
 }
 
 function needsReconnect(error: unknown) {
@@ -82,6 +86,7 @@ export function createMessaging(options: {
 
   async function resumeManualLogin(original?: PromptContext, once = false): Promise<boolean> {
     const pending = manualLogin ??= { original, checking: false };
+    if (original) pending.original ??= original;
     if (pending.checking) return false;
     pending.checking = true;
     try {
@@ -90,6 +95,12 @@ export function createMessaging(options: {
       return ready;
     } finally {
       pending.checking = false;
+    }
+  }
+
+  function noteWorkspaceBlock(error: unknown) {
+    if (muse.recheckManualLogin && (needsManualLogin(error) || isManualLoginPaused(error))) {
+      manualLogin ??= { checking: false };
     }
   }
 
@@ -125,7 +136,7 @@ export function createMessaging(options: {
     try {
       if (!await releaseHeldDeliverySlot(context, muse, signal, allowRebind)) throw new Error('Held delivery handoff unverified');
     } catch (error) {
-      if (needsManualLogin(error) || (error instanceof WorkspaceBlocked && error.reason === 'manual-login-paused')) {
+      if (needsManualLogin(error) || isManualLoginPaused(error)) {
         manualLogin ??= { original: context, checking: false };
       }
       throw error;
@@ -313,8 +324,7 @@ export function createMessaging(options: {
       const loginRequired = needsManualLogin(error);
       const confirmed = snapshot.actions.some(action => action.kind === 'prompt' && action.status === 'confirmed');
       const cancelled = snapshot.task.status === 'cancelled';
-      if ((loginRequired || (error instanceof WorkspaceBlocked && error.reason === 'manual-login-paused')) &&
-          (!attempted || cancelled) && muse.recheckManualLogin) manualLogin ??= { checking: false };
+      if (!attempted || cancelled) noteWorkspaceBlock(error);
       if (!attempted) {
         store.finishTask(principal, task.taskId, 'cancelled');
       }
@@ -442,7 +452,7 @@ export function createMessaging(options: {
     }
   }
 
-  return { receive, receiveEdit, recoverAtStartup, prepareToPoll, drain: async () => {
+  return { receive, receiveEdit, recoverAtStartup, prepareToPoll, noteWorkspaceBlock, drain: async () => {
     while (workers.size) await Promise.all(workers);
     if (signal.aborted) await idle?.done;
   } };

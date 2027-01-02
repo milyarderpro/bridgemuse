@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { WorkspaceBlocked } from '../../muse/main-chat.ts';
 import type { ChatMessage, ChatSnapshot, MessageExclusions, MessageIdentity } from '../../muse/main-chat.ts';
 import type { ChatObserver } from '../../muse/managed-chat.ts';
 import { eligibleGeneralReplies, excludeTurnsWithOldIds, sameIdentity, type ChatObservation } from '../../database/general-checkpoint.ts';
@@ -409,8 +410,19 @@ export async function mirrorReplies(context: PromptContext, accepted: {
   function watchReleased() {
     const { targetId } = chat;
     const { documentEpoch } = baseline;
-    onIdle?.((nextSignal, immediate) => observe(nextSignal, nextSignal, immediate), async () =>
-      confirmReleasedReadiness(await readReady()), targetId && documentEpoch ? { targetId, documentEpoch } : undefined);
+    onIdle?.((nextSignal, immediate) => observe(nextSignal, nextSignal, immediate), async () => {
+      try {
+        return await confirmReleasedReadiness(await readReady());
+      } catch (error) {
+        if (!(error instanceof WorkspaceBlocked) || !chat.readReadyAfterReconnect || context.signal.aborted ||
+            (error.reason !== 'control-disconnected' && error.reason !== 'control-unavailable' && error.reason !== 'surface-unsafe')) {
+          throw error;
+        }
+        const ready = await chat.readReadyAfterReconnect(baseline.messages, identity, observed ?? [], readExclusions());
+        if (!context.signal.aborted && store.isGeneralSlotReleased(principal, task.taskId) && sameIdleSnapshot(snapshot, ready)) return true;
+        throw error;
+      }
+    }, targetId && documentEpoch ? { targetId, documentEpoch } : undefined);
   }
   try {
     await observe(context.signal);
