@@ -11,7 +11,9 @@ for (const mode of ['verified', 'idle append', 'expanded idle append', 'expanded
   'append at Send', 'leading relabel at Send', 'interior relabel at Send',
   'rollover after reopen', 'target changed', 'row changed', 'late body edit',
   'changed after release', 'unknown user', 'unknown body', 'unconfirmed', 'ambiguous delivery', 'live late rows'] as const) {
-  test(`General refreshes the held conversation and preserves the next input (${mode})`, { timeout: 6_000 }, async t => {
+  // Replaying the rollover window after reopening performs many durable SQLite commits.
+  const timeoutMs = mode === 'rollover after reopen' ? 30_000 : 6_000;
+  test(`General refreshes the held conversation and preserves the next input (${mode})`, { timeout: timeoutMs }, async t => {
     const path = databaseFile(t);
     const access = trustedAccess();
     const principal = owner('bot-a', { kind: 'main' });
