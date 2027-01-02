@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { mkdtempDisposableSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { AbortController } from 'abort-controller';
+import { GrammyError } from 'grammy';
 import { runApp } from '../src/app.ts';
 import { parseTelegramConfig } from '../src/config/telegram.ts';
 import { openBridgeStore } from '../src/database/bridge-store.ts';
@@ -20,56 +22,85 @@ function textUpdate(updateId: number, text: string) {
     chat: { id: 456, type: 'private', first_name: 'Owner' }, text } } as const;
 }
 
-test('FT01: delayed identity and controller acquisition cannot make the first backlog fresh', async t => {
+test('FT01: a successful empty Telegram poll, not clocks or a failed poll, begins prompt admission', { timeout: 5_000 }, async t => {
   let nowMs = TEST_START_MS;
   t.mock.method(Date, 'now', () => nowMs);
   using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-app-readiness-'));
+  const path = join(directory.path, 'state.sqlite');
   const stop = new AbortController();
   const releaseReconnect = Promise.withResolvers<void>();
+  const notifiedFresh = Promise.withResolvers<void>();
+  t.after(() => releaseReconnect.resolve());
   const notices: string[] = [];
   const reports: string[] = [];
   const update = (id: number, secondsAfterStart: number) => {
-    const original = textUpdate(id, 'Synthetic freshness boundary.');
-    return { ...original, message: { ...original.message, date: 1_700_000_000 + secondsAfterStart } };
+    const { message, ...event } = textUpdate(id, 'Synthetic freshness boundary.');
+    return { ...event, message: { ...message, date: 1_700_000_000 + secondsAfterStart } };
   };
   let polls = 0;
+  let preparations = 0;
   assert.equal(await runApp(stop.signal, {
     readConfig: () => config,
-    openStore: (_, access) => openBridgeStore(join(directory.path, 'state.sqlite'), access),
+    openStore: (_, access) => openBridgeStore(path, access),
     acquireController() {
       nowMs += 2_000;
       return { [Symbol.dispose]() {} };
     },
     workspace: () => ({
       async reconnectAtStartup() { await releaseReconnect.promise; },
-      async prepare() { assert.fail('Pending workspace check must own admission'); },
+      async prepare() { preparations++; throw new WorkspaceBlocked('editor-not-ready', 'Synthetic outage'); },
       async disconnect() {},
     }),
     report: line => reports.push(line),
     transport: () => ({
       async getMe() { nowMs += 10_000; return { id: 123, is_bot: true }; },
-      async getUpdates() {
-        if (++polls === 1) {
+      async getUpdates({ offset, timeout } = {}) {
+        const poll = ++polls;
+        if (poll === 1) {
+          assert.equal(offset, 0);
           nowMs += 5_000;
-          return [update(1, 5), update(2, 11), update(3, 12), update(4, 13), update(5, 14), update(5, 14)];
+          throw new GrammyError('Synthetic failure', { ok: false, error_code: 503, description: 'Unavailable' }, 'getUpdates', {});
         }
-        if (polls === 2) {
-          nowMs += 25_000;
-          return [update(6, 18), update(6, 18)];
+        if (poll === 2) {
+          assert.equal(offset, 0);
+          assert.equal(timeout, 0);
+          return [update(1, 14), update(2, 16), update(2, 16)];
         }
+        if (poll === 3) {
+          assert.equal(offset, 3);
+          using database = new DatabaseSync(path, { readOnly: true });
+          assert.deepEqual(database.prepare('SELECT update_id FROM telegram_updates WHERE task_id IS NULL ORDER BY update_id')
+            .all().map(row => row.update_id), [1, 2], 'Rejections were committed before acknowledgment');
+          assert.equal(database.prepare('SELECT count(*) AS count FROM tasks').get()?.count, 0);
+          assert.equal(notices.length, 2);
+          return [update(3, 999)];
+        }
+        if (poll === 4) {
+          releaseReconnect.resolve();
+          assert.equal(offset, 4);
+          assert.equal(timeout, 0);
+          return [];
+        }
+        if (poll === 5) {
+          assert.equal(offset, 4);
+          assert.equal(timeout, 25);
+          return [update(4, 1), update(4, 1)]; // A mis-set server date cannot move the queue boundary.
+        }
+        await notifiedFresh.promise;
         stop.abort();
-        releaseReconnect.resolve();
         return [];
       },
       async sendMessage(chatId, text) {
         assert.equal(chatId, '456');
         notices.push(text);
+        if (notices.length === 4) notifiedFresh.resolve();
         return { message_id: 50 + notices.length, chat: { id: 456, type: 'private' } };
       },
     }),
   }), 0);
-  assert.deepEqual(notices, [notReady, notReady]);
-  assert.ok(reports.includes('messaging: prompt not sent (startup-workspace-check)'));
+  assert.deepEqual(notices, [notReady, notReady, notReady, notReady]);
+  assert.equal(preparations, 1);
+  assert.equal(reports.filter(line => line === 'messaging: prompt not sent (telegram-startup-catch-up)').length, 3);
 });
 
 test('FT01: the verified bot replies once while the startup reconnect is pending and then fails', { timeout: 5_000 }, async t => {
@@ -103,7 +134,8 @@ test('FT01: the verified bot replies once while the startup reconnect is pending
     }),
     transport: () => ({
       async getMe() { return { id: 123, is_bot: true }; },
-      async getUpdates() {
+      async getUpdates({ timeout } = {}) {
+        if (timeout === 0) return [];
         if (!sentBatch) {
           sentBatch = true;
           return [pending, pending, foreign, group];
@@ -126,17 +158,17 @@ test('FT01: the verified bot replies once while the startup reconnect is pending
   assert.ok(reports.every(line => !line.includes('synthetic endpoint')));
 });
 
-test('FT01: a restart ignores offline updates and does not replay the prior rejection', { timeout: 5_000 }, async t => {
+test('FT01: restart before acknowledgment preserves the startup rejection without storing text or replaying it', { timeout: 5_000 }, async t => {
   using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-app-readiness-'));
   let nowMs = TEST_START_MS;
   t.mock.method(Date, 'now', () => nowMs);
   const rejected = textUpdate(1, 'Rejected in the first run.');
   const notices: string[] = [];
   let preparations = 0;
-  async function run(batch: ReturnType<typeof textUpdate>[]) {
+  async function run(backlog: ReturnType<typeof textUpdate>[], fresh?: ReturnType<typeof textUpdate>) {
     const stop = new AbortController();
     const notified = Promise.withResolvers<void>();
-    let sentBatch = false;
+    let polls = 0;
     assert.equal(await runApp(stop.signal, {
       readConfig: () => config,
       openStore: (_, access) => openBridgeStore(join(directory.path, 'state.sqlite'), access),
@@ -150,17 +182,21 @@ test('FT01: a restart ignores offline updates and does not replay the prior reje
       }),
       transport: () => ({
         async getMe() { return { id: 123, is_bot: true }; },
-        async getUpdates() {
-          if (!sentBatch) {
-            sentBatch = true;
-            return batch;
+        async getUpdates({ offset, timeout } = {}) {
+          if (++polls === 1) return backlog;
+          if (polls === 2) {
+            assert.equal(offset, 3);
+            assert.equal(timeout, 0);
+            return [];
           }
+          if (polls === 3 && fresh) return [fresh, fresh];
           await notified.promise;
           stop.abort();
           return [];
         },
         async sendMessage(chatId, text) {
           notices.push(text);
+          if (!fresh) stop.abort(); // Simulate interruption after the committed decision, before the next offset.
           notified.resolve();
           return { message_id: 50 + notices.length, chat: { id: Number(chatId), type: 'private' } };
         },
@@ -168,13 +204,18 @@ test('FT01: a restart ignores offline updates and does not replay the prior reje
     }), 0);
   }
   await run([rejected, rejected]);
+  using store = openBridgeStore(join(directory.path, 'state.sqlite'), config.access);
+  const principal = { kind: 'telegram', botId: '123', senderUserId: '456', chatId: '456', chatType: 'private', location: { kind: 'main' } } as const;
+  const route = store.findTelegramRoute(principal);
+  assert.ok(route);
+  assert.deepEqual(store.listTasks(principal, route.conversationId), []);
   nowMs += 60_000;
   const offline = textUpdate(2, 'Sent during downtime.');
   nowMs += 60_000;
   const fresh = textUpdate(3, offline.message.text);
-  await run([rejected, offline, fresh, fresh]);
-  assert.equal(preparations, 2);
-  assert.deepEqual(notices, [notReady, notReady]);
+  await run([rejected, offline], fresh);
+  assert.equal(preparations, 1);
+  assert.deepEqual(notices, [notReady, notReady, notReady]);
 });
 
 test('FT01: only fresh private Owner edits get a correction hint, once per update across restart', { timeout: 5_000 }, async t => {
@@ -192,7 +233,7 @@ test('FT01: only fresh private Owner edits get a correction hint, once per updat
   const notices: Array<{ chatId: string; text: string }> = [];
   async function run(batch: Array<typeof edit | typeof foreignUser | typeof group>) {
     const stop = new AbortController();
-    let sentBatch = false;
+    let polls = 0;
     assert.equal(await runApp(stop.signal, {
       readConfig: () => config,
       openStore: (_, access) => openBridgeStore(join(directory.path, 'state.sqlite'), access),
@@ -201,10 +242,9 @@ test('FT01: only fresh private Owner edits get a correction hint, once per updat
       transport: () => ({
         async getMe() { return { id: 123, is_bot: true }; },
         async getUpdates(options) {
-          if (!sentBatch) {
-            sentBatch = true;
-            return options?.allowed_updates?.includes('edited_message') ? batch : [];
-          }
+          if (++polls === 1) return [offlineEdit];
+          if (polls === 2) return [];
+          if (polls === 3) return options?.allowed_updates?.includes('edited_message') ? batch : [];
           stop.abort();
           return [];
         },
@@ -272,7 +312,8 @@ test('FT01: a new message reaches the same Muse chat after reconnection and manu
       }),
       transport: () => ({
         async getMe() { return { id: 123, is_bot: true }; },
-        async getUpdates() {
+        async getUpdates({ timeout } = {}) {
+          if (timeout === 0) return [];
           nextBatch++;
           if (nextBatch === 1) {
             await reconnected.promise;

@@ -2,7 +2,27 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AbortController } from 'abort-controller';
 import { GrammyError, HttpError } from 'grammy';
-import { pollTelegram } from '../../src/telegram/polling.ts';
+import { classifyPollingFailure, pollTelegram } from '../../src/telegram/polling.ts';
+
+test('startup catch-up is bounded and leaves the excess batch unacknowledged', async () => {
+  const offsets: number[] = [];
+  const received: number[] = [];
+  await assert.rejects(pollTelegram({
+    async getMe() { return assert.fail('Unexpected identity check'); },
+    async sendMessage() { return assert.fail('Unexpected send'); },
+    async getUpdates(options) {
+      assert.equal(options?.timeout, 0);
+      assert.equal(options?.limit, 10);
+      offsets.push(options.offset ?? -1);
+      return [{ update_id: offsets.length }];
+    },
+  }, new AbortController().signal, async (update, startup) => {
+    assert.equal(startup, true);
+    received.push(update.update_id);
+  }), error => classifyPollingFailure(error) === 'startup-backlog-remaining');
+  assert.deepEqual(offsets, [0, 2, 3, 4, 5]);
+  assert.deepEqual(received, [1, 2, 3, 4]);
+});
 
 test('polling keeps its persisted offset through bounded transport retries', async () => {
   const stop = new AbortController();

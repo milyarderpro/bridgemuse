@@ -179,6 +179,7 @@ for (const mode of ['background only', 'mapped reply', 'lost late receipt', 'saf
       transport: () => ({
         async getMe() { return { id: 123, is_bot: true }; },
         async getUpdates(options) {
+          if (options?.timeout === 0) return [];
           if (!options?.offset) return [a];
           if (options.offset === 2) {
             await aSent.promise;
@@ -623,6 +624,7 @@ for (const state of ['ready', 'background', 'waiting-owner', 'failed'] as const)
       transport: () => ({
         async getMe() { return { id: 123, is_bot: true }; },
         async getUpdates(options) {
+          if (options?.timeout === 0) return [];
           if (!options?.offset) return [update, update];
           await lastRead.promise;
           if (state === 'failed') await noticeSent.promise;
@@ -736,6 +738,7 @@ for (const [reference, metadata] of Object.entries(unresolvedReferences)) test(
       transport: () => ({
         async getMe() { return { id: 123, is_bot: true }; },
         async getUpdates(options) {
+          if (options?.timeout === 0) return [];
           offsets.push(options?.offset ?? 0);
           if (offsets.length === 1) return [update, update];
           if (offsets.length === 2) {
@@ -838,7 +841,8 @@ for (const delayed of [false, true]) {
         },
         transport: () => ({
           async getMe() { return { id: 123, is_bot: true }; },
-          async getUpdates() {
+          async getUpdates(options) {
+            if (options?.timeout === 0) return [];
             if (!polled) {
               polled = true;
               return [update, update];
@@ -923,7 +927,8 @@ for (const mode of ['safe', 'changed-reply', 'extra-reply', 'changed-at-handoff'
             } };
           } : undefined };
         },
-        transport: () => ({ getMe: identity, async getUpdates() {
+        transport: () => ({ getMe: identity, async getUpdates(options) {
+          if (options?.timeout === 0) return [];
           if (!polled) { polled = true; return [first]; }
           await noticed.promise;
           if (mode === 'fresh-notice') await handoffRead.promise;
@@ -1045,7 +1050,8 @@ for (const mode of ['safe', 'changed-reply', 'extra-reply', 'changed-at-handoff'
           } };
         } };
       },
-      transport: () => ({ getMe: identity, async getUpdates() {
+      transport: () => ({ getMe: identity, async getUpdates(options) {
+        if (options?.timeout === 0) return [];
         if (++polls === 1) {
           await recoveryChecked.promise;
           if (cold) {
@@ -1272,6 +1278,7 @@ for (const mode of ['restart', 'reconnect', 'binding-mismatch', 'question', 'def
       transport: () => ({
         async getMe() { return { id: Number(synthetic.botId), is_bot: true }; },
         async getUpdates(options) {
+          if (options?.timeout === 0) return [];
           offsets.push(options?.offset ?? 0);
           if (offsets.length === 1) return [update, update];
           if (mode !== 'notice-claimed' && mode !== 'legacy-hold') await sent.promise;
@@ -1397,7 +1404,8 @@ for (const interruption of ['logout', 'unknown-login', 'control-loss'] as const)
         },
         transport: () => ({
           async getMe() { return { id: Number(synthetic.botId), is_bot: true }; },
-          async getUpdates() {
+          async getUpdates(options) {
+            if (options?.timeout === 0) return [];
             if (firstPoll) { firstPoll = false; return [update, update]; }
             await held.promise;
             stop.abort();

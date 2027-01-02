@@ -3,7 +3,7 @@ import type { TelegramPrincipal } from '../../database/conversation-routes.ts';
 import { excludeTurnsWithOldIds, hasHistory, isMessageIdentity, readConversationAppend, sameIdentity, retainedHistory,
   KnownHistoryUnverified, type ChatWorkspaceIdentity } from '../../database/general-checkpoint.ts';
 import { REPLY_PROVENANCE_HELD, type Task } from '../../database/tasks.ts';
-import { BusyChat, ConversationAppendedBeforeSend, HeldTranscriptChanged, PromptNotDispatched, PromptRejectedBeforeInsert, WorkspaceBlocked, type ChatMessage, type ChatSnapshot, type ChatTiming, type MainChat, type MessageExclusions, type MessageIdentity } from '../../muse/main-chat.ts';
+import { BusyChat, ConversationAppendedBeforeSend, HeldTranscriptChanged, PromptNotDispatched, PromptRejectedBeforeInsert, SendDisabledBeforeClick, WorkspaceBlocked, type ChatMessage, type ChatSnapshot, type ChatTiming, type MainChat, type MessageExclusions, type MessageIdentity } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { BridgeStore } from './general.ts';
 import { recheckConversation, refreshConversation } from './provenance.ts';
@@ -242,6 +242,10 @@ export async function submitPrompt(context: PromptContext, muse: ManagedChat, se
           throw cause;
         }
         continue;
+      }
+      if (error instanceof SendDisabledBeforeClick) {
+        store.cancelUnsentPrompt(principal, action.actionId, claimToken, 'muse-send-disabled');
+        throw error;
       }
       if (error instanceof PromptNotDispatched || error instanceof HeldTranscriptChanged || error instanceof PromptRejectedBeforeInsert) {
         const reason = error instanceof PromptRejectedBeforeInsert ? 'muse-rejected-before-insert' :

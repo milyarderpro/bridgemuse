@@ -15,7 +15,6 @@ import { classifyPollingFailure, pollTelegram, type TelegramApi } from './telegr
 import { classifyGetMeFailure, readBotIdentity } from './telegram/bot-identity.ts';
 
 type PreflightMode = boolean | 'check';
-const TELEGRAM_CLOCK_SKEW_MS = 1_000;
 
 export async function runApp(signal: AbortSignal, {
   readConfig = readTelegramConfig,
@@ -155,14 +154,11 @@ export async function runApp(signal: AbortSignal, {
       try {
         stage = 'polling';
         if (preflight) report('BridgeMuse preflight: ready to poll.');
-        // Only the authenticated, exclusive receiver establishes the cutoff. Keep it across long polls
-        // and retries, excluding seconds that could contain pre-admission traffic with modest clock skew.
-        const firstOnlineSecond = Math.ceil((Date.now() + TELEGRAM_CLOCK_SKEW_MS) / 1_000);
-        await pollTelegram(api, signal, async update => {
+        await pollTelegram(api, signal, async (update, isStartupBacklog) => {
           stage = 'receive';
-          const general = readGeneralUpdate(String(bot.id), update, firstOnlineSecond);
-          if (general?.isEdit) await messaging.receiveEdit(general.input);
-          else if (general) await messaging.receive(general.input, { isCheckingWorkspace: checkingWorkspace });
+          const general = readGeneralUpdate(String(bot.id), update);
+          if (general?.isEdit) await messaging.receiveEdit(general.input, isStartupBacklog);
+          else if (general) await messaging.receive(general.input, { isCheckingWorkspace: checkingWorkspace, isStartupBacklog });
           stage = 'polling';
         });
       } finally {

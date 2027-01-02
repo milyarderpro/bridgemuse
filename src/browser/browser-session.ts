@@ -34,7 +34,7 @@ interface ExistingWorkspace<Page> {
   chatCheck?: 'read' | 'insert' | 'send';
   page?: ProfilePage<Page>;
   allowDraftSurface?: true;
-  resume?: { workspace?: LoginWorkspace<Page>; readOnly?: { signal: AbortSignal } };
+  resume?: { workspace?: LoginWorkspace<Page>; signal?: AbortSignal; canFinishPreparation: boolean };
   preflight?: ReadyWorkspace<Page>;
 }
 const UNAVAILABLE_CONTROL_REASONS = {
@@ -76,16 +76,17 @@ export class BrowserSession<Page> {
     return this.queue;
   }
 
-  /** Resume an owned workspace; service recovery may only probe an already prepared page. */
-  async resumeAfterManualLogin(profileId: string, readOnly?: { signal: AbortSignal }): Promise<ReadyResult<Page>> {
+  /** Only an explicit resume or a fresh prompt may finish the original pending preparation. */
+  async resumeAfterManualLogin(profileId: string, options?: { signal: AbortSignal; finishPreparation?: true }): Promise<ReadyResult<Page>> {
     const epoch = this.loginEpochs.get(profileId);
     if (!epoch) return { status: 'blocked', reason: 'profile-unbound' };
-    if (epoch.mode !== 'paused' || readOnly?.signal.aborted || (epoch.logout && !epoch.logout.workspace)) {
+    if (epoch.mode !== 'paused' || options?.signal.aborted || (epoch.logout && !epoch.logout.workspace)) {
       return { status: 'blocked', reason: 'manual-login-paused' };
     }
     const workspace = epoch.logout?.workspace;
-    if (readOnly && (!workspace || workspace.preparationPending)) return { status: 'blocked', reason: 'surface-unsafe' };
-    return this.requestReadiness(profileId, { page: workspace?.page, resume: { workspace, readOnly } });
+    const canFinishPreparation = !options || options.finishPreparation === true;
+    if (options && (!workspace || (workspace.preparationPending && !canFinishPreparation))) return { status: 'blocked', reason: 'surface-unsafe' };
+    return this.requestReadiness(profileId, { page: workspace?.page, resume: { workspace, signal: options?.signal, canFinishPreparation } });
   }
 
   /** Invalidate work that crosses a manual login pause, even if the profile has since resumed. */
@@ -129,7 +130,7 @@ export class BrowserSession<Page> {
     const epoch = this.loginEpochs.get(profileId);
     if (!epoch) return Promise.resolve({ status: 'blocked', reason: 'profile-unbound' });
     const resume = existingOnly?.resume;
-    const isCurrentEpoch = () => this.loginEpochs.get(profileId) === epoch && !resume?.readOnly?.signal.aborted;
+    const isCurrentEpoch = () => this.loginEpochs.get(profileId) === epoch && !resume?.signal?.aborted;
     if (epoch.mode === 'paused' && !resume) return Promise.resolve({ status: 'blocked', reason: 'manual-login-paused' });
     const existing = this.pending.get(profileId);
     if (!existingOnly && !capturePreflight && existing) return existing;
@@ -214,12 +215,12 @@ export class BrowserSession<Page> {
     if (!this.isSameControl(browser, current)) {
       return { status: 'blocked', reason: 'control-unavailable' };
     }
-    if (this.loginEpochs.get(profileId) !== epoch) return { status: 'blocked', reason: 'manual-login-paused' };
+    if (this.loginEpochs.get(profileId) !== epoch || existingOnly?.resume?.signal?.aborted) return { status: 'blocked', reason: 'manual-login-paused' };
     if (existingOnly && current.surface.status === 'preparation-pending') {
-      if (!loginWorkspace?.preparationPending || existingOnly.resume?.readOnly) {
+      if (!loginWorkspace?.preparationPending || !existingOnly.resume?.canFinishPreparation) {
         return { status: 'blocked', reason: 'surface-unsafe' };
       }
-      return this.resumePreparation(current.surface, profileId, current, epoch, loginWorkspace.page);
+      return this.resumePreparation(current.surface, profileId, current, epoch, loginWorkspace.page, undefined, existingOnly.resume.signal);
     }
     if (existingOnly && current.surface.status === 'missing') return { status: 'blocked', reason: 'surface-unsafe' };
     const expectedPage = existingOnly?.page;
@@ -288,13 +289,13 @@ export class BrowserSession<Page> {
 
   private async resumePreparation(
     pending: PendingPreparation<Page>, profileId: string, browser: ConnectedBrowser<Page>, epoch: LoginEpoch<Page>,
-    expectedPage?: ProfilePage<Page>, capturePreflight?: CapturePreflight<Page>,
+    expectedPage?: ProfilePage<Page>, capturePreflight?: CapturePreflight<Page>, signal?: AbortSignal,
   ): Promise<ProfileCheck<Page>> {
     const probe: { result?: ProfileCheck<Page>; url?: string } = {};
     const { processId, sdk } = browser;
     this.invalidateCurrentCounts();
     const occupancy = await pending.resumePreparation(async (page, url) => {
-      if (page.profileId !== profileId || !page.targetId ||
+      if (signal?.aborted || page.profileId !== profileId || !page.targetId ||
           (expectedPage && !this.hasSamePage(expectedPage, page)) ||
           (probe.result && (probe.result.status !== 'ready' || !this.hasSamePage(probe.result.page, page)))) {
         probe.result = { status: 'blocked', reason: 'surface-unsafe' };
@@ -305,7 +306,7 @@ export class BrowserSession<Page> {
       probe.result = readiness.status === 'notify-owner' ? {
         ...readiness, workspace: { processId, page, preparationPending: true },
       } : readiness;
-      return readiness.status === 'ready';
+      return !signal?.aborted && readiness.status === 'ready';
     });
     const result = probe.result;
     if (result && result.status !== 'ready') return result;

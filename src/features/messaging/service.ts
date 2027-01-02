@@ -2,7 +2,7 @@ import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AccountAccess } from '../../config/account-access.ts';
 import type { TelegramPrincipal } from '../../database/conversation-routes.ts';
-import { BusyChat, PromptRejectedBeforeInsert, WorkspaceBlocked } from '../../muse/main-chat.ts';
+import { BusyChat, PromptRejectedBeforeInsert, SendDisabledBeforeClick, WorkspaceBlocked } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { GeneralText } from '../../telegram/general.ts';
 import { admitGeneralText, claimGeneralEdit, type BridgeStore } from './general.ts';
@@ -66,14 +66,15 @@ export function createMessaging(options: {
     return worker;
   }
 
-  async function waitForManualLogin(once: boolean): Promise<boolean> {
+  async function waitForManualLogin(once: boolean, finishPreparation?: true): Promise<boolean> {
     if (!muse.recheckManualLogin || signal.aborted) return false;
     const recheck = AbortSignal.any([signal, AbortSignal.timeout(MANUAL_LOGIN_WINDOW_MS)]);
     const stopped = Promise.withResolvers<false>();
     using listener = addAbortListener(recheck, () => stopped.resolve(false));
+    const options = finishPreparation ? { finishPreparation } : undefined;
     async function check() {
       while (!recheck.aborted) {
-        const status = await muse.recheckManualLogin?.(recheck);
+        const status = await muse.recheckManualLogin?.(recheck, options);
         if (status === 'ready') return !recheck.aborted;
         if (once || (status !== 'muse-login-required' && status !== 'editor-not-ready')) return false;
         await delay(MANUAL_LOGIN_RECHECK_MS, undefined, { signal: recheck });
@@ -90,7 +91,7 @@ export function createMessaging(options: {
     if (pending.checking) return false;
     pending.checking = true;
     try {
-      const ready = await waitForManualLogin(once);
+      const ready = await waitForManualLogin(once, once && !pending.original ? true : undefined);
       if (ready) manualLogin = undefined;
       return ready;
     } finally {
@@ -373,7 +374,8 @@ export function createMessaging(options: {
       if (signal.aborted) return;
       if (attempted && !cancelled) await notifyHold(context);
       else await rejectPrompt(error instanceof WorkspaceBlocked || error instanceof PromptRejectedBeforeInsert ? error.reason ?? 'unavailable' :
-        error instanceof KnownHistoryUnverified ? KNOWN_HISTORY_UNVERIFIED : error instanceof BusyChat ? 'editor-busy' : 'unavailable');
+        error instanceof SendDisabledBeforeClick ? 'send-disabled' : error instanceof KnownHistoryUnverified ? KNOWN_HISTORY_UNVERIFIED :
+          error instanceof BusyChat ? 'editor-busy' : 'unavailable');
     }
   }
 
@@ -403,11 +405,13 @@ export function createMessaging(options: {
     }
   }
 
-  async function receive(input: GeneralText, polling?: { isCheckingWorkspace: boolean }) {
+  async function receive(input: GeneralText, polling?: { isCheckingWorkspace: boolean; isStartupBacklog?: boolean }) {
     if (signal.aborted) return;
-    if (polling && (polling.isCheckingWorkspace || restoringRelease)) {
+    if (polling && (polling.isStartupBacklog || polling.isCheckingWorkspace || restoringRelease)) {
       if (admitGeneralText(store, access, input, true)?.decision === 'held') {
-        await rejectPrompt(polling.isCheckingWorkspace ? 'startup-workspace-check' : 'recovery-held');
+        const reason = polling.isStartupBacklog ? 'telegram-startup-catch-up' :
+          polling.isCheckingWorkspace ? 'startup-workspace-check' : 'recovery-held';
+        await rejectPrompt(reason);
       }
       return;
     }
@@ -446,8 +450,8 @@ export function createMessaging(options: {
     startWorker(processText(context, previous));
   }
 
-  async function receiveEdit(input: GeneralText) {
-    if (!signal.aborted && claimGeneralEdit(store, access, input)) {
+  async function receiveEdit(input: GeneralText, isStartupBacklog = false) {
+    if (!signal.aborted && claimGeneralEdit(store, access, input) && !isStartupBacklog) {
       await notify(EDIT_NOTICE).catch(() => report('messaging: notice unavailable'));
     }
   }

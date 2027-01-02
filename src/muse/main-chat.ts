@@ -117,6 +117,11 @@ export class PromptNotDispatched extends WorkspaceBlocked {
   constructor() { super('muse-login-required', 'Muse logged out before Send'); }
 }
 
+/** The DOM returned before click. The inserted draft still belongs to the Owner. */
+export class SendDisabledBeforeClick extends Error {
+  constructor() { super('Send blocked: send-disabled'); }
+}
+
 export class HeldTranscriptChanged extends Error {}
 /** The adapter stopped before dispatching Send and can safely cancel this prompt claim. */
 export class PromptRejectedBeforeInsert extends Error {
@@ -991,7 +996,8 @@ export async function prepareMainChat(session: Session, profile: AgentProfile, p
 export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'recheckDraftPage' | 'ensureExistingReady'>,
   workspace: ProfilePage<ChatPage>, active: () => boolean, reportSendProblem?: ReportSendProblem) {
   const profileId = workspace.profileId;
-  const { page, targetId } = workspace;
+  const { targetId } = workspace;
+  let { page } = workspace;
   const current = () => active() && !!targetId && workspace.targetId === targetId &&
     workspace.page === page && workspace.profileId === profileId;
 
@@ -1112,7 +1118,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
     let submittedText = confirmedText;
     let submittedQuote: { parent: MessageIdentity; signal: Pick<AbortSignal, 'aborted'> } | undefined;
     let verifiedQuote: ReadOperation['verifiedQuote'];
-    const olderRows = new Map<string, MessageIdentity>();
+    let olderRows = new Map<string, MessageIdentity>();
     function sendFailure(reason: SendProblem) {
       reportSendProblem?.(reason);
       return new Error(`Send ${reason === 'page-evaluation' ? 'unconfirmed' : 'blocked'}: ${reason}`);
@@ -1318,6 +1324,10 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         if (conversationOnly && (status === 'conversation-busy' || typeof status === 'object')) {
           await releaseAfterAppend(status);
         }
+        if (status === 'send-disabled') {
+          reportSendProblem?.(status);
+          throw new SendDisabledBeforeClick();
+        }
         if (conversationOnly && typeof status === 'string' && status !== 'ready' && UI_STATUSES.includes(status)) {
           reportSendProblem?.(status);
           throw new HeldTranscriptChanged();
@@ -1329,7 +1339,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         if (replyParent) submittedQuote = { parent: replyParent, signal };
         timing?.('click', stageStarted);
       } catch (error) {
-        provedNoDispatch = error instanceof PromptNotDispatched || error instanceof HeldTranscriptChanged ||
+        provedNoDispatch = error instanceof PromptNotDispatched || error instanceof SendDisabledBeforeClick || error instanceof HeldTranscriptChanged ||
           error instanceof PromptRejectedBeforeInsert || error instanceof ConversationAppendedBeforeSend;
         throw error;
       } finally {
@@ -1458,12 +1468,20 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
       async readReadyAfterReconnect(history, outgoing, following, exclusions) {
         const operation = readyOperation(history, outgoing, following, exclusions);
         if (!operation || !current()) return;
-        // Legacy idle handoff can use a fresh wrapper, but only to read the original target and document.
+        const previousWorkspace = workspace;
+        // Only the legacy idle handoff can adopt a fresh wrapper for the original target and document.
         const ready = await session.ensureExistingReady?.(profileId);
         if (ready?.status !== 'ready' || ready.page.targetId !== targetId || ready.page.profileId !== profileId ||
-            ready.page.page === page || !current()) return;
-        const snapshot = await readReadySnapshot(operation, new Map(olderRows), ready.page);
-        if (snapshot?.documentEpoch === baseline.documentEpoch) return snapshot;
+            ready.page.page === page || workspace !== previousWorkspace || !current()) return;
+        const remembered = new Map(olderRows);
+        const snapshot = await readReadySnapshot(operation, remembered, ready.page);
+        if (!snapshot || snapshot.documentEpoch !== baseline.documentEpoch || workspace !== previousWorkspace || !current()) return;
+        // The released observer will resume on a changed reply. Adopt the verified wrapper only
+        // after the anchored read, so its next read cannot fall back to the disconnected page.
+        workspace = ready.page;
+        page = workspace.page;
+        olderRows = remembered;
+        return snapshot;
       },
       async proveHeldTranscript(history, bodies) {
         const { documentEpoch } = baseline;

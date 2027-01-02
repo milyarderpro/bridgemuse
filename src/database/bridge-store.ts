@@ -720,7 +720,7 @@ export function openBridgeStore(path: string, access: AccountAccess, { readOnly 
     }
 
     function cancelUnsentPrompt(principal: Principal, actionId: string, claimToken: string,
-      reason: 'muse-logout-before-send' | 'held-transcript-changed-before-send' | 'muse-rejected-before-insert' = 'muse-logout-before-send') {
+      reason: 'muse-logout-before-send' | 'held-transcript-changed-before-send' | 'muse-rejected-before-insert' | 'muse-send-disabled' = 'muse-logout-before-send') {
       transaction(database, () => {
         const action = actions.getAction(principal, actionId);
         if (action.kind !== 'prompt' || action.status !== 'claimed' || tasks.getTask(principal, action.taskId).status !== 'queued') conflict();

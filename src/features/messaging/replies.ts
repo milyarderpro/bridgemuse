@@ -419,8 +419,10 @@ export async function mirrorReplies(context: PromptContext, accepted: {
           throw error;
         }
         const ready = await chat.readReadyAfterReconnect(baseline.messages, identity, observed ?? [], readExclusions());
-        if (!context.signal.aborted && store.isGeneralSlotReleased(principal, task.taskId) && sameIdleSnapshot(snapshot, ready)) return true;
-        throw error;
+        if (!ready || context.signal.aborted || !store.isGeneralSlotReleased(principal, task.taskId)) throw error;
+        // A changed reply rejects this successor. Restart the live observer on the new wrapper
+        // to verify provenance and reconcile the original delivery before another handoff.
+        return await confirmReleasedReadiness(ready) && !context.signal.aborted;
       }
     }, targetId && documentEpoch ? { targetId, documentEpoch } : undefined);
   }

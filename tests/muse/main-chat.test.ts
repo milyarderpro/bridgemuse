@@ -3,6 +3,7 @@ import { mkdtempDisposableSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { AbortController } from 'abort-controller';
 import { runApp } from '../../src/app.ts';
@@ -1836,7 +1837,7 @@ for (const mode of ['exact rollover', 'clipped assistant', 'wake clips assistant
   });
 }
 
-for (const mode of ['same target', 'target changed', 'document changed', 'reply changed', 'unsafe surface'] as const) {
+for (const mode of ['same target', 'target changed', 'document changed', 'reply changed', 'history missing', 'unsafe surface'] as const) {
   test(`legacy idle handoff after a CDP reconnect: ${mode}`, { timeout: 5_000 }, async t => {
     const config = parseTelegramConfig(JSON.stringify({ token: '123:synthetic_secret', botId: '123',
       ownerTelegramUserId: '456', museAccountId: 'sample' }), 'profile-a');
@@ -1847,6 +1848,7 @@ for (const mode of ['same target', 'target changed', 'document changed', 'reply 
     const rows: MessageElement[] = [];
     const { inspect, editor, effects, state } = composer(false, rows);
     const prompts: string[] = [], replies: string[] = [], notices: string[] = [];
+    const replyEdited = Promise.withResolvers<void>();
     function makePage(): ChatPage {
       let draft: ReturnType<typeof inspectMainChat>;
       return {
@@ -1890,11 +1892,13 @@ for (const mode of ['same target', 'target changed', 'document changed', 'reply 
       async checkBoundTarget(location, id, expected) { return async () => this.isCurrent?.(location, id, expected) === true; },
       async relaunchIfStillDead() { assert.fail('Unexpected relaunch'); },
     }, async () => ({ login: 'logged-in', editorReady: !editor.value }), async () => assert.fail('Unexpected login alert'));
-    const service = createMessaging({ store, access, muse, signal: stop.signal, report() {}, async notify(text) { notices.push(text); },
+    const service = createMessaging({ store, access, muse: { ...muse, recover: undefined }, signal: stop.signal,
+      report() {}, async notify(text) { notices.push(text); },
       async send(_, text, change) {
         if (!change) return String(replies.push(text));
         assert.deepEqual(change, { kind: 'edit', messageId: '1' });
         replies[0] = text;
+        replyEdited.resolve();
         return change.messageId;
       } });
     t.after(() => stop.abort());
@@ -1904,22 +1908,34 @@ for (const mode of ['same target', 'target changed', 'document changed', 'reply 
     assert.deepEqual(replies, ['Answer 1']);
     const route = store.findTelegramRoute(principal);
     assert.ok(route);
-    assert.ok(store.isGeneralSlotReleased(principal, store.listTasks(principal, route.conversationId)[0].taskId));
+    const [first] = store.listTasks(principal, route.conversationId);
+    assert.ok(store.isGeneralSlotReleased(principal, first.taskId));
 
     connection = connect(mode === 'target changed' ? 'replacement' : 'original');
     isUnsafe = mode === 'unsafe surface';
     if (mode === 'document changed') state.timeOrigin++;
     if (mode === 'reply changed') rows[1] = message('reply-1', 'assistant', 'turn-1', 'Changed answer');
+    if (mode === 'history missing') rows.shift();
     await receive(2, 'Fresh prompt');
     await service.drain();
     await receive(2, 'Fresh prompt');
 
     const canSubmit = mode === 'same target';
     assert.deepEqual(prompts, canSubmit ? ['First prompt', 'Fresh prompt'] : ['First prompt']);
-    // Recovery can still update the earlier reply in place without sending the rejected successor.
-    const expectedReplies = mode === 'reply changed' ? ['Changed answer'] : canSubmit ? ['Answer 1', 'Answer 2'] : ['Answer 1'];
-    assert.deepEqual(replies, expectedReplies);
     assert.deepEqual(notices, canSubmit ? [] : ['⚠️ Muse not ready. Silakan coba lagi nanti.']);
+    if (mode === 'reply changed') {
+      // No cold recovery: the original live observer must rebind, edit the reply, and release again.
+      await Promise.race([replyEdited.promise, new Promise<void>((_, reject) => {
+        setTimeout(() => reject(new Error('Rebound observer did not mirror the edit')), 1_200).unref();
+      })]);
+      for (let attempt = 0; attempt < 40 && !store.isGeneralSlotReleased(principal, first.taskId); attempt++) await delay(20);
+      assert.ok(store.isGeneralSlotReleased(principal, first.taskId));
+      await receive(3, 'Another fresh prompt');
+      await service.drain();
+      assert.deepEqual(prompts, ['First prompt', 'Another fresh prompt']);
+    }
+    assert.deepEqual(replies, mode === 'reply changed' ? ['Changed answer', 'Answer 2'] :
+      canSubmit ? ['Answer 1', 'Answer 2'] : ['Answer 1']);
     assert.deepEqual(effects, { writes: prompts.length, inputs: prompts.length, clicks: prompts.length });
     stop.abort();
     await service.drain();
@@ -2269,7 +2285,7 @@ for (const [change, reason] of [
   });
 }
 
-for (const mode of ['confirmed', 'fresh', 'draft', 'expired', 'late-login', 'startup-paused', 'startup-reconnect'] as const) {
+for (const mode of ['confirmed', 'fresh', 'draft', 'expired', 'late-login', 'startup-paused', 'startup-reconnect', 'startup-preparation'] as const) {
   test(`app and managed workspace handle manual login: ${mode}`, { timeout: 8000 }, async (context) => {
     const stop = new AbortController();
     const done = Promise.withResolvers<void>();
@@ -2300,7 +2316,10 @@ for (const mode of ['confirmed', 'fresh', 'draft', 'expired', 'late-login', 'sta
     const notices: string[] = [];
     const reports: string[] = [];
     const submitted: string[] = [];
-    const isStartupPaused = mode === 'startup-paused' || mode === 'startup-reconnect';
+    const isStartupPaused = mode === 'startup-paused' || mode === 'startup-reconnect' || mode === 'startup-preparation';
+    const occupancy = { windows: 1, pages: 1, startupPickerWindows: 0, peakWindows: 1, peakPages: 1, peakStartupPickerWindows: 0 };
+    let isPreparationPending = mode === 'startup-preparation';
+    let completedPreparation = 0;
     let loggedIn = !isStartupPaused;
     let loginProbes = 0;
     let polls = 0;
@@ -2369,9 +2388,15 @@ for (const mode of ['confirmed', 'fresh', 'draft', 'expired', 'late-login', 'sta
         ...(mode === 'startup-reconnect' ? { async reconnectIfOccupied() { return true; } } : {}),
         async disconnect() {},
         async observe() {
+          if (isPreparationPending) return { status: 'owned-connected', processId: 'same-process', sdk, occupancy,
+            surface: { status: 'preparation-pending', async resumePreparation(verifyMuse) {
+              if (!await verifyMuse(profilePage)) return;
+              completedPreparation++;
+              isPreparationPending = false;
+              return occupancy;
+            } } };
           const status = loggedIn && !editor.value ? 'present' : 'draft-unsafe';
-          return { status: 'owned-connected', processId: 'same-process', sdk, surface: { status, page: profilePage },
-            occupancy: { windows: 1, pages: 1, startupPickerWindows: 0, peakWindows: 1, peakPages: 1, peakStartupPickerWindows: 0 } };
+          return { status: 'owned-connected', processId: 'same-process', sdk, surface: { status, page: profilePage }, occupancy };
         },
         isCurrent: (_, profileId, expected) => profileId === profilePage.profileId && expected.processId === 'same-process' &&
           expected.sdk === sdk && expected.surface.status === (loggedIn && !editor.value ? 'present' : 'draft-unsafe') &&
@@ -2395,7 +2420,8 @@ for (const mode of ['confirmed', 'fresh', 'draft', 'expired', 'late-login', 'sta
       }, alertOwner, reportSendProblem),
       transport: () => ({
         async getMe() { return { id: 123, is_bot: true }; },
-        async getUpdates() {
+        async getUpdates({ timeout } = {}) {
+          if (timeout === 0) return [];
           if (++polls === 1) {
             await preflightChecked.promise;
             if (isStartupPaused) loggedIn = true;
@@ -2445,11 +2471,12 @@ for (const mode of ['confirmed', 'fresh', 'draft', 'expired', 'late-login', 'sta
       }),
     }), 0);
     assert.equal(starts, mode === 'startup-reconnect' ? 0 : 1);
+    assert.equal(completedPreparation, mode === 'startup-preparation' ? 1 : 0);
     assert.equal(loginProbes, mode === 'fresh' || mode === 'draft' || isStartupPaused ? 0 : 1);
     assert.deepEqual(submitted, mode === 'draft' ? [] : [`${privateSentinel}-${freshUpdateId}`]);
     assert.equal(editor.value, mode === 'draft' ? input.text : '');
     assert.deepEqual(effects, { writes: 1, inputs: 1, clicks: mode === 'draft' ? 0 : 1 });
-    const expectedNotices = mode === 'startup-paused' ? [] : [loginNotice];
+    const expectedNotices = isStartupPaused && mode !== 'startup-reconnect' ? [] : [loginNotice];
     if (freshUpdateId > 1 || mode === 'draft') expectedNotices.push(notReady);
     if (mode === 'late-login') expectedNotices.push(notReady);
     if (freshUpdateId > 1 || mode === 'confirmed' || isStartupPaused) expectedNotices.push(reply);
@@ -2676,7 +2703,7 @@ test('a split-turn answer needs a confirmed anchor, unchanged document and obser
 });
 
 for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled late row', 'changed target', 'lost receipt', 'foreign lane',
-  'pre-insert target proof lost', 'insert response lost',
+  'pre-insert target proof lost', 'insert response lost', 'send disabled', 'click response lost',
   'bounded history', 'bounded history with internal gap'] as const) {
   test(`managed app observes split-turn text in the original General (${mode})`, { timeout: 5000 }, async () => {
     using directory = mkdtempDisposableSync(join(tmpdir(), 'bridge-split-turn-'));
@@ -2699,7 +2726,7 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
       message(id, role, index < 2 ? 'saved-2' : turn)) : restoredRows();
     if (mode === 'bounded history with internal gap') history[8] = message('replacement', 'assistant', 'replacement-turn');
     const rows = [...history];
-    const { inspect, editor, effects } = composer(false, rows);
+    const { inspect, editor, effects, send } = composer(false, rows);
     const late = message('late-old-result', 'assistant', 'old');
     const answer = message('new-answer', 'assistant', 'different');
     answer.additionalSelectors.push('[data-message-item]');
@@ -2795,12 +2822,14 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
         if (operation.kind === 'read' && 'outgoing' in operation && operation.outgoing && mode === 'changed target') {
           targetId = 'replacement-target';
         }
+        if (operation.kind === 'send' && mode === 'click response lost') throw new Error('Synthetic click response lost');
         return result;
       },
       async evaluateHandle(probe, operation) {
         assert.equal(probe, inspectMainChat);
         receipt = inspect(operation);
         if (mode === 'insert response lost') throw new Error('Synthetic insert response lost after the setter');
+        if (mode === 'send disabled') send.enabled = false;
         return { async evaluate(readReceipt) { return readReceipt(receipt); }, async dispose() {} };
       },
     };
@@ -2836,7 +2865,8 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
         }, async () => ({ login: 'logged-in', editorReady: !editor.value }), alertOwner),
         transport: () => ({
           async getMe() { return { id: 123, is_bot: true }; },
-          async getUpdates() {
+          async getUpdates({ timeout } = {}) {
+            if (timeout === 0) return [];
             if (++polls === 1) return [update, update, { ...update, update_id: 2,
               message: { ...update.message, message_id: 11, message_thread_id: 7 } }];
             if (!restart || mode !== 'lost receipt') await done.promise;
@@ -2857,16 +2887,23 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
     assert.equal(await run(false), 0);
     assert.equal(foreignBodyReads, 0);
     assert.equal(oldBodyReads, 0);
-    if (mode === 'pre-insert target proof lost' || mode === 'insert response lost') {
+    if (mode === 'pre-insert target proof lost' || mode === 'insert response lost' || mode === 'send disabled' || mode === 'click response lost') {
       const isPreInsert = mode === 'pre-insert target proof lost';
-      assert.deepEqual(messages, [isPreInsert ? unsent : held]);
-      assert.deepEqual(effects, { writes: Number(!isPreInsert), inputs: Number(!isPreInsert), clicks: 0 });
+      const isProvenUnsent = isPreInsert || mode === 'send disabled';
+      assert.deepEqual(messages, [isProvenUnsent ? unsent : held]);
+      assert.deepEqual(effects, { writes: Number(!isPreInsert), inputs: Number(!isPreInsert), clicks: Number(mode === 'click response lost') });
+      if (mode === 'send disabled') assert.equal(editor.value, instruction);
       using store = openBridgeStore(database, config.access);
       const route = store.findTelegramRoute(principal);
       assert.ok(route);
       const [task] = store.listTasks(principal, route.conversationId);
-      assert.equal(task.status, isPreInsert ? 'cancelled' : 'queued');
-      assert.deepEqual(store.listTaskActions(principal, task.taskId).map(action => action.status), [isPreInsert ? 'failed' : 'uncertain']);
+      assert.equal(task.status, isProvenUnsent ? 'cancelled' : 'queued');
+      const [action] = store.listTaskActions(principal, task.taskId);
+      assert.equal(action.status, isProvenUnsent ? 'failed' : 'uncertain');
+      if (mode === 'send disabled') {
+        assert.equal(action.evidence, 'muse-send-disabled');
+        assert.equal(store.latestGeneralTurn(principal, route.conversationId), undefined);
+      }
       return;
     }
     if (mode === 'bounded history with internal gap') {

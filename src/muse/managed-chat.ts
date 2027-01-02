@@ -21,7 +21,7 @@ export interface ManagedChat {
   prepare(): Promise<MainChat>;
   recover?(store: RecoveryStore, principal: Principal, taskId: string, openIfCold?: true): Promise<ChatObserver>;
   hasWorkspace?(): boolean;
-  recheckManualLogin?(signal: AbortSignal): Promise<'ready' | BlockReason>;
+  recheckManualLogin?(signal: AbortSignal, options?: { finishPreparation?: true }): Promise<'ready' | BlockReason>;
   disconnect(): Promise<void>;
 }
 
@@ -106,10 +106,10 @@ export function bindManagedChat(binding: Readonly<AccountBinding>, control: Brow
     if (plan.route.navigation.kind !== 'main' || plan.route.profileId !== profileId) throw new Error('Recovery route mismatch');
     return bindMainChat(session, plan.page, plan.isSameLoginEpoch);
   }
-  async function recheckManualLogin(signal: AbortSignal): Promise<'ready' | BlockReason> {
+  async function recheckManualLogin(signal: AbortSignal, options?: { finishPreparation?: true }): Promise<'ready' | BlockReason> {
     if (!startup || signal.aborted) return 'manual-login-paused';
     await startup;
-    const resumed = await session.resumeAfterManualLogin(profileId, { signal });
+    const resumed = await session.resumeAfterManualLogin(profileId, { signal, ...options });
     if (resumed.status === 'blocked') return resumed.reason;
     if (signal.aborted) return 'manual-login-paused';
     return 'ready';

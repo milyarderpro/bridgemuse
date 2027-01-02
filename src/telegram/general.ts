@@ -16,13 +16,11 @@ function positiveId(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
-export function readGeneralUpdate(botId: string, update: unknown, firstOnlineSecond?: number) {
+export function readGeneralUpdate(botId: string, update: unknown) {
   if (!isObject(update) || Object.keys(update).length !== 2 || !positiveId(update.update_id)) return;
   const isEdit = 'edited_message' in update;
   const message = isEdit ? update.edited_message : update.message;
   if (!isObject(message)) return;
-  const eventTime = isEdit ? message.edit_date : message.date;
-  if (firstOnlineSecond !== undefined && (!positiveId(eventTime) || eventTime < firstOnlineSecond)) return;
   const { from, chat, text, entities } = message;
   if (!isObject(from) || from.is_bot !== false || !positiveId(from.id) || !isObject(chat) ||
       chat.type !== 'private' || chat.id !== from.id || !positiveId(message.message_id) ||
