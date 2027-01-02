@@ -218,7 +218,7 @@ test('General observes idle edits and replies, hands off in order, and verifies 
     await receive(1);
     await receive(2);
     assert.equal(notices.length, 1);
-    assert.match(notices[0], /masih sibuk/);
+    assert.equal(notices[0], '⚠️ Muse not ready. Silakan coba lagi nanti.');
     maySubmit.resolve();
     await messaging.drain();
     const route = store.findTelegramRoute(principal);
@@ -270,7 +270,7 @@ test('General observes idle edits and replies, hands off in order, and verifies 
   await receive(40);
   await messaging.drain();
   assert.equal(submissions, 3);
-  assert.match(notices.at(-1) ?? '', /belum dikirim/);
+  assert.equal(notices.at(-1), '⚠️ Muse not ready. Silakan coba lagi nanti.');
   const third = reopened.listTasks(principal, route.conversationId)[2];
   for (let attempt = 0; attempt < 30; attempt++) {
     if (edits.length === 2 && reopened.isGeneralSlotReleased(principal, third.taskId)) break;
@@ -286,7 +286,7 @@ test('General observes idle edits and replies, hands off in order, and verifies 
   await receive(5);
   await messaging.drain();
   assert.equal(submissions, 4);
-  assert.match(notices.at(-1) ?? '', /belum dikirim/);
+  assert.equal(notices.at(-1), '⚠️ Muse not ready. Silakan coba lagi nanti.');
   rows.splice(rows.findIndex(row => row.id === 'unexpected'), 1, original);
   const anchor = rows.findIndex(row => row.id === 'out-4');
   assert.ok(anchor >= 0);
