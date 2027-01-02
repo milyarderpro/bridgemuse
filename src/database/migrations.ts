@@ -193,6 +193,15 @@ const migrations = [
   ) STRICT;
   CREATE UNIQUE INDEX general_late_pending ON general_late_replies (successor_id) WHERE pending = 1;`,
   `ALTER TABLE general_late_replies ADD COLUMN request_origin_id TEXT;`,
+  `CREATE TABLE telegram_edits (
+    bot_id TEXT NOT NULL,
+    update_id INTEGER NOT NULL CHECK (update_id > 0),
+    PRIMARY KEY (bot_id, update_id)
+  ) STRICT;`,
+  `ALTER TABLE telegram_updates ADD COLUMN notice_state TEXT
+    CHECK (notice_state IN ('pending', 'in-flight', 'confirmed', 'rejected'));
+  ALTER TABLE telegram_updates ADD COLUMN notice_attempt INTEGER NOT NULL DEFAULT 0 CHECK (notice_attempt >= 0);
+  ALTER TABLE telegram_updates ADD COLUMN notice_retry_at_ms INTEGER CHECK (notice_retry_at_ms > 0);`,
 ];
 
 export function migrate(database: DatabaseSync): void {

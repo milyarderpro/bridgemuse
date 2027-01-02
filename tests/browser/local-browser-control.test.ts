@@ -161,6 +161,35 @@ test('a cold launch records the verified workspace and restart binds the same pa
   assert.deepEqual(calls.slice(calls.indexOf('reconnect')), ['reconnect', 'prepare', 'disconnect']);
 });
 
+test('an unavailable proven browser can reconnect on a fresh readiness check without launching or changing the target', async () => {
+  const { runtime, state, makeControl, calls } = fixture(false);
+  state.directory = 'locked';
+  state.targets = [{ id: 'work', kind: 'page', url: 'https://muse.ai/' }];
+  state.windows = ['0x2'];
+  const workspace = { profileId: 'profile-a', targetId: 'work', windowId: 2, xWindow: '0x2' };
+  let canConnect = false;
+  const control = makeControl(async () => {
+    calls.push('reconnect');
+    if (!canConnect) throw new Error('Synthetic transport failure');
+    state.connected = true;
+    return { browser: runtime, workspace, page: { ...workspace, page: 'page-a' } };
+  });
+  await assert.rejects(() => control.reconnectIfOccupied(), /Synthetic transport failure/);
+  assert.equal(await control.observe(location, 'profile-a').then(result => result.status), 'locked');
+  canConnect = true;
+  await control.start();
+  assert.equal((await control.observe(location, 'profile-a')).status, 'owned-connected');
+  state.connected = false;
+  canConnect = false;
+  assert.deepEqual(await control.observe(location, 'profile-a'), { status: 'owned-disconnected' });
+  canConnect = true;
+  const reconnected = await control.observe(location, 'profile-a');
+  assert.equal(reconnected.status, 'owned-connected');
+  if (reconnected.status !== 'owned-connected' || reconnected.surface.status !== 'present') assert.fail('Workspace unavailable');
+  assert.equal(reconnected.surface.page.targetId, workspace.targetId);
+  assert.deepEqual(calls, ['reconnect', 'reconnect', 'prepare', 'reconnect', 'reconnect', 'prepare']);
+});
+
 for (const unsafe of ['legacy', 'profile', 'target', 'CDP window', 'X11 window', 'extra tab', 'side chat', 'login', 'draft', 'drift'] as const) {
   test(`locked startup holds ${unsafe} without falling back to launch, open or close`, async () => {
     const { runtime, state, makeControl, calls, windowIds, stages } = fixture(false);

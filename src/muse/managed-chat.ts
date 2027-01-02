@@ -11,7 +11,7 @@ import { observeMuse } from './muse-session.ts';
 import { bindMainChat, prepareMainChat, WorkspaceBlocked, type ChatPage, type ChatSnapshot, type HeldQuotedPrompt, type MainChat, type MessageIdentity, type SendProblem, type UiStatus } from './main-chat.ts';
 
 type RecoveryStore = Parameters<typeof planTaskRecovery>[0]['store'] & Pick<ReturnType<typeof openBridgeStore>, 'isGeneralSlotReleased'>;
-export type ChatObserver = Pick<MainChat, 'read' | 'readReady' | 'proveHeldTranscript' | 'readConversation' | 'waitForChange' | 'targetId'> & {
+export type ChatObserver = Pick<MainChat, 'read' | 'readReady' | 'readReadyAfterReconnect' | 'proveHeldTranscript' | 'readConversation' | 'waitForChange' | 'targetId'> & {
   /** Supply an identity only after matching the confirmed checkpoint to the durable requester row. */
   resume?(text: string, confirmedOutgoing?: MessageIdentity): Promise<ChatObserver & Pick<MainChat, 'baseline'>>;
   readHeldQuotedPrompt?(proof: HeldQuotedPrompt): Promise<ChatSnapshot | undefined>;
@@ -21,7 +21,7 @@ export interface ManagedChat {
   prepare(): Promise<MainChat>;
   recover?(store: RecoveryStore, principal: Principal, taskId: string, openIfCold?: true): Promise<ChatObserver>;
   hasWorkspace?(): boolean;
-  recheckManualLogin?(signal: AbortSignal): Promise<'ready' | BlockReason>;
+  recheckManualLogin?(signal: AbortSignal, options?: { finishPreparation?: true }): Promise<'ready' | BlockReason>;
   disconnect(): Promise<void>;
 }
 
@@ -56,23 +56,25 @@ export function bindManagedChat(binding: Readonly<AccountBinding>, control: Brow
   const session = new BrowserSession<ChatPage>({ bindings: [binding], processControl: control, observeMuse, alertOwner,
     allowRelaunch: !checkOnly });
   let startup: Promise<void> | undefined;
-  let prepareCheckedPage: (() => Promise<MainChat>) | undefined;
   let verifyClose: ((page: ProfilePage<ChatPage>) => Promise<boolean>) | undefined;
+  function startControl() {
+    return startup ??= control.start().catch(error => {
+      // Browser control retains its own no-relaunch guard for a launch with an unknown outcome.
+      startup = undefined;
+      throw error;
+    });
+  }
   function prepare(): Promise<MainChat>;
   function prepare(preflight: true): Promise<UiStatus>;
   async function prepare(preflight = false): Promise<MainChat | UiStatus> {
-    startup ??= control.start();
-    await startup;
-    if (!preflight) return prepareCheckedPage ? prepareCheckedPage() : prepareMainChat(session, binding, false, reportSendProblem);
+    await startControl();
+    if (!preflight) return prepareMainChat(session, binding, false, reportSendProblem);
     return checkWorkspace();
   }
   async function checkWorkspace(allowBusyObservation?: true): Promise<UiStatus> {
     verifyClose = undefined;
     const checked = await prepareMainChat(session, binding, true, reportSendProblem, reportStage, allowBusyObservation);
-    if (checked.status === 'ready') {
-      prepareCheckedPage = checked.prepare;
-      if (checkOnly) verifyClose = checked.verifyClose;
-    }
+    if (checked.status === 'ready' && checkOnly) verifyClose = checked.verifyClose;
     return checked.status;
   }
   async function recover(store: RecoveryStore, principal: Principal, taskId: string, openIfCold?: true): Promise<ChatObserver> {
@@ -88,8 +90,7 @@ export function bindManagedChat(binding: Readonly<AccountBinding>, control: Brow
       hasBinding: session.hasBinding.bind(session),
       async ensureReady(id: string) {
         if (!cold) return session.ensureExistingReady(id);
-        startup ??= control.start();
-        await startup;
+        await startControl();
         return session.ensureReady(id);
       },
       recheckReadyPage: session.recheckReadyPage.bind(session),
@@ -105,14 +106,12 @@ export function bindManagedChat(binding: Readonly<AccountBinding>, control: Brow
     if (plan.route.navigation.kind !== 'main' || plan.route.profileId !== profileId) throw new Error('Recovery route mismatch');
     return bindMainChat(session, plan.page, plan.isSameLoginEpoch);
   }
-  async function recheckManualLogin(signal: AbortSignal): Promise<'ready' | BlockReason> {
+  async function recheckManualLogin(signal: AbortSignal, options?: { finishPreparation?: true }): Promise<'ready' | BlockReason> {
     if (!startup || signal.aborted) return 'manual-login-paused';
     await startup;
-    const resumed = await session.resumeAfterManualLogin(profileId, { signal });
+    const resumed = await session.resumeAfterManualLogin(profileId, { signal, ...options });
     if (resumed.status === 'blocked') return resumed.reason;
     if (signal.aborted) return 'manual-login-paused';
-    // Replace the preflight closure: it carries the login epoch that just ended.
-    prepareCheckedPage = bindMainChat(session, resumed.page, session.captureManualLoginGuard(profileId), reportSendProblem).prepare;
     return 'ready';
   }
   return { prepare, recover, recheckManualLogin, hasWorkspace: () => startup !== undefined, disconnect: () => control.disconnect(),
@@ -125,7 +124,7 @@ export function bindManagedChat(binding: Readonly<AccountBinding>, control: Brow
         reportStage?.('startup-reconnect-main');
         throw new Error('Restart main chat is unverified');
       }
-      // Recheck the held target and draft after the DOM probe, before recovery or polling can run.
+      // Recheck the held target and draft after the DOM probe, before Muse recovery or submission.
       const ready = await session.ensureExistingReady(profileId);
       if (ready.status !== 'ready') {
         reportStage?.(`preflight-browser-${ready.reason}`);

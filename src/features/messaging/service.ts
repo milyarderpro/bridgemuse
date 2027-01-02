@@ -2,28 +2,31 @@ import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AccountAccess } from '../../config/account-access.ts';
 import type { TelegramPrincipal } from '../../database/conversation-routes.ts';
-import { BusyChat, PromptRejectedBeforeInsert, WorkspaceBlocked } from '../../muse/main-chat.ts';
+import type { GeneralRejectionNotice } from '../../database/tasks.ts';
+import { BusyChat, PromptRejectedBeforeInsert, SendBlockedBeforeClick, WorkspaceBlocked } from '../../muse/main-chat.ts';
 import type { ManagedChat } from '../../muse/managed-chat.ts';
 import type { GeneralText } from '../../telegram/general.ts';
-import { admitGeneralText, type BridgeStore } from './general.ts';
+import { admitGeneralText, claimGeneralEdit, type BridgeStore } from './general.ts';
 import { KNOWN_HISTORY_UNVERIFIED, KnownHistoryUnverified, REPLY_PROVENANCE_HELD, submitPrompt, type PromptContext } from './prompt.ts';
 import { mirrorReplies, MuseResponseFailed, type IdleObserver } from './replies.ts';
 import { recoverLateDelivery, type DeliverText } from './text-delivery.ts';
 import { findHeldDeliveryCandidate, recoverGeneralTask, recoverStoredDelivery, releaseHeldDeliverySlot } from './recover.ts';
 import { trackTyping } from './typing.ts';
+import { deliverRejectionNotice } from './rejection-notice.ts';
 
-const BUSY = 'Muse masih sibuk. Pesan ini belum dikirim. Silakan kirim lagi nanti.';
+const EDIT_NOTICE = 'Suntingan tidak diteruskan ke Muse. Kirim pesan baru untuk mengoreksi.';
 const HELD = 'BridgeMuse: status belum pasti. Perlu pemeriksaan.';
 const HELD_DELIVERY_NOTICE = 'BridgeMuse: pengiriman balasan ke Telegram belum terkonfirmasi. Perlu pemeriksaan.';
-const HELD_INPUT = 'Pesan baru ini tidak dikirim ke Muse dan tidak masuk antrean. Pesan sebelumnya masih perlu diperiksa. Jangan kirim ulang dulu.';
-const UNSENT = 'BridgeMuse: pesan belum dikirim. Periksa sesi dan editor Muse.';
-const RESUMED_UNSENT = 'BridgeMuse: sesi Muse siap. Pesan ini belum dikirim; silakan kirim ulang.';
 const MANUAL_LOGIN_WINDOW_MS = 120_000;
 const MANUAL_LOGIN_RECHECK_MS = 2_000;
 const CONVERSATION_RECHECK_MS = 1_000;
 
 function needsManualLogin(error: unknown) {
-  return error instanceof WorkspaceBlocked && error.reason === 'muse-login-required';
+  return (error instanceof WorkspaceBlocked || error instanceof PromptRejectedBeforeInsert) && error.reason === 'muse-login-required';
+}
+
+function isManualLoginPaused(error: unknown) {
+  return (error instanceof WorkspaceBlocked || error instanceof PromptRejectedBeforeInsert) && error.reason === 'manual-login-paused';
 }
 
 function needsReconnect(error: unknown) {
@@ -35,7 +38,8 @@ export function createMessaging(options: {
   access: AccountAccess;
   muse: ManagedChat;
   send: DeliverText;
-  notify(text: string): Promise<void>;
+  /** Only a validated private Telegram message ID is evidence of delivery. */
+  notify(text: string): Promise<string | void>;
   typing?(destination: PromptContext['task']['destination'], signal: AbortSignal): Promise<unknown>;
   signal: AbortSignal;
   report(code: string): void;
@@ -48,8 +52,14 @@ export function createMessaging(options: {
     workspace?: PromptContext['verifiedHandoff'] } | undefined;
   let restoringRelease: Promise<void> | undefined;
   let restoringConversation: Promise<void> | undefined;
+  let restoringLogin: Promise<void> | undefined;
   let conversationWatch: NodeJS.Timeout | undefined;
   let needsReleaseProof = false;
+
+  async function rejectPrompt(principal: TelegramPrincipal, notice: GeneralRejectionNotice, reason?: string) {
+    if (reason) report(`messaging: prompt not sent (${reason})`);
+    await deliverRejectionNotice(options, principal, notice);
+  }
 
   function startWorker(work: Promise<void>) {
     const worker = work.catch(error => report(needsManualLogin(error) ? 'messaging: worker login held' :
@@ -58,14 +68,26 @@ export function createMessaging(options: {
     return worker;
   }
 
-  async function waitForManualLogin(once: boolean): Promise<boolean> {
+  function restoreTaskRejectionNotices(principal: TelegramPrincipal) {
+    const notices = store.listUnresolvedTaskNotices(principal);
+    if (!notices.length) return;
+    startWorker((async () => {
+      for (const notice of notices) {
+        if (signal.aborted) return;
+        await rejectPrompt(principal, notice).catch(() => report('messaging: task rejection notice held'));
+      }
+    })());
+  }
+
+  async function waitForManualLogin(once: boolean, finishPreparation?: true): Promise<boolean> {
     if (!muse.recheckManualLogin || signal.aborted) return false;
     const recheck = AbortSignal.any([signal, AbortSignal.timeout(MANUAL_LOGIN_WINDOW_MS)]);
     const stopped = Promise.withResolvers<false>();
     using listener = addAbortListener(recheck, () => stopped.resolve(false));
+    const options = finishPreparation ? { finishPreparation } : undefined;
     async function check() {
       while (!recheck.aborted) {
-        const status = await muse.recheckManualLogin?.(recheck);
+        const status = await muse.recheckManualLogin?.(recheck, options);
         if (status === 'ready') return !recheck.aborted;
         if (once || (status !== 'muse-login-required' && status !== 'editor-not-ready')) return false;
         await delay(MANUAL_LOGIN_RECHECK_MS, undefined, { signal: recheck });
@@ -78,14 +100,21 @@ export function createMessaging(options: {
 
   async function resumeManualLogin(original?: PromptContext, once = false): Promise<boolean> {
     const pending = manualLogin ??= { original, checking: false };
+    if (original) pending.original ??= original;
     if (pending.checking) return false;
     pending.checking = true;
     try {
-      const ready = await waitForManualLogin(once);
+      const ready = await waitForManualLogin(once, once && !pending.original ? true : undefined);
       if (ready) manualLogin = undefined;
       return ready;
     } finally {
       pending.checking = false;
+    }
+  }
+
+  function noteWorkspaceBlock(error: unknown) {
+    if (muse.recheckManualLogin && (needsManualLogin(error) || isManualLoginPaused(error))) {
+      manualLogin ??= { checking: false };
     }
   }
 
@@ -121,7 +150,7 @@ export function createMessaging(options: {
     try {
       if (!await releaseHeldDeliverySlot(context, muse, signal, allowRebind)) throw new Error('Held delivery handoff unverified');
     } catch (error) {
-      if (needsManualLogin(error) || (error instanceof WorkspaceBlocked && error.reason === 'manual-login-paused')) {
+      if (needsManualLogin(error) || isManualLoginPaused(error)) {
         manualLogin ??= { original: context, checking: false };
       }
       throw error;
@@ -222,11 +251,13 @@ export function createMessaging(options: {
 
   async function prepareToPoll(principal: TelegramPrincipal, preflight = false) {
     const restore = recoverAtStartup(principal, preflight ? 'preflight' : 'startup');
-    if (!restore) return canAcceptInput(principal);
-    // Do not pull queued updates while a restoration still owns admission. Manual login has its own deadline.
-    const stopped = Promise.withResolvers<void>();
-    using listener = addAbortListener(signal, () => stopped.resolve());
-    await Promise.race([restore, stopped.promise]);
+    // Report the end of startup recovery; Telegram keeps receiving while the restoration owns admission.
+    if (restore) {
+      const stopped = Promise.withResolvers<void>();
+      using listener = addAbortListener(signal, () => stopped.resolve());
+      await Promise.race([restore, stopped.promise]);
+    }
+    if (!signal.aborted) report('messaging: startup recovery checked');
     return canAcceptInput(principal);
   }
 
@@ -278,10 +309,13 @@ export function createMessaging(options: {
     idle = { stop, done, unchanged, workspace, restart: () => observeIdle(context, observe, unchanged, workspace, true) };
   }
 
-  async function processText(context: PromptContext, previous?: typeof idle) {
+  async function processText(context: PromptContext, notice: GeneralRejectionNotice, previous?: typeof idle) {
     const { principal, task } = context;
     using typing = trackTyping(request => options.typing?.(task.destination, request) ?? Promise.resolve(), signal, report);
     try {
+      if (manualLogin && !manualLogin.original && !await resumeManualLogin(undefined, true)) {
+        throw new WorkspaceBlocked('manual-login-paused', 'Muse unavailable');
+      }
       if (previous) {
         await previous.done;
         // Recheck bodies and stable readiness after stopping the idle reader, including marker-only changes.
@@ -304,10 +338,9 @@ export function createMessaging(options: {
       const loginRequired = needsManualLogin(error);
       const confirmed = snapshot.actions.some(action => action.kind === 'prompt' && action.status === 'confirmed');
       const cancelled = snapshot.task.status === 'cancelled';
-      if (loginRequired && !confirmed) await resumeManualLogin();
+      if (!attempted || cancelled) noteWorkspaceBlock(error);
       if (!attempted) {
-        if (error instanceof KnownHistoryUnverified) report(`messaging: ${KNOWN_HISTORY_UNVERIFIED}`);
-        store.finishTask(principal, task.taskId, 'cancelled');
+        store.cancelUnstartedPrompt(principal, task.taskId);
       }
       if (!attempted || cancelled) {
         // The rejected successor has no prompt effect. Let the old observer reconcile edits from the handoff read.
@@ -351,75 +384,79 @@ export function createMessaging(options: {
           return;
         }
       }
-      if (signal.aborted) return;
-      if ((error instanceof BusyChat && !attempted) ||
-          (cancelled && error instanceof PromptRejectedBeforeInsert && error.reason === 'busy')) return notify(BUSY);
-      if (attempted && !cancelled) await notifyHold(context);
-      else await notify(UNSENT);
+      if (attempted && !cancelled) {
+        if (!signal.aborted) await notifyHold(context);
+      } else await rejectPrompt(principal, notice,
+        error instanceof WorkspaceBlocked || error instanceof PromptRejectedBeforeInsert || error instanceof SendBlockedBeforeClick ? error.reason ?? 'unavailable' :
+        error instanceof KnownHistoryUnverified ? KNOWN_HISTORY_UNVERIFIED :
+          error instanceof BusyChat ? 'editor-busy' : 'unavailable');
     }
   }
 
-  async function recheckOnOwnerMessage(original?: PromptContext) {
+  async function recheckOnOwnerMessage(original: PromptContext) {
     const ready = await resumeManualLogin(original, true);
-    if (signal.aborted) return;
-    if (!ready) return notify(HELD_INPUT);
-    if (original && findHeldDeliveryCandidate(original)) {
+    if (signal.aborted || !ready) return;
+    if (findHeldDeliveryCandidate(original)) {
       try {
         await recoverHeldDelivery(original, true);
         needsReleaseProof = false;
       } catch {
-        if (!signal.aborted) await notify(HELD_INPUT);
-        return;
+        if (!signal.aborted) report('messaging: held delivery handoff unverified');
       }
-      if (!signal.aborted) await notify(RESUMED_UNSENT);
       return;
     }
-    if (original) {
-      // Report the discarded update independently: a notice failure must not block original recovery.
-      await notify(RESUMED_UNSENT).catch(() => report('messaging: notice unavailable'));
-      try {
-        await recoverGeneralTask(original, muse, options.send,
-          (observe, unchanged, workspace) => observeIdle(original, observe, unchanged, workspace));
-        if (store.isProvenanceSlotReleased(original.principal, original.task.taskId)) {
-          needsReleaseProof = false;
-          watchConversation(original.principal, original.task.taskId);
-        }
-      } catch (error) {
-        if (needsManualLogin(error)) manualLogin ??= { original, checking: false };
-        hold(original);
-        await notifyHold(original);
+    try {
+      await recoverGeneralTask(original, muse, options.send,
+        (observe, unchanged, workspace) => observeIdle(original, observe, unchanged, workspace));
+      if (store.isProvenanceSlotReleased(original.principal, original.task.taskId)) {
+        needsReleaseProof = false;
+        watchConversation(original.principal, original.task.taskId);
       }
-    } else await notify(RESUMED_UNSENT);
+    } catch (error) {
+      if (needsManualLogin(error)) manualLogin ??= { original, checking: false };
+      hold(original);
+      await notifyHold(original);
+    }
   }
 
-  async function receive(input: GeneralText) {
-    const receivedAt = performance.now();
+  async function receive(input: GeneralText, polling?: { isCheckingWorkspace: boolean; isStartupBacklog?: boolean }) {
+    if (signal.aborted) return;
     const { principal } = input;
+    if (polling && (polling.isStartupBacklog || polling.isCheckingWorkspace || restoringRelease)) {
+      const result = admitGeneralText(store, access, input, true);
+      if (result?.decision !== 'accepted' && result?.notice) {
+        const reason = polling.isStartupBacklog ? 'telegram-startup-catch-up' :
+          polling.isCheckingWorkspace ? 'startup-workspace-check' : 'recovery-held';
+        await rejectPrompt(principal, result.notice, result.decision === 'duplicate' ? undefined : reason);
+      }
+      return;
+    }
+    const receivedAt = performance.now();
     if (principal.location.kind === 'main' && access.resolveTelegramBinding(principal.botId, principal.senderUserId, principal.chatType)) {
-      // Do not persist a rejection for an update waiting on an in-flight append observation.
       if (restoringConversation && !manualLogin) await restoringConversation;
       else if (!manualLogin && !workers.size) {
         const route = store.findTelegramRoute(principal);
         const latest = route && store.latestGeneralTurn(principal, route.conversationId);
         if (latest?.problemCode === REPLY_PROVENANCE_HELD &&
             (needsReleaseProof || !store.isProvenanceSlotReleased(principal, latest.taskId))) {
-          await recoverAtStartup(principal, 'input');
+          const recovery = recoverAtStartup(principal, 'input');
+          if (!polling) await recovery;
         }
       }
       if (signal.aborted) return;
     }
-    const pending = manualLogin;
-    const result = admitGeneralText(store, access, input, !!pending || !!restoringRelease || needsReleaseProof);
-    if (pending && result?.decision === 'held' && !pending.checking) {
-      startWorker(recheckOnOwnerMessage(pending.original));
+    const pending = manualLogin?.original ? manualLogin : undefined;
+    const result = admitGeneralText(store, access, input, !!pending || !!restoringRelease || !!restoringLogin || needsReleaseProof);
+    if (result?.decision === 'held') {
+      if (pending?.original && !pending.checking && !restoringLogin) {
+        restoringLogin = startWorker(recheckOnOwnerMessage(pending.original).finally(() => { restoringLogin = undefined; }));
+      } else if (!restoringRelease && !workers.size && !pending) recoverAtStartup(input.principal, 'input');
+    }
+    if (result?.decision !== 'accepted') {
+      if (result?.notice) return rejectPrompt(principal, result.notice,
+        result.decision === 'busy' ? 'editor-busy' : result.decision === 'held' ? 'recovery-held' : undefined);
       return;
     }
-    if (result?.decision === 'held') {
-      if (!restoringRelease && !workers.size && !pending) recoverAtStartup(input.principal, 'input');
-      return notify(HELD_INPUT);
-    }
-    if (result?.decision === 'busy') return notify(BUSY);
-    if (result?.decision !== 'accepted') return;
     clearTimeout(conversationWatch);
     // The durable slot is occupied before the first browser await. Polling can reject the next update now.
     const previous = idle;
@@ -427,10 +464,16 @@ export function createMessaging(options: {
     previous?.stop.abort();
     const context = { store, principal: input.principal, task: result.task, signal, receivedAt,
       replyToMessageId: input.replyToMessageId, timing: options.timing, report };
-    startWorker(processText(context, previous));
+    startWorker(processText(context, { conversationId: result.task.conversationId, updateId: input.updateId }, previous));
   }
 
-  return { receive, recoverAtStartup, prepareToPoll, drain: async () => {
+  async function receiveEdit(input: GeneralText, isStartupBacklog = false) {
+    if (!signal.aborted && claimGeneralEdit(store, access, input) && !isStartupBacklog) {
+      await notify(EDIT_NOTICE).catch(() => report('messaging: notice unavailable'));
+    }
+  }
+
+  return { receive, receiveEdit, recoverAtStartup, prepareToPoll, restoreTaskRejectionNotices, noteWorkspaceBlock, drain: async () => {
     while (workers.size) await Promise.all(workers);
     if (signal.aborted) await idle?.done;
   } };
