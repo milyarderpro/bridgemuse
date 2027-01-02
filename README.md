@@ -2,7 +2,7 @@
 
 BridgeMuse dikembangkan untuk menghubungkan Owner dan Agent Hermes dengan Muse. Owner nantinya dapat mengobrol lewat bot Telegram pribadi, sementara Agent Hermes menggunakan jalur MCP untuk pekerjaan yang didelegasikan.
 
-**Status:** fondasi akses, penyimpanan SQLite, pemulihan, dan kontrol sesi browser sudah ada. Pembukaan profil `01` dan kesiapan Muse pernah diverifikasi; [chat Telegram FT01](BRIDGEMUSE.md#ft01) sudah berjalan dalam uji terbatas, tetapi pemulihan dan stabilitas belum lulus. Integrasi MCP belum diimplementasikan. BridgeMuse belum siap dipakai sebagai produk.
+**Status:** Aplikasi saat ini membuka SQLite saat `npm start`. [Relay teks FT01](BRIDGEMUSE.md#ft01) sudah berhasil dalam uji langsung dengan [skrip pembanding tanpa database](research/spikes/007-text-relay/README.md). [#15](https://github.com/milyarderpro/bridgemuse/issues/15) menargetkan relay harian tanpa membuka SQLite. Typing, label bagian dan pemulihan tanpa restart masih perlu diuji di jalur aplikasi. Integrasi MCP belum diimplementasikan.
 
 BridgeMuse menggunakan TypeScript, Node.js 24, SQLite, serta 1Browser SDK dan `puppeteer-core` sebagai dependensi langsung. Aplikasi dikembangkan sebagai satu layanan modular, dengan fitur ditambahkan bertahap dari input sampai hasil.
 

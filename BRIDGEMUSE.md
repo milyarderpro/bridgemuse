@@ -19,7 +19,7 @@ Agent Hermes          ↔  BridgeMuse  ↔  Chat khusus Agent Hermes di Muse
 - **Hasil tetap tersimpan.** Gangguan pengiriman tidak menghapus hasil atau memicu pembuatan ulang.
 - **Login manual.** Owner login saat profil dijeda. BridgeMuse tidak meminta sandi atau menimpa draf. Pengiriman ke Muse memerlukan profil yang tepat, sesi login terkonfirmasi dan editor siap. Bot Telegram tetap dapat memberi tahu Owner saat Muse belum siap.
 
-**Saat ini:** Relay teks tanpa database berhasil dalam uji nyata. Versi yang berjalan terus masih dalam pengerjaan. Katalog berikut menjelaskan target fitur, bukan daftar rilis.
+**Saat ini:** Skrip uji relay teks tanpa database berhasil dalam uji nyata. Versi harian tanpa batas 30 menit belum tersedia. Katalog berikut menjelaskan target fitur, bukan daftar rilis.
 
 ## Peta fitur
 
@@ -48,7 +48,7 @@ Setiap fitur diawali dengan contoh penggunaan. Percakapan dan nama bot hanya ilu
 <details>
 <summary><strong>FT01 · Chat Telegram</strong> — Owner mengirim pesan teks ke Muse dan membaca balasannya langsung di Telegram.</summary>
 
-**Keputusan Owner, 3 Januari 2027:** BridgeMuse meneruskan teks dua arah tanpa database. Kamu bisa mengobrol dengan Muse memakai bahasa sehari-hari, termasuk saat riset berjalan. **Hasil yang muncul saat bot mati boleh terlewat di Telegram.**
+**Keputusan Owner, 3 Januari 2027:** Relay harian meneruskan teks dua arah tanpa membuka SQLite. Kamu bisa mengobrol dengan Muse memakai bahasa sehari-hari, termasuk saat riset berjalan. **Hasil yang muncul saat bot mati boleh terlewat di Telegram.**
 
 **Hasil uji:** Relay meneruskan obrolan biasa dan laporan 12.997 karakter dalam empat bagian. Dalam uji terpisah, bot membangunkan Muse dari idle. Saat riset berjalan, Muse juga menerima pertanyaan baru dan menjawabnya sebelum hasil riset menyusul. [Skrip pembanding](https://github.com/milyarderpro/bridgemuse/tree/60742e7/research/spikes/007-text-relay) berjalan selama 30 menit per sesi.
 
@@ -84,7 +84,9 @@ Dalam chat yang sama, Muse memahami bahwa “ide kedua” merujuk pada bisnis ma
 
 **Kebutuhan pendukung:** Bot privat khusus Owner dan profil `01` yang sudah login ke Muse.
 
-**Menjalankan versi #2 di VPS uji** (sebelum relay harian)
+**Versi #2 di VPS uji** (sebelum relay harian)
+
+Bot uji sedang berhenti. Versi #2 masih membuka database lama saat dijalankan. [Pemasangan #2](https://github.com/milyarderpro/bridgemuse/issues/2#issuecomment-8308772843) memperbarui database dari v15 ke v17 setelah cadangan v15 diverifikasi. Versi lama tidak bisa membuka v17.
 
 ```sh
 cd /home/admin/Workspace/Projects/bridgemuse
@@ -92,7 +94,7 @@ export PATH="$PWD/.tools/node24/bin:$PATH"
 BRIDGEMUSE_PREFLIGHT=1 npm start
 ```
 
-- Tunggu `UI ready` dan `Telegram admission ready`, lalu gunakan chat privat bot. Perintah ini langsung menerima pesan, bukan sekadar pemeriksaan. Jangan jalankan dua salinan atau `open-profile` bersamaan.
+- Tunggu `Telegram admission ready (startup queue empty)` dan `UI ready` sebelum mengirim pesan ke bot privat. Urutannya bisa berbeda. Bot mulai menerima pesan selama pemeriksaan dan bisa menolak pesan yang masuk sebelum siap. Jangan jalankan dua salinan atau `open-profile` bersamaan.
 - Untuk berhenti, tekan `Ctrl+C` sekali dan tunggu proses selesai. Untuk restart, jalankan perintah yang sama. Biarkan tab Muse terbuka; jangan logout atau mengirim ulang tugas lama.
 - Jika diminta login, lakukan sendiri di profil `01`, bukan lewat Telegram. Bila pemulihan belum selesai, jangan kirim pesan baru. Jika proses sudah berhenti, mulai lagi setelah sesi siap.
 - Kalau pengiriman tidak pasti, cek percakapan asal dan bukti pengiriman sebelum mencoba lagi. Bila masih tertahan, laporkan tahap terakhir tanpa kredensial atau isi percakapan. Jangan hapus database, draf atau lock.
