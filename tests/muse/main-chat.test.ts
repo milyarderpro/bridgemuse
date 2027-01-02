@@ -2116,8 +2116,9 @@ for (const mode of ['confirmed', 'fresh', 'draft', 'expired', 'late-login'] as c
     const done = Promise.withResolvers<void>();
     const unsent = Promise.withResolvers<void>();
     const probed = Promise.withResolvers<void>();
+    const preflightChecked = Promise.withResolvers<void>();
     const deadline = new globalThis.AbortController();
-    const expires = mode === 'expired' || mode === 'late-login';
+    const expires = mode === 'expired';
     if (expires) context.mock.method(AbortSignal, 'timeout', (waitMs: number) => {
       assert.equal(waitMs, 120_000);
       return deadline.signal.aborted ? new globalThis.AbortController().signal : deadline.signal;
@@ -2129,7 +2130,8 @@ for (const mode of ['confirmed', 'fresh', 'draft', 'expired', 'late-login'] as c
     using store = openBridgeStore(':memory:', config.access);
     const privateSentinel = 'synthetic-private-work';
     const reply = 'Linked synthetic result';
-    const incoming = (id: number, senderId = 456) => ({ update_id: id, message: { message_id: id, date: 100, text: `${privateSentinel}-${id}`,
+    const incoming = (id: number, senderId = 456) => ({ update_id: id, message: { message_id: id,
+      date: Math.ceil(Date.now() / 1_000), text: `${privateSentinel}-${id}`,
       from: { id: senderId, is_bot: false, first_name: 'Owner' }, chat: { id: senderId, type: 'private' as const, first_name: 'Owner' } } });
     const input = readGeneralText('123', incoming(1));
     assert.ok(input);
@@ -2193,8 +2195,12 @@ for (const mode of ['confirmed', 'fresh', 'draft', 'expired', 'late-login'] as c
     };
     const loginNotice = 'BridgeMuse: silakan login manual di profil 01.';
     const heldNotice = 'BridgeMuse: status belum pasti. Perlu pemeriksaan.';
+    const notReady = '⚠️ Muse not ready. Silakan coba lagi nanti.';
     assert.equal(await runApp(stop.signal, {
-      preflight: true, readConfig: () => config, openStore: () => store, report: line => reports.push(line),
+      preflight: true, readConfig: () => config, openStore: () => store, report(line) {
+        reports.push(line);
+        if (line === 'BridgeMuse preflight: UI ready.') preflightChecked.resolve();
+      },
       workspace: (binding, alertOwner, _reportStage, reportSendProblem) => bindManagedChat(binding, {
         async start() { starts++; },
         async disconnect() {},
@@ -2209,17 +2215,12 @@ for (const mode of ['confirmed', 'fresh', 'draft', 'expired', 'late-login'] as c
         async relaunchIfStillDead() { assert.fail('Unexpected new process'); },
       }, async () => {
         if (loggedIn) return { login: 'logged-in', editorReady: !editor.value };
-        if (notices.includes(loginNotice) && ++loginProbes === 1) {
+        if (notices.includes(loginNotice) && ++loginProbes === 1 && mode !== 'late-login') {
           setImmediate(() => {
             if (expires) {
               deadline.abort(new DOMException('Synthetic deadline', 'TimeoutError'));
               loggedIn = true;
               if (mode === 'expired') appendReply();
-              return;
-            }
-            if (mode === 'draft') {
-              stop.abort(); // Cancel the login wait while preserving the unsent draft.
-              done.resolve();
               return;
             }
             loggedIn = true;
@@ -2232,15 +2233,18 @@ for (const mode of ['confirmed', 'fresh', 'draft', 'expired', 'late-login'] as c
         async getMe() { return { id: 123, is_bot: true }; },
         async getUpdates() {
           if (++polls === 1) {
+            await preflightChecked.promise;
             if (freshUpdateId > 1) loggedIn = false;
             return [incoming(1), incoming(1)];
           }
           if (freshUpdateId > 1 && polls === 2) {
             await unsent.promise;
+            if (mode === 'fresh') loggedIn = true;
             return mode === 'late-login' ? [incoming(2, 999), incoming(3), incoming(3)] : [incoming(2), incoming(2)];
           }
           if (mode === 'late-login' && polls === 3) {
             await probed.promise;
+            loggedIn = true;
             return [incoming(3), incoming(4), incoming(4)];
           }
           await done.promise;
@@ -2248,7 +2252,7 @@ for (const mode of ['confirmed', 'fresh', 'draft', 'expired', 'late-login'] as c
           assert.ok(route);
           const tasks = store.listTasks(principal, route.conversationId);
           const task = tasks.at(-1);
-          assert.equal(tasks.length, freshUpdateId > 1 ? 2 : 1);
+          assert.equal(tasks.length, mode === 'late-login' ? 3 : freshUpdateId > 1 ? 2 : 1);
           assert.ok(task);
           assert.equal(task.instruction, `${privateSentinel}-${freshUpdateId}`);
           const actions = mode === 'draft' ? [['prompt', 'failed', 1, 'muse-logout-before-send']] : [['prompt', 'confirmed', 1, 'out']];
@@ -2263,21 +2267,24 @@ for (const mode of ['confirmed', 'fresh', 'draft', 'expired', 'late-login'] as c
         async sendMessage(chatId, text) {
           assert.equal(chatId, ownerId);
           notices.push(text);
-          if (text === 'BridgeMuse: pesan belum dikirim. Periksa sesi dan editor Muse.') unsent.resolve();
-          if (text === 'BridgeMuse: sesi Muse siap. Pesan ini belum dikirim; silakan kirim ulang.') probed.resolve();
+          if (text === notReady) {
+            if (polls === 3) probed.resolve();
+            else unsent.resolve();
+            if (mode === 'draft') done.resolve();
+          }
           if (text === heldNotice) done.resolve();
           return { message_id: notices.length, chat: { id: 456, type: 'private' } };
         },
       }),
     }), 0);
     assert.equal(starts, 1);
-    assert.equal(loginProbes, 1);
+    assert.equal(loginProbes, mode === 'fresh' || mode === 'draft' ? 0 : 1);
     assert.deepEqual(submitted, mode === 'draft' ? [] : [`${privateSentinel}-${freshUpdateId}`]);
     assert.equal(editor.value, mode === 'draft' ? input.text : '');
     assert.deepEqual(effects, { writes: 1, inputs: 1, clicks: mode === 'draft' ? 0 : 1 });
     const expectedNotices = [loginNotice];
-    if (freshUpdateId > 1) expectedNotices.push('BridgeMuse: pesan belum dikirim. Periksa sesi dan editor Muse.');
-    if (mode === 'late-login') expectedNotices.push('BridgeMuse: sesi Muse siap. Pesan ini belum dikirim; silakan kirim ulang.');
+    if (freshUpdateId > 1 || mode === 'draft') expectedNotices.push(notReady);
+    if (mode === 'late-login') expectedNotices.push(notReady);
     if (freshUpdateId > 1 || mode === 'confirmed') expectedNotices.push(reply);
     if (mode === 'expired') expectedNotices.push(heldNotice);
     assert.deepEqual(notices, expectedNotices);
@@ -2509,7 +2516,7 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
     const config = parseTelegramConfig(JSON.stringify({ token: '123:synthetic', botId: '123', ownerTelegramUserId: '456',
       museAccountId: 'sample' }), 'profile-01');
     const instruction = 'Apa yang perlu disiapkan sebelum menanam cabai?';
-    const update = { update_id: 1, message: { message_id: 10, date: 100, text: instruction,
+    const update = { update_id: 1, message: { message_id: 10, date: Math.ceil(Date.now() / 1_000) + 30, text: instruction,
       from: { id: 456, is_bot: false, first_name: 'Owner' }, chat: { id: 456, type: 'private', first_name: 'Owner' } } } as const;
     const input = readGeneralText('123', update);
     assert.ok(input);
@@ -2539,7 +2546,7 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
     const expectedText = 'Siapkan benih dan media tanam.';
     const held = mode === 'lost receipt' ? 'BridgeMuse: pengiriman balasan ke Telegram belum terkonfirmasi. Perlu pemeriksaan.' :
       'BridgeMuse: status belum pasti. Perlu pemeriksaan.';
-    const unsent = 'BridgeMuse: pesan belum dikirim. Periksa sesi dan editor Muse.';
+    const unsent = '⚠️ Muse not ready. Silakan coba lagi nanti.';
     const mirrored = mode === 'delayed' || mode === 'already present' || mode === 'held on restart' ||
       mode === 'lost receipt' || mode === 'bounded history';
     const priorRows = [message('late-retired-turn', 'assistant', 'saved-turn-0'),
@@ -2677,7 +2684,7 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
     assert.equal(oldBodyReads, 0);
     if (mode === 'bounded history with internal gap') {
       assert.deepEqual(messages, [unsent]);
-      assert.deepEqual(reports, ['messaging: known-history-unverified']);
+      assert.deepEqual(reports, ['messaging: startup recovery checked', 'messaging: prompt not sent (known-history-unverified)']);
       assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
       using store = openBridgeStore(database, config.access);
       const task = store.listTasks(principal, 'original-general').at(-1);

@@ -193,6 +193,11 @@ const migrations = [
   ) STRICT;
   CREATE UNIQUE INDEX general_late_pending ON general_late_replies (successor_id) WHERE pending = 1;`,
   `ALTER TABLE general_late_replies ADD COLUMN request_origin_id TEXT;`,
+  `CREATE TABLE telegram_edits (
+    bot_id TEXT NOT NULL,
+    update_id INTEGER NOT NULL CHECK (update_id > 0),
+    PRIMARY KEY (bot_id, update_id)
+  ) STRICT;`,
 ];
 
 export function migrate(database: DatabaseSync): void {

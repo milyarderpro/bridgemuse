@@ -251,9 +251,10 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
     return transaction(database, () => {
       const previous = database.prepare(`SELECT 1 FROM telegram_updates WHERE (bot_id = ? AND update_id = ?)
         OR (conversation_id = ? AND message_id = ?)
+        UNION ALL SELECT 1 FROM telegram_edits WHERE bot_id = ? AND update_id = ?
         UNION ALL SELECT 1 FROM general_external_successors JOIN tasks USING (task_id)
         WHERE conversation_id = ? AND (source_update_id = ? OR source_message_id = ?)`)
-        .get(principal.botId, updateId, conversationId, messageId, conversationId, updateId, messageId);
+        .get(principal.botId, updateId, conversationId, messageId, principal.botId, updateId, conversationId, updateId, messageId);
       if (previous) return { decision: 'duplicate' };
       const active = occupiedGeneralSlot(conversationId, 'all');
       const taskId = `telegram:${principal.botId}:${updateId}`;
@@ -267,6 +268,15 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
       if (!task) return { decision: holdForLogin || active?.problem_code || active?.uncertain ? 'held' : 'busy' };
       return { decision: 'accepted', task };
     });
+  }
+
+  /** Claim the correction hint, without persisting chat text or admitting a prompt. */
+  function claimTelegramEdit(principal: TelegramPrincipal, conversationId: string, updateId: number): boolean {
+    requireInteger(updateId, 1);
+    if (principal.kind !== 'telegram' || routes.getRoute(principal, conversationId).navigation.kind !== 'main') denied();
+    return database.prepare(`INSERT INTO telegram_edits (bot_id, update_id)
+      SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM telegram_updates WHERE bot_id = ? AND update_id = ?)
+      ON CONFLICT DO NOTHING`).run(principal.botId, updateId, principal.botId, updateId).changes === 1;
   }
 
   /** Record a terminal outcome only after it is supported by the Muse observation. */
@@ -313,7 +323,7 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
     return getTask(principal, taskId);
   }
 
-  return { admitGeneral, admitGeneralOperatorProbe, enqueueTask, getTask, listTasks, listQueue, listActiveGeneralTasks, isCancelledUnsentPrompt,
+  return { admitGeneral, claimTelegramEdit, admitGeneralOperatorProbe, enqueueTask, getTask, listTasks, listQueue, listActiveGeneralTasks, isCancelledUnsentPrompt,
     isGeneralTextTask, isGeneralSlotReleased, isHeldDeliverySlotReleased, isProvenanceSlotReleased, latestGeneralTurn, finishTask, recordTaskCheckpoint,
     writeTaskCheckpoint, writeTaskOutcome };
 }

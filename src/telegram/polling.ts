@@ -34,7 +34,7 @@ export async function pollTelegram(api: TelegramApi, signal: AbortSignal,
   while (!signal.aborted) {
     let updates: Update[];
     try {
-      updates = await api.getUpdates({ offset, timeout: 25, allowed_updates: ['message'] }, signal);
+      updates = await api.getUpdates({ offset, timeout: 25, allowed_updates: ['message', 'edited_message'] }, signal);
     } catch (error) {
       if (signal.aborted) return;
       if (failures >= MAX_POLL_RETRIES) throw error;

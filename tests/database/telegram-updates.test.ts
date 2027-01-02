@@ -48,7 +48,7 @@ test('upgrade preserves existing route and outstanding prompt claim', context =>
   database.exec(`DROP TABLE general_late_replies; DROP TABLE general_external_successors; DROP TABLE general_hold_notices; DROP TABLE general_operator_probes; DROP TABLE general_slot_releases;
     ALTER TABLE deliveries DROP COLUMN telegram_text_part;
     ALTER TABLE messages DROP COLUMN conversation_only;
-    DROP TABLE telegram_updates; PRAGMA user_version = 6`);
+    DROP TABLE telegram_edits; DROP TABLE telegram_updates; PRAGMA user_version = 6`);
   database.close();
   using migrated = openBridgeStore(path, trustedAccess());
   assert.deepEqual(migrated.findTelegramRoute(principal), route);
