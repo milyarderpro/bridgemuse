@@ -1,6 +1,8 @@
+> **ARSIP — referensi historis saja.** Persyaratan dan keputusan lama tidak otomatis berlaku untuk desain baru.
+
 # BridgeMuse · Spesifikasi produk
 
-**R30 · 30 Desember 2026** · [Katalog Owner](../BRIDGEMUSE.md) · [Rencana dan progres](CONTEXT.md) · [Riwayat](HISTORY.md) · [Riset](../research/README.md)
+**R30 · 30 Desember 2026** · [Katalog Owner](../../BRIDGEMUSE.md) · [Catatan teknis](CONTEXT.md) · [Riwayat](HISTORY.md) · [Riset](../../research/README.md)
 
 ## Peta persyaratan
 
@@ -10,14 +12,14 @@
 
 | Kartu Owner | Persyaratan khusus atau terkait | Batas penerimaan |
 |---|---|---|
-| [FT01 · Chat Telegram](../BRIDGEMUSE.md#ft01) | T01.1 bagian General, T03 bagian teks, R01.3 | Teks privat satu profil, satu pengiriman pada satu waktu, tanpa antrean Owner. Uji pesan baru, lanjutan, tugas latar di chat yang siap dan pemulihan. Navigasi `/main` masuk FT04. |
-| [FT02 · Interaksi dan Pilihan](../BRIDGEMUSE.md#ft02) | T04, R01.3, R02.2, R03.4 | Owner menjawab di General. Uji perpindahan topik bersama FT04, bukan sebagai prasyarat di General. Pertanyaan Agent Hermes masuk FT05. |
-| [FT03 · File dan Media](../BRIDGEMUSE.md#ft03) | T05.1–T05.5 dan T05.7 untuk Telegram, T03.1, R02.2–R02.3, R03.3 | Buktikan transfer bersama dari input sampai hasil asli di Telegram (General). Tidak menunggu topik atau Hermes. Bukti jalur Agent Hermes wajib di FT05. |
-| [FT04 · Manajemen Percakapan](../BRIDGEMUSE.md#ft04) | T01–T02, T03, P02, P03, R01.2 bagian rute | Navigasi, penautan dan ketepatan tujuan setelah pindah chat. Uji pilihan lintas topik dengan FT02 dan lampiran pertama dengan FT03. Penjadwalan serentak masuk FT06. |
-| [FT05 · Delegasi Agent Hermes](../BRIDGEMUSE.md#ft05) | H01–H02, T05.1–T05.3, T05.5 bagian umum, T05.6–T05.8, R01.3, R02 | Komunikasi dua arah lewat MCP. Hanya Agent Hermes yang memberi tugas. Uji H01.3 dan transfer privat milik agent dengan kemampuan file FT03. Tidak memerlukan bot Telegram atau tombol FT02. |
-| [FT06 · Pekerjaan Paralel](../BRIDGEMUSE.md#ft06) | H03.3 satu akun, R01, R02, P02–P03 | Ukur giliran, pemantauan dan ketepatan tujuan saat beberapa chat aktif pada satu akun. Uji lintas akun dilakukan bersama FT07. |
-| [FT07 · Multiakun Muse](../BRIDGEMUSE.md#ft07) | H03.1–H03.2, H03.3 lintas akun, P01, P02.3, R04.1 | Bot tetap per akun. Pemilihan akun oleh Agent Hermes memakai FT05. Kelanjutan tidak memilih ulang akun. Uji isolasi profil dan pekerjaan serentak lintas akun dengan FT06. |
-| [FT08 · Operasi dan Pemulihan](../BRIDGEMUSE.md#ft08) | R02–R04, P01.3, P03 | Uji operasi tanpa desktop tersambung dan pemulihan gabungan. Perlindungan dasar tidak menunggu FT08. |
+| [FT01 · Chat Telegram](../../BRIDGEMUSE.md#ft01) | T01.1 bagian General, T03 bagian teks, R01.3 | Teks privat satu profil, satu pengiriman pada satu waktu, tanpa antrean Owner. Uji pesan baru, lanjutan, tugas latar di chat yang siap dan pemulihan. Navigasi `/main` masuk FT04. |
+| [FT02 · Interaksi dan Pilihan](../../BRIDGEMUSE.md#ft02) | T04, R01.3, R02.2, R03.4 | Owner menjawab di General. Uji perpindahan topik bersama FT04, bukan sebagai prasyarat di General. Pertanyaan Agent Hermes masuk FT05. |
+| [FT03 · File dan Media](../../BRIDGEMUSE.md#ft03) | T05.1–T05.5 dan T05.7 untuk Telegram, T03.1, R02.2–R02.3, R03.3 | Buktikan transfer bersama dari input sampai hasil asli di Telegram (General). Tidak menunggu topik atau Hermes. Bukti jalur Agent Hermes wajib di FT05. |
+| [FT04 · Manajemen Percakapan](../../BRIDGEMUSE.md#ft04) | T01–T02, T03, P02, P03, R01.2 bagian rute | Navigasi, penautan dan ketepatan tujuan setelah pindah chat. Uji pilihan lintas topik dengan FT02 dan lampiran pertama dengan FT03. Penjadwalan serentak masuk FT06. |
+| [FT05 · Delegasi Agent Hermes](../../BRIDGEMUSE.md#ft05) | H01–H02, T05.1–T05.3, T05.5 bagian umum, T05.6–T05.8, R01.3, R02 | Komunikasi dua arah lewat MCP. Hanya Agent Hermes yang memberi tugas. Uji H01.3 dan transfer privat milik agent dengan kemampuan file FT03. Tidak memerlukan bot Telegram atau tombol FT02. |
+| [FT06 · Pekerjaan Paralel](../../BRIDGEMUSE.md#ft06) | H03.3 satu akun, R01, R02, P02–P03 | Ukur giliran, pemantauan dan ketepatan tujuan saat beberapa chat aktif pada satu akun. Uji lintas akun dilakukan bersama FT07. |
+| [FT07 · Multiakun Muse](../../BRIDGEMUSE.md#ft07) | H03.1–H03.2, H03.3 lintas akun, P01, P02.3, R04.1 | Bot tetap per akun. Pemilihan akun oleh Agent Hermes memakai FT05. Kelanjutan tidak memilih ulang akun. Uji isolasi profil dan pekerjaan serentak lintas akun dengan FT06. |
+| [FT08 · Operasi dan Pemulihan](../../BRIDGEMUSE.md#ft08) | R02–R04, P01.3, P03 | Uji operasi tanpa desktop tersambung dan pemulihan gabungan. Perlindungan dasar tidak menunggu FT08. |
 
 Uji gabungan saat semua kemampuan terkait tersedia. Catat uji tertunda dalam rencana tanpa menghalangi penerimaan mandiri atau menganggap integrasi sudah terbukti. Jangan menambah fitur diam-diam atau menerima kartu sebelum seluruh hasil yang wajib untuk kartu itu bisa diperiksa.
 
@@ -139,11 +141,11 @@ Bridge tidak menjalankan atau mengendalikan subagent Muse. Yang diamati adalah p
 
 ## 6. Batas penerimaan yang masih terbuka
 
-[Hal yang perlu dibuktikan](../BRIDGEMUSE.md#hal-yang-masih-terbuka) mencatat batas integrasi yang berdampak pada Owner. Berikut pemeriksaan teknis terkait.
+[Hal yang perlu dibuktikan](../../BRIDGEMUSE.md#hal-yang-masih-terbuka) mencatat batas integrasi yang berdampak pada Owner. Berikut pemeriksaan teknis terkait.
 
 | Fitur | Batas pemeriksaan |
 |---|---|
-| FT01 · T03, R01.3, R03.4 | Ikuti [penerimaan FT01](FT01.md), termasuk pemisahan aksi ambigu dari input baru yang terbukti aman. Uji chat terkunci, chat siap dengan hasil lama tertunda, dan hasil yang datang setelah jawaban baru. Uji [sendChatAction](https://core.telegram.org/bots/api#sendchataction) pada chat asal: perbarui `typing` hanya selama menunggu jawaban teks aktif. Hentikan pembaruan saat chat siap, menunggu Owner, gagal atau hanya tugas latar tersisa. Gangguan indikator tidak boleh mengubah penerimaan pesan. |
+| FT01 · T03, R01.3, R03.4 | Ikuti [penerimaan FT01](#penerimaan-ft01), termasuk pemisahan aksi ambigu dari input baru yang terbukti aman. Uji chat terkunci, chat siap dengan hasil lama tertunda, dan hasil yang datang setelah jawaban baru. Uji [sendChatAction](https://core.telegram.org/bots/api#sendchataction) pada chat asal: perbarui `typing` hanya selama menunggu jawaban teks aktif. Hentikan pembaruan saat chat siap, menunggu Owner, gagal atau hanya tugas latar tersisa. Gangguan indikator tidak boleh mengubah penerimaan pesan. |
 | FT02 · T04 | Buktikan kontrol asli dapat dipakai dari Telegram di General. Laporkan selisih jika platform tidak mendukungnya; mengirim label sebagai teks bukan pengganti. |
 | FT03 · T05 | Uji format dan transfer privat Telegram, penyimpanan setelah pengiriman dan restart, serta pengambilan lewat desktop untuk hasil Owner yang terlalu besar. |
 | FT04 · T01–T02 | Buktikan asal chat, dukungan topik, navigasi, judul otomatis dan penautan tanpa impor riwayat. Periksa tujuan saat berpindah topik. |
@@ -154,8 +156,20 @@ Bridge tidak menjalankan atau mengendalikan subagent Muse. Yang diamati adalah p
 
 **Sejak FT01:** verifikasi perubahan status login Muse tanpa navigasi saat integrasi diizinkan. Jika status tidak jelas, tahan tindakan; jangan otomatis menyimpulkan logout atau mewajibkan identitas native.
 
-**Ide bukan kebutuhan:** [daftar ide](../BRIDGEMUSE.md#daftar-ide) tidak menggantikan kewajiban menjaga hubungan balasan, mengambil hasil melalui MCP dan memulihkan pengiriman yang gagal.
+**Ide bukan kebutuhan:** [daftar ide](../../BRIDGEMUSE.md#daftar-ide) tidak menggantikan kewajiban menjaga hubungan balasan, mengambil hasil melalui MCP dan memulihkan pengiriman yang gagal.
 
 **Batas kemampuan media:** instruksi bebas mencakup permintaan pembuatan dan revisi konten. Contoh yang punya bukti di browser adalah teks → gambar dan tindak lanjut gambar → video. Video langsung dari teks, edit/extend video, mode khusus serta batas jumlah referensi dari aplikasi lain tidak otomatis dijanjikan. Apa pun hasil yang benar-benar diberikan Muse harus ditangani menurut T05.
 
 **Penerimaan produk lengkap:** kedua kanal, operasi bersamaan, hasil tidak berurutan, isolasi, media, pilihan dan pemulihan harus terbukti. Integrasi yang belum diuji tetap berstatus belum terbukti. Ini bukan prasyarat untuk menerima FT01.
+
+### Penerimaan FT01
+
+Uji integrasi berizin di nonproduksi melalui `npm start` dengan konfigurasi dan penyimpanan uji normal. Verifikasi profil, bot, satu penerima aktif dan tujuan privat sebelum mengirim. Bedakan bukti simulasi, pemulihan manual dan input asli Owner. Catat urutan, jumlah aksi dan waktu per arah tanpa isi privat.
+
+| Skenario | Bukti wajib |
+|---|---|
+| Startup dan pesan pertama | Satu prompt dan jawaban yang sesuai sampai tepat sekali di chat privat yang benar. Chat siap menerima pesan berikutnya. |
+| Lima putaran berurutan dalam bahasa Inggris | Konteks terjaga, urutan benar, teks panjang lengkap dan perubahan jawaban tercermin tanpa duplikasi. |
+| Jeda 10 menit | Percakapan berlanjut di chat yang sama tanpa intervensi. |
+| Restart | Hasil tertahan pulih sekali tanpa mengulang progres atau logout. Restart berikutnya tidak menggandakan pesan. |
+| Gangguan sementara dan pesan berikutnya | Pemulihan mengikuti bukti pengiriman tanpa kehilangan pesan, duplikasi, notifikasi palsu atau penguncian setelah sukses. |

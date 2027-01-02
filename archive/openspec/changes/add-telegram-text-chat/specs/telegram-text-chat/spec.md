@@ -1,3 +1,5 @@
+> **ARSIP — referensi historis saja.** Instruksi, izin dan status di dokumen ini tidak berlaku untuk pekerjaan baru.
+
 # Spec Delta
 
 ## Purpose

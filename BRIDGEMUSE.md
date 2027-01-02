@@ -27,7 +27,7 @@ Agent Hermes          ↔  BridgeMuse  ↔  Chat khusus Agent Hermes di Muse
 
 | Kode | Fitur | Status |
 |---|---|---|
-| FT01 | [Chat Telegram](#ft01) | Dalam pengembangan · [perbaikan dan uji](docs/FT01.md) |
+| FT01 | [Chat Telegram](#ft01) | Menunggu pembahasan ulang desain |
 | FT02 | [Interaksi dan Pilihan](#ft02) | Direncanakan |
 | FT03 | [File dan Media](#ft03) | Direncanakan |
 | FT04 | [Manajemen Percakapan](#ft04) | Direncanakan |
@@ -38,7 +38,7 @@ Agent Hermes          ↔  BridgeMuse  ↔  Chat khusus Agent Hermes di Muse
 
 Kode fitur tetap meski nama atau prioritas berubah selama tujuan utamanya sama. Urutan di atas adalah prioritas awal, bukan syarat pengerjaan atau nomor versi. Tidak ada subfitur. Fitur baru berikutnya memakai FT09.
 
-Owner bisa mengubah prioritas dengan mengatakan **“Tunda FT04, prioritaskan FT05.”** Untuk meminta rencana tanpa memulai pengembangan, Owner bisa mengatakan **“Buat rencana FT05.”** Permintaan rencana saja bukan izin eksekusi. Fitur selesai belum berarti sudah dirilis.
+Owner bisa mengubah prioritas dengan mengatakan **“Tunda FT04, prioritaskan FT05.”**
 
 ## Katalog fitur
 
@@ -47,6 +47,8 @@ Setiap fitur diawali dengan contoh penggunaan. Percakapan dan nama bot hanya ilu
 <a id="ft01"></a>
 <details>
 <summary><strong>FT01 · Chat Telegram</strong> — Owner mengirim pesan teks ke Muse dan membaca balasannya langsung di Telegram.</summary>
+
+**Status uji:** Chat teks pernah berjalan dalam uji terbatas. Pemulihan dan stabilitas belum lulus. Contoh, kemampuan dan kriteria berikut menjadi bahan pembahasan ulang. Desain akhir masih terbuka.
 
 **Contoh penggunaan**
 
@@ -86,7 +88,7 @@ BRIDGEMUSE_PREFLIGHT=1 npm start
 - Tunggu `UI ready` dan `ready to poll`, lalu gunakan chat privat bot. Perintah ini langsung menerima pesan, bukan sekadar pemeriksaan. Jangan jalankan dua salinan atau `open-profile` bersamaan.
 - Untuk berhenti, tekan `Ctrl+C` sekali dan tunggu proses selesai. Untuk restart, jalankan perintah yang sama. Biarkan tab Muse terbuka; jangan logout atau mengirim ulang tugas lama.
 - Jika diminta login, lakukan sendiri di profil `01`, bukan lewat Telegram. Bila pemulihan belum selesai, jangan kirim pesan baru. Jika proses sudah berhenti, mulai lagi setelah sesi siap.
-- Kalau pengiriman tidak pasti, cek percakapan asal dan bukti pengiriman sebelum mencoba lagi. Bila masih tertahan, beri tahu Devo tahap terakhir tanpa kredensial. Jangan hapus database, draf atau lock.
+- Kalau pengiriman tidak pasti, cek percakapan asal dan bukti pengiriman sebelum mencoba lagi. Bila masih tertahan, laporkan tahap terakhir tanpa kredensial atau isi percakapan. Jangan hapus database, draf atau lock.
 
 </details>
 

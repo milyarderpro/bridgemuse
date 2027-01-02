@@ -1,4 +1,8 @@
+> **ARSIP — referensi historis saja.** Instruksi, izin dan status di dokumen ini tidak berlaku untuk pekerjaan baru.
+
 # Tasks
+
+> **Referensi historis FT01.** Checklist ini menyimpan bukti dan batas pengujian sebelumnya. Kelola pekerjaan lanjutan di [GitHub Issues](https://github.com/milyarderpro/bridgemuse/issues) sesuai [alur kerja](../../../../AGENTS.md#7-alur-kerja-matt-pocock).
 
 ## 1. VS1 — Pesan pertama dari General ke Muse dan kembali
 

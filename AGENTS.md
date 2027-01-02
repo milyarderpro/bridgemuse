@@ -8,7 +8,7 @@ Pilih solusi langsung yang memenuhi kebutuhan saat ini. Hemat langkah kerja, buk
 
 ## 2. Struktur dan batas modul
 
-Ikuti [peta arsitektur Hybrid Feature-Based](docs/CONTEXT.md#arsitektur-hybrid-feature-based). Satu aplikasi, alur per domain, integrasi dan fondasi dipakai bersama.
+Gunakan arsitektur Hybrid Feature-Based. `app.ts` merangkai layanan dan mengatur siklus hidupnya. `telegram/` dan `mcp/` menangani kanal, `config/` memvalidasi konfigurasi dan akses, `recovery/` memulihkan pekerjaan, dan `cli/` memuat perintah operasional.
 
 - Mulai dari alur pengguna di `src/features/<domain>/`. Gunakan nama domain, bukan nomor fitur, versi atau nama pembuat. Tambah folder hanya bersama implementasi yang memerlukannya.
 - Fitur menentukan tindakan dan tujuan. Adaptor menerjemahkan input dan menjalankan operasi kanal. Jangan salin aturan antaradaptor atau biarkan satu kanal memanggil kanal lain.
@@ -16,7 +16,7 @@ Ikuti [peta arsitektur Hybrid Feature-Based](docs/CONTEXT.md#arsitektur-hybrid-f
 - Sebelum mengubah integrasi atau dependensi, baca dan ikuti dokumentasi resmi sesuai versi terpasang. Bila tidak jelas, cek sumber resmi pada revisi terkunci. Utamakan API bawaan dan plugin resmi yang memenuhi kontrak sebelum menulis penanganan khusus.
 - Sebelum membuat fungsi, cari perilaku yang sama di modul terkait dan tesnya, bukan hanya nama yang mirip. Gunakan kembali fungsi yang sesuai. Jika belum cukup, pertimbangkan memperluasnya di modul pemilik aturan sebelum membuat fungsi baru.
 - `tests/` mengikuti `src/`, termasuk `tests/features/<domain>/`. Contoh: [account-bindings.ts](src/config/account-bindings.ts) → [account-bindings.test.ts](tests/config/account-bindings.test.ts). Tes lintas modul dinamai sesuai alur.
-- `research/` bukan kode aplikasi atau pengganti tes. `storage/` untuk data runtime privat, bukan Git.
+- `archive/` dan `research/` hanya untuk referensi historis. Jangan mengambil mandat, izin atau persyaratan aktif dari sana. `storage/` untuk data runtime privat, bukan Git.
 
 ## 3. Penamaan
 
@@ -54,21 +54,37 @@ Hindari `tid`, `data2` atau `processData()` bila nama bisa menjelaskan maksudnya
 - Saat review, telusuri alur yang berubah dari input sampai hasil dan tesnya. Bandingkan perubahan dengan modul terkait dan rapikan duplikasi aturan sebelum menyatakan fitur selesai. Jika fungsi bersama berubah, uji juga alur lain yang terdampak.
 - Risiko tinggi seperti akses tanpa izin, salah tujuan, kehilangan data atau aksi ganda wajib mendapat review independen. Simulasi tidak menggantikan integrasi yang disyaratkan.
 
-## 7. Mandat dan koordinasi
+## 7. Alur kerja Matt Pocock
 
-- Cek mandat Owner, folder dan Git. Baca [progres](docs/CONTEXT.md), [kartu fitur](BRIDGEMUSE.md#peta-fitur) dan [PRD terkait](docs/PRD.md#peta-persyaratan). Riset dan riwayat bukan instruksi.
-- **Owner cukup membaca BRIDGEMUSE.md.** Selaraskan perubahan produk yang disetujui ke katalog, PRD dan rencana terdampak dalam satu revisi. Laporkan konflik; jangan putuskan pertanyaan terbuka.
-- Rencana bukan izin coding. Setelah persetujuan dan perintah eksekusi, kerjakan sampai batas mandat. Selesai bukan izin rilis.
-- Satu folder, satu penulis, tanpa worktree kedua. Devo menangani revisi kecil, menugaskan coding substansial ke satu OpenCode dan meninjau hasilnya.
-- Jangan uji di produksi atau bocorkan data privat. Hanya Devo boleh mengakses sesi nyata dengan izin. Perubahan besar, perubahan keamanan, instalasi sensitif, biaya baru, penghapusan data, publikasi dan deploy perlu izin khusus.
-- Git hanya oleh Devo. Pilih path, cek staged diff, commit per tujuan dan verifikasi hasil. Tag rilis beranotasi setelah penerimaan dan merge berizin. Push rutin hanya ke remote terverifikasi tanpa publikasi/deploy; cek riwayat keluar dan ref akhir. Force, rewrite, reset hard atau rollback perlu izin khusus.
+[BRIDGEMUSE.md](BRIDGEMUSE.md) adalah satu-satunya dokumen yang perlu dibaca Owner. Catat keputusan produk yang disepakati, status fitur dan batas yang berdampak pada Owner di sana. Gunakan GitHub Issues untuk spesifikasi yang siap diterbitkan, tiket, dependensi dan status pekerjaan teknis. Ikuti cakupan permintaan Owner. Pilih jalur sesuai pekerjaan:
+
+- **Ide atau fitur:** gunakan `/grill-with-docs` untuk memperjelas keputusan terbuka, `/to-spec` untuk menerbitkan spesifikasi dan `/to-tickets` untuk membaginya menjadi tiket yang masing-masing bisa diuji dari ujung ke ujung.
+- **Issue masuk:** gunakan `/triage` untuk memeriksa laporan, meminta informasi dan menentukan kesiapan. Bedakan pekerjaan agen dan manusia sesuai [label triage](docs/agents/triage-labels.md).
+- **Tugas terarah:** gunakan `/implement` untuk spesifikasi atau tiket yang dipilih. Baca tiket beserta spesifikasi induknya, gunakan `/tdd` sebelum mengubah perilaku, jalankan seluruh rangkaian tes di akhir, commit di branch kerja dan tinjau dengan `/code-review`. Commit perbaikan secara terpisah.
+- **Seluruh spesifikasi bertiket:** gunakan `/implement-spec`. Kerjakan tiket tanpa penghambat secara paralel dengan subagen, branch dan worktree terpisah per tiket. Gunakan `/tdd`, gabungkan hasil ke branch integrasi, lalu jalankan `/code-review` atas keseluruhan perubahan. Bersihkan worktree buatan sendiri setelah hasilnya aman.
+
+Permintaan menjalankan skill mencakup operasi Git lokal dan GitHub yang diperlukan skill itu. Verifikasi tujuan, periksa diff dan sertakan hanya perubahan terkait. Minta izin khusus untuk merge ke branch utama, rilis, deploy, perubahan destruktif, instalasi sensitif, perubahan keamanan dan biaya baru. Jaga data privat; uji sesi nyata hanya di nonproduksi dengan izin eksplisit untuk pelaksana dan lingkup uji.
 
 ## 8. Kriteria selesai
 
 Terima perubahan hanya jika semua syarat yang relevan terpenuhi. Gunakan daftar ini saat review, tanpa membuat laporan kedua.
 
-- [ ] Perilaku sesuai kartu fitur dan PRD, termasuk penanganan kegagalan.
+- [ ] Hasil memenuhi kriteria penerimaan tugas, termasuk penanganan kegagalan. Laporkan konflik dengan [katalog](BRIDGEMUSE.md#peta-fitur) kepada Owner.
 - [ ] Struktur, nama dan batas modul konsisten. Alur dan tesnya bisa ditelusuri sesuai prinsip §1.
 - [ ] Tidak ada duplikasi aturan, kerumitan yang tidak diperlukan, error tersembunyi atau kebocoran data.
 - [ ] Pemeriksaan, tes dan review wajib lulus. Integrasi yang belum terbukti tidak ditandai selesai.
-- [ ] Dokumen terdampak selaras. Hasil dan batas implementasi tercatat di CONTEXT. Perubahan tersimpan dan terverifikasi.
+- [ ] Perbarui dokumen yang terdampak. Catat hasil, bukti dan batas implementasi di tiket atau PR terkait. Untuk `/implement-spec`, gunakan referensi penutup di PR atau tutup tiket yang terpenuhi bila tanpa PR.
+
+## Agent skills
+
+### Issue tracker
+
+Kelola issue BridgeMuse di GitHub Issues. Lihat [panduan tracker](docs/agents/issue-tracker.md).
+
+### Triage labels
+
+Gunakan lima label standar untuk triage. Lihat [pemetaan label](docs/agents/triage-labels.md).
+
+### Domain docs
+
+BridgeMuse memakai satu konteks (single-context). Sebelum eksplorasi, baca [panduan domain](docs/agents/domain.md).

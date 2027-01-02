@@ -1,14 +1,14 @@
-# BridgeMuse · Rencana dan progres teknis
+> **ARSIP — referensi historis saja.** Instruksi, izin dan status di dokumen ini tidak berlaku untuk pekerjaan baru.
 
-**FT01 dalam pengembangan.** [Prioritas dan status produk](../BRIDGEMUSE.md#peta-fitur) dikelola di katalog Owner. Di sini hanya ada rencana dan bukti kerja untuk fitur yang dipilih, bukan daftar prioritas kedua.
+# BridgeMuse · Arsitektur dan catatan teknis
 
-**Titik awal:** M1 dan Tahap A ada di `main` (`597b7b1`). Pembukaan profil `01`, kesiapan Muse dan penutupan normal sudah diuji. Alur Telegram ↔ Muse belum terbukti di aplikasi. [Riwayat teknis](HISTORY.md) · [Aturan kerja](../AGENTS.md)
+Gunakan [GitHub Issues](https://github.com/milyarderpro/bridgemuse/issues) untuk pekerjaan aktif. Rencana, bukti uji, penugasan dan izin FT01 di bawah ini adalah catatan historis. Untuk pekerjaan baru ikuti [alur kerja](../../AGENTS.md#7-alur-kerja-matt-pocock).
+
+**Titik awal:** M1 dan Tahap A ada di `main` (`597b7b1`). Pembukaan profil `01`, kesiapan Muse dan penutupan normal sudah diuji. Alur Telegram ↔ Muse belum terbukti di aplikasi. [Riwayat teknis](HISTORY.md) · [Aturan kerja](../../AGENTS.md)
 
 **Katalog R30:** Satu kode tetap untuk satu kemampuan pengguna, tanpa subfitur. Perubahan prioritas tidak mengubah kode. Gunakan [peta penerimaan](PRD.md#peta-persyaratan) untuk membedakan hasil mandiri dan uji gabungan, serta [pemetaan lama ke baru](HISTORY.md#keputusan-produk) saat membaca catatan sebelum R30. Arsitektur R29 tetap berlaku.
 
 **Perapian sebelum development fitur:** fondasi tetap di tempatnya. Tes SQLite/recovery dan lock CLI tidak lagi bergantung pada `storage/` atau launcher aktif; SQL, API store dan aturan klaim tidak berubah. Node 24.24.0: typecheck dan 154 tes lokal lulus, tanpa browser atau integrasi nyata. Saat alur chat diimplementasikan, cocokkan guard tugas terdahulu pada `claimAction` dengan R01.3: pekerjaan latar tidak boleh menghalangi chat yang masih menerima pesan. [Catatan perapian](HISTORY.md#perapian-repository-sebelum-development-fitur).
-
-Saat Owner meminta rencana, gunakan satu bagian untuk fitur pilihan: hasil, batas, ketergantungan yang belum tersedia, urutan alur dan bukti penerimaan. Bedakan rancangan, persetujuan dan mandat eksekusi.
 
 ## Arsitektur Hybrid Feature-Based
 
@@ -40,7 +40,7 @@ Gunakan satu aturan untuk semua kanal yang membutuhkannya. Misalnya, Telegram da
 
 ## FT01 · Chat teks dalam pengembangan
 
-[Chat Telegram](../BRIDGEMUSE.md#ft01) · [Peta persyaratan](PRD.md#peta-persyaratan) · **VS1 lulus pada baseline, terbuka kembali pada kandidat saat ini.** Mandat [add-telegram-text-chat](../openspec/changes/add-telegram-text-chat/tasks.md) dan uji nonproduksi terbatas oleh Devo; bukan izin publikasi atau deploy.
+[Chat Telegram](../../BRIDGEMUSE.md#ft01) · [Peta persyaratan](PRD.md#peta-persyaratan) · **VS1 lulus pada baseline, terbuka kembali pada kandidat saat ini.** Mandat [add-telegram-text-chat](../openspec/changes/add-telegram-text-chat/tasks.md) dan uji nonproduksi terbatas oleh Devo; bukan izin publikasi atau deploy.
 
 **Fokus:** [Sederhanakan FT01 menjadi mirror pesan sebelum menutup VS3](FT01.md#rencana-aktif-mirror-pesan-sebelum-menutup-vs3). Langkah berikutnya: selaraskan change OpenSpec aktif, bukan menambah pengecualian untuk pola tugas Muse. Devo menangani uji operator; Owner hanya untuk input asli di akhir. `puppeteer-core@25.3.0` kini dependensi runtime langsung selain SDK 1Browser. npm boleh berbagi satu salinan versi identik.
 
@@ -50,7 +50,7 @@ Gunakan satu aturan untuk semua kanal yang membutuhkannya. Misalnya, Telegram da
 
 **Hasil:** Teks Owner di General bot privat → main chat Muse → pesan Muse kembali ke General yang sama. Satu Owner, satu bot, profil `01`, satu jendela, satu tab, satu pengiriman pada satu waktu. Tidak mensyaratkan topik, media, tombol, MCP, banyak akun atau pekerjaan paralel.
 
-**FT01 · Ketersediaan chat:** Ikuti [kartu Owner](../BRIDGEMUSE.md#ft01) dan R01.3. Chat yang menolak pesan baru tidak sama dengan tugas latar yang belum selesai. [Riset video](../research/spikes/004-media/README.md) mencatat `Stop task` setelah `Stop` hilang, bukan bukti kapan chat yang sama menerima pesan baru. Validasi lewat alur teks; tidak perlu membangun transfer video atau pengatur banyak chat untuk FT01.
+**FT01 · Ketersediaan chat:** Ikuti [kartu Owner](../../BRIDGEMUSE.md#ft01) dan R01.3. Chat yang menolak pesan baru tidak sama dengan tugas latar yang belum selesai. [Riset video](../../research/spikes/004-media/README.md) mencatat `Stop task` setelah `Stop` hilang, bukan bukti kapan chat yang sama menerima pesan baru. Validasi lewat alur teks; tidak perlu membangun transfer video atau pengatur banyak chat untuk FT01.
 
 | Alur | Hasil yang perlu dibuktikan | Status |
 |---|---|---|
@@ -137,7 +137,7 @@ Uji kanonis Devo terakhir melewati atribusi jendela, ketidakcocokan URL awal (Pu
 2. Gunakan `BrowserSession`. Pastikan profil tepat, Muse login, editor dan main chat siap. Tahan jika ada draf atau tujuan meragukan. Catat klaim sebelum mengirim. Cocokkan pesan keluar serta balasan dengan giliran asal, bukan teks terakhir.
 3. Teruskan pesan Muse satu per satu sesuai T03, termasuk progres yang benar-benar muncul di chat. Bedakan progres, pertanyaan, hasil akhir dan kendala layanan. Jika konfirmasi hilang, periksa aksi asal sebelum mengambil tindakan lagi.
 
-Acuan: P01–P03 sesuai satu profil, T01.1 bagian General, T03 bagian teks, R02 dan R03.4. Gunakan [riset sesi](../research/spikes/001-session/README.md) dan [pencerminan](../research/spikes/005-mirror/README.md) hanya jika diperlukan.
+Acuan: P01–P03 sesuai satu profil, T01.1 bagian General, T03 bagian teks, R02 dan R03.4. Gunakan [riset sesi](../../research/spikes/001-session/README.md) dan [pencerminan](../../research/spikes/005-mirror/README.md) hanya jika diperlukan.
 
 ### VS2 · Uji kelanjutan
 
@@ -145,7 +145,7 @@ Acuan: P01–P03 sesuai satu profil, T01.1 bagian General, T03 bagian teks, R02 
 
 **Bukti lokal (2.2):** simulasi memeriksa dua pesan, koreksi menurut bagian terkonfirmasi, serta pemisahan Unicode dan spasi tanpa mengubah teks. Koreksi melewati aksi versi lama yang belum dicoba atau dipastikan ditolak, dan ditahan bila hasil aksi belum pasti. Teks tanpa pembagian nonkosong yang valid tidak mengubah Telegram. Pertumbuhan ditahan bila bagian tambahan hanya bisa muncul sesudah pesan Muse lain. Reply native, pelepasan slot saat pekerjaan latar dan pemicu `typing` belum punya bukti UI; slot dan guard Send tetap berlaku.
 
-**Bukti lokal (2.4, masih terbuka):** Uji handler dengan transport Telegram sintetis memastikan `busy` tanpa teks balasan baru tidak memicu `sendChatAction`. Pemberitahuan sibuk tetap terpisah dari progres dan jawaban yang disimpan dan dikirim ke General asal. Node `v24.24.0`: typecheck dan enam tes handler terkait lulus. Belum ada pemicu `typing` di aplikasi: pembaca DOM menggabungkan `Stop` dan `Stop task` sebagai `busy`, sedangkan pertumbuhan teks pada [sampel 006](../research/spikes/006-final/README.md#9b--isi-berkembang--validated-untuk-sampel-teks) hanya membuktikan perubahan isi setelah teks terlihat. Bukti yang kurang adalah penanda aktif yang terikat pada giliran asal dan dapat membedakan persiapan teks (termasuk sebelum teks pertama) dari chat siap, menunggu Owner, gagal, atau hanya menyisakan pekerjaan latar. Langkah terkecil berikutnya, bila diizinkan: amati metadata kontrol/status secara baca-saja pada satu giliran sintetis di workspace uji yang sudah sah, dari sebelum teks pertama hingga status berubah; bandingkan dengan sampel menunggu Owner dan pekerjaan latar sebelum memilih pemicu.
+**Bukti lokal (2.4, masih terbuka):** Uji handler dengan transport Telegram sintetis memastikan `busy` tanpa teks balasan baru tidak memicu `sendChatAction`. Pemberitahuan sibuk tetap terpisah dari progres dan jawaban yang disimpan dan dikirim ke General asal. Node `v24.24.0`: typecheck dan enam tes handler terkait lulus. Belum ada pemicu `typing` di aplikasi: pembaca DOM menggabungkan `Stop` dan `Stop task` sebagai `busy`, sedangkan pertumbuhan teks pada [sampel 006](../../research/spikes/006-final/README.md#9b--isi-berkembang--validated-untuk-sampel-teks) hanya membuktikan perubahan isi setelah teks terlihat. Bukti yang kurang adalah penanda aktif yang terikat pada giliran asal dan dapat membedakan persiapan teks (termasuk sebelum teks pertama) dari chat siap, menunggu Owner, gagal, atau hanya menyisakan pekerjaan latar. Langkah terkecil berikutnya, bila diizinkan: amati metadata kontrol/status secara baca-saja pada satu giliran sintetis di workspace uji yang sudah sah, dari sebelum teks pertama hingga status berubah; bandingkan dengan sampel menunggu Owner dan pekerjaan latar sebelum memilih pemicu.
 
 Uji pertanyaan lanjutan yang bergantung pada jawaban pertama. Bandingkan bahasa, baris, pesan panjang, pesan terpisah, koreksi di tengah teks dan balasan yang terpetakan. Bedakan pengiriman ulang update yang sama dari dua pesan identik yang sengaja dikirim.
 
@@ -227,7 +227,7 @@ Node 24.24.0: `npm run typecheck` lulus, 16 tes VS2 terarah lulus, dan `node --t
 ## Titik masuk teknis
 
 - Dari root `bridgemuse`, gunakan `export PATH="$PWD/.tools/node24/bin:$PATH"` (Node 24.24.0). Typecheck: `npm run typecheck`. Instalasi bila diperlukan saja: `npm ci --ignore-scripts --allow-remote=root` (npm 12). Jangan ubah konfigurasi global.
-- `npm run open-profile -- 01` adalah launcher, bukan bot. CLI dan recovery memakai [jalur sesi yang sama](../src/browser/browser-session.ts). Jangan menjalankan pengendali kedua. Gunakan Xfce `:90` dan binding privat. `01` nama profil; M1 nama fondasi.
-- [Akses](../src/config/account-access.ts) dari konfigurasi tepercaya. [SQLite](../src/database/bridge-store.ts): `openBridgeStore`, `claimAction` sebelum efek luar, `reconcileAction` setelah pelaksana lama berhenti, `retryDelivery` hanya untuk kegagalan pasti. Konflik revisi: baca ulang.
+- `npm run open-profile -- 01` adalah launcher, bukan bot. CLI dan recovery memakai [jalur sesi yang sama](../../src/browser/browser-session.ts). Jangan menjalankan pengendali kedua. Gunakan Xfce `:90` dan binding privat. `01` nama profil; M1 nama fondasi.
+- [Akses](../../src/config/account-access.ts) dari konfigurasi tepercaya. [SQLite](../../src/database/bridge-store.ts): `openBridgeStore`, `claimAction` sebelum efek luar, `reconcileAction` setelah pelaksana lama berhenti, `retryDelivery` hanya untuk kegagalan pasti. Konflik revisi: baca ulang.
 - **Untuk integrasi yang diizinkan:** gunakan teks sintetis bahasa Inggris pada profil proyek. Jangan membuka riwayat pribadi, mengubah login atau mengganggu sesi lain. Sebelum uji nyata pastikan bot, tujuan uji dan akses yang diizinkan tersedia; bila belum, lanjutkan bagian lokal dan tandai integrasi belum terbukti.
 - Uji alur terkait dengan `node --test tests/<modul>/<nama>.test.ts`; untuk regresi semua tes aplikasi gunakan `npm test` (terbatas pada `tests/`). Jangan jalankan `node --test` tanpa path.

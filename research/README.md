@@ -1,6 +1,6 @@
 # BridgeMuse · Buku kerja riset Devo
 
-**28 Desember 2026 · Fase 9/9 — riset kelayakan selesai.** [Evaluasi akhir](spikes/006-final/README.md) merangkum bukti historis, bukan kriteria penerimaan aplikasi. Untuk pekerjaan saat ini, mulai dari [fitur](../BRIDGEMUSE.md#peta-fitur), [persyaratan](../docs/PRD.md#peta-persyaratan) dan [progres](../docs/CONTEXT.md).
+**28 Desember 2026 · Fase 9/9 — riset kelayakan selesai.** [Evaluasi akhir](spikes/006-final/README.md) merangkum bukti historis, bukan kriteria penerimaan aplikasi. Untuk pekerjaan saat ini, lihat [GitHub Issues](https://github.com/milyarderpro/bridgemuse/issues) dan [fitur](../BRIDGEMUSE.md#peta-fitur).
 
 ## Titik lanjut
 
@@ -22,7 +22,7 @@ Tidak ada prasyarat bot tambahan atau fase riset berikutnya. Bila implementasi d
 
 ## Lokasi referensi
 
-Skrip dan contoh yang dirujuk laporan tersedia di `research/spikes/`. Ini bukti historis untuk dibaca, bukan perintah eksekusi. Beberapa skrip mengandalkan checkout SDK lokal `001-session/sdk/` yang bukan bagian Git. `003-windows/live-launch-smoke.mjs` juga mengacu pada modul identitas M1 lama yang sudah tidak ada di aplikasi saat ini. Untuk jalur aplikasi, lihat [titik masuk teknis](../docs/CONTEXT.md#titik-masuk-teknis). Menjalankan skrip pada sesi nyata memerlukan [izin tersendiri](../AGENTS.md).
+Skrip dan contoh yang dirujuk laporan tersedia di `research/spikes/`. Ini bukti historis untuk dibaca, bukan perintah eksekusi. Beberapa skrip mengandalkan checkout SDK lokal `001-session/sdk/` yang bukan bagian Git. `003-windows/live-launch-smoke.mjs` juga mengacu pada modul identitas M1 lama yang sudah tidak ada di aplikasi saat ini. Menjalankan skrip pada sesi nyata memerlukan [izin tersendiri](../AGENTS.md).
 
 ## Kondisi eksperimen 28 Desember 2026
 
@@ -51,7 +51,7 @@ Pisahkan observasi tanpa mengirim pesan dari uji aktif yang membuat chat dan mem
 
 **Batas bukti:** `M1` saja tidak membuktikan paralelisme antarprofil. Validasi lintas akun menunggu profil kedua yang diizinkan. Callback ke agen dan sesi Hermes yang tepat, pemisahan akses pengguna, serta pengiriman Telegram perlu uji integrasi terpisah. Jangan menandai lulus dari observasi browser saja.
 
-**Hasil riset:** catat per skenario kondisi, tindakan, hasil teramati, bukti tersanitasi, keterbatasan dan putusan (lulus / sebagian / gagal / belum diuji). Temuan tetap di research; hanya keputusan produk yang disetujui masuk katalog dan PRD. Hindari mengulang pengujian yang sudah memberi jawaban jelas.
+**Hasil riset:** catat per skenario kondisi, tindakan, hasil teramati, bukti tersanitasi, keterbatasan dan putusan (lulus / sebagian / gagal / belum diuji). Temuan tetap di research; hanya keputusan produk yang disetujui masuk katalog. Hindari mengulang pengujian yang sudah memberi jawaban jelas.
 
 ## Riwayat riset dari revisi terdahulu (historis, bukan status terkini)
 

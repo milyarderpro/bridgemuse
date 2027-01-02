@@ -1,6 +1,8 @@
+> **ARSIP — referensi historis saja.** Persyaratan dan keputusan lama tidak otomatis berlaku untuk desain baru.
+
 # BridgeMuse · Riwayat
 
-[Katalog Owner](../BRIDGEMUSE.md) · [Rencana dan progres](CONTEXT.md) · [Spesifikasi](PRD.md) · [Hasil riset](../research/README.md)
+[Katalog Owner](../../BRIDGEMUSE.md) · [Catatan teknis](CONTEXT.md) · [Spesifikasi](PRD.md) · [Hasil riset](../../research/README.md)
 
 Catatan berikut adalah rekaman pada waktu penerimaan, bukan instruksi kerja atau izin akses. Sebutan M2–M6 dan kriteria lama tidak mengatur rilis baru. Versi lengkap sebelum konsolidasi dapat dibaca dengan `git show 597b7b1:docs/MVP_IMPLEMENTATION_PLAN.md` atau `git show 597b7b1:docs/BLUEPRINT.md`.
 
@@ -12,7 +14,7 @@ Catatan berikut adalah rekaman pada waktu penerimaan, bukan instruksi kerja atau
 
 ## Keputusan produk
 
-- **30 Desember 2026 · R30** — Owner menyetujui [katalog tanpa subfitur](../BRIDGEMUSE.md#peta-fitur) sesuai prioritas awal. Penomoran ulang sekali sebelum implementasi: **lama → baru**: FT04 → FT02 (Interaksi dan Pilihan), FT02 → FT04 (Manajemen Percakapan), FT07 → FT06 (Pekerjaan Paralel), FT06 → FT07 (Multiakun Muse). FT01, FT03, FT05 dan FT08 tetap. Catatan sebelum R30 memakai nomor lama. Mulai sekarang ID tetap meski nama atau prioritas berubah; fitur baru berikutnya FT09. Nomor versi terpisah.
+- **30 Desember 2026 · R30** — Owner menyetujui [katalog tanpa subfitur](../../BRIDGEMUSE.md#peta-fitur) sesuai prioritas awal. Penomoran ulang sekali sebelum implementasi: **lama → baru**: FT04 → FT02 (Interaksi dan Pilihan), FT02 → FT04 (Manajemen Percakapan), FT07 → FT06 (Pekerjaan Paralel), FT06 → FT07 (Multiakun Muse). FT01, FT03, FT05 dan FT08 tetap. Catatan sebelum R30 memakai nomor lama. Mulai sekarang ID tetap meski nama atau prioritas berubah; fitur baru berikutnya FT09. Nomor versi terpisah.
   - FT01 menilai kesiapan chat yang sama. FT02 dan FT03 bisa diterima di General sebelum FT04. FT03 membuktikan transfer file lewat Telegram; FT05 wajib membuktikannya lewat Hermes. FT06 membuktikan beberapa chat di satu akun, FT07 menambahkan pengujian lintas akun. Perlindungan dasar tidak menunggu FT08. [Batas penerimaan](PRD.md#peta-persyaratan) diperbarui tanpa mengubah arsitektur R29 atau memulai development.
 - **30 Desember 2026 · R29** — Owner memilih Hybrid Feature-Based agar alur pengguna mudah ditelusuri tanpa menggandakan integrasi. Fondasi tetap di tempatnya; domain dan adaptor baru ditambahkan saat ada implementasi yang memakainya. Keputusan ini tidak mengubah katalog, memulai FT01 atau menyetujui pemecahan fitur.
 - **30 Desember 2026 · R28** — Owner memilih MVP sederhana. FT01: tanpa antrean saat chat sibuk; beri tahu untuk kirim ulang. Gunakan indikator mengetik saat menunggu jawaban teks. Tugas latar tidak mengunci chat yang siap. FT02: hanya pesan baru setelah penautan. FT03: tanpa penghapusan otomatis, file Owner yang melebihi batas Telegram diambil dari desktop VPS. Ini keputusan produk, bukan bukti integrasi.
@@ -41,7 +43,7 @@ Catatan berikut adalah rekaman pada waktu penerimaan, bukan instruksi kerja atau
 
 - **28 Desember 2026 · R15** — Pemilik menetapkan Telegram sebagai cermin dua arah chat Muse, bukan bot pelaporan tugas. Tidak ada tombol atau pesan tambahan buatan Bridge.
 
-- **28 Desember 2026 · R14** — Blueprint saat itu dibatasi pada konsep, kebutuhan dan keputusan produk. Catatan eksperimen R05–R13 dipindahkan ke [buku kerja riset](../research/README.md).
+- **28 Desember 2026 · R14** — Blueprint saat itu dibatasi pada konsep, kebutuhan dan keputusan produk. Catatan eksperimen R05–R13 dipindahkan ke [buku kerja riset](../../research/README.md).
 
 - **28 Desember 2026 · R04** — Pemilik memilih SDK 1Browser + Puppeteer Core. Extension di luar MVP. Desktop virtual diusulkan karena SDK tidak mendukung headless native.
 
@@ -82,17 +84,17 @@ Jejak di `8fc7571`: `src/config/`, `src/database/`, `src/browser/`, `src/muse/mu
 
 ### Penutupan
 
-Pemetaan, pemulihan SQLite dan sesi nyata satu tab memenuhi syarat masuk M2. Perbaikan siklus browser sudah diverifikasi; [jalur riset 003](../research/spikes/003-windows/launch-m1.cjs) menjadi referensi saat itu. Bukti satu profil tidak membuktikan multiakun. Checkpoint lokal `milestone-m1` direkonstruksi setelah M2 mulai, bukan snapshot historis identik. Perubahan M2 pada konfirmasi prompt dan transaksi bertingkat dipisahkan. Salinan M1 terisolasi: Node 24.24.0, strict dan 127/127 tes lokal lulus; sesi nyata tidak diulang.
+Pemetaan, pemulihan SQLite dan sesi nyata satu tab memenuhi syarat masuk M2. Perbaikan siklus browser sudah diverifikasi; [jalur riset 003](../../research/spikes/003-windows/launch-m1.cjs) menjadi referensi saat itu. Bukti satu profil tidak membuktikan multiakun. Checkpoint lokal `milestone-m1` direkonstruksi setelah M2 mulai, bukan snapshot historis identik. Perubahan M2 pada konfirmasi prompt dan transaksi bertingkat dipisahkan. Salinan M1 terisolasi: Node 24.24.0, strict dan 127/127 tes lokal lulus; sesi nyata tidak diulang.
 
 ## Tahap A — Partial Rewrite M1 saja
 
 **R25 · Tahap A selesai (29 Desember 2026, 21:59 WIB).** Dari checkout `refactor/phase-a`, jalankan `npm run open-profile -- 01`. CLI dan recovery memakai satu jalur `BrowserSession`; pembukaan, kesiapan Muse dan tutup normal terbukti pada profil `01` di Xfce `:90`. Penutupan ini bukan rilis, merge, atau penerimaan multiakun.
 
-**Referensi Tahap A:** [referensi sesi 001](../research/spikes/001-session/desktop-session.cjs) dan [launcher 003](../research/spikes/003-windows/launch-m1.cjs) dari repo yang sama. Jangan jalankan skrip riset atau menyalin profil.
+**Referensi Tahap A:** [referensi sesi 001](../../research/spikes/001-session/desktop-session.cjs) dan [launcher 003](../../research/spikes/003-windows/launch-m1.cjs) dari repo yang sama. Jangan jalankan skrip riset atau menyalin profil.
 
 ### Tujuan dan batas
 
-Sederhanakan pengelolaan profil dan sesi 1Browser dari fondasi M1 di atas. Pertahankan [desain dan PRD](PRD.md), stack, konfigurasi, akses, SQLite dan klaim antiduplikasi. Gunakan mekanisme yang sudah terbukti dari [riset 001](../research/spikes/001-session/README.md) dan [003](../research/spikes/003-windows/README.md), bukan skrip eksperimen sebagai runtime.
+Sederhanakan pengelolaan profil dan sesi 1Browser dari fondasi M1 di atas. Pertahankan [desain dan PRD](PRD.md), stack, konfigurasi, akses, SQLite dan klaim antiduplikasi. Gunakan mekanisme yang sudah terbukti dari [riset 001](../../research/spikes/001-session/README.md) dan [003](../../research/spikes/003-windows/README.md), bukan skrip eksperimen sebagai runtime.
 
 Mandat awal Tahap A hanya pemeriksaan lokal terarah dengan simulasi dan data sintetis. Pemilik kemudian mengizinkan pembukaan observasional pada profil pertama 1Browser (dulu `M1`, kini `01`) untuk verifikasi launcher. Izin ini tidak mencakup logout, percakapan, pembuatan chat, pengiriman, antrean percakapan, monitoring, media, Telegram, MCP, pengulangan skrip riset, migrasi data, merge atau deployment.
 
@@ -108,7 +110,7 @@ Mandat awal Tahap A hanya pemeriksaan lokal terarah dengan simulasi dan data sin
 | A.4 | Sesi persisten | Gunakan kembali sesi valid. Simulasi pembukaan bersamaan tidak menggandakan jendela atau tab kerja. Jangan menutup draf atau browser per operasi. | Done · lokal |
 | A.5 | Status sesi Muse | [P01.1, P01.3 dan R04.1](PRD.md): profil tepat, Muse login dan editor siap. Ketepatan akun tanggung jawab pemilik. | Done · `01` login/editor siap pada uji nyata; kasus negatif diuji lokal tanpa logout sengaja |
 | A.6 | Pemulihan M1 | Pertahankan kontrak pemulihan. Bedakan kontrol terputus dari proses mati; jangan menghapus lock atau membuka ulang bila tidak pasti. | Done · kontrak dan regresi recovery lulus di simulasi |
-| A.7 | Pembersihan dan review | Hapus duplikasi jalur aktif setelah memeriksa pemanggil. Tinjau perubahan berisiko tinggi saat stabil sesuai [AGENTS](../AGENTS.md). | Done · satu jalur CLI/recovery; tiga temuan review ditangani dan diuji |
+| A.7 | Pembersihan dan review | Hapus duplikasi jalur aktif setelah memeriksa pemanggil. Tinjau perubahan berisiko tinggi saat stabil sesuai [AGENTS](../../AGENTS.md). | Done · satu jalur CLI/recovery; tiga temuan review ditangani dan diuji |
 | A.8 | Penyerahan lokal | Cek tipe, regresi terdampak dan diff; dokumentasikan perubahan, batas bukti dan commit terverifikasi. | Done · penutupan pada `refactor/phase-a`, tanpa tag atau merge |
 
 #### Kriteria lokal A.5 · R25

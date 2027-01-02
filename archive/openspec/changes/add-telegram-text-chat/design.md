@@ -1,8 +1,10 @@
+> **ARSIP — referensi historis saja.** Instruksi, izin dan status di dokumen ini tidak berlaku untuk pekerjaan baru.
+
 # Design
 
 ## Context
 
-Lihat [motivasi](proposal.md) dan [kontrak percakapan](specs/telegram-text-chat/spec.md). Layanan bot sudah menghubungkan Telegram dan Muse. [Diagnostik A–D dan rujukan resmi](../../../docs/FT01.md) membedakan satu putaran berhasil dari startup standar, recovery store lama dan penerimaan berulang yang belum terbukti. [Riset 005](../../../research/spikes/005-mirror/README.md) menemukan ID pesan dan giliran pada sampel terbatas, bukan jaminan kestabilan untuk semua chat atau sesudah restart.
+Lihat [motivasi](proposal.md) dan [kontrak percakapan](specs/telegram-text-chat/spec.md). Layanan bot sudah menghubungkan Telegram dan Muse. [Diagnostik A–D dan rujukan resmi](../../../docs/FT01.md) membedakan satu putaran berhasil dari startup standar, recovery store lama dan penerimaan berulang yang belum terbukti. [Riset 005](../../../../research/spikes/005-mirror/README.md) menemukan ID pesan dan giliran pada sampel terbatas, bukan jaminan kestabilan untuk semua chat atau sesudah restart.
 
 ## Goals / Non-Goals
 
