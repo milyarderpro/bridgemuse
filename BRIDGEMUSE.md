@@ -52,7 +52,7 @@ Setiap fitur diawali dengan contoh penggunaan. Percakapan dan nama bot hanya ilu
 
 **Hasil uji:** Relay meneruskan obrolan biasa dan laporan 12.997 karakter dalam empat bagian. Dalam uji terpisah, bot membangunkan Muse dari idle. Saat riset berjalan, Muse juga menerima pertanyaan baru dan menjawabnya sebelum hasil riset menyusul. [Skrip pembanding](https://github.com/milyarderpro/bridgemuse/tree/60742e7/research/spikes/007-text-relay) berjalan selama 30 menit per sesi.
 
-**Status:** Perbaikan kesiapan bot [#2](https://github.com/milyarderpro/bridgemuse/issues/2) sudah dipasang di VPS uji. Setelah restart, riwayat lama sempat menahan pesan baru. [#15](https://github.com/milyarderpro/bridgemuse/issues/15) menggantikan desain pencerminan berbasis identitas (#3 dan #4) dengan relay teks untuk penggunaan sehari-hari. Versi harian belum dipasang.
+**Status:** Perbaikan kesiapan bot [#2](https://github.com/milyarderpro/bridgemuse/issues/2) sudah dipasang di VPS uji. Setelah restart, riwayat lama sempat menahan pesan baru. [#15](https://github.com/milyarderpro/bridgemuse/issues/15) menggantikan tiket desain lama #3–#11. Versi harian belum dipasang.
 
 **Contoh penggunaan**
 
@@ -73,11 +73,14 @@ Dalam chat yang sama, Muse memahami bahwa “ide kedua” merujuk pada bisnis ma
 **Cara kerja yang disepakati**
 
 - Telegram → Muse: kirim teks saat editor siap, meski pekerjaan sebelumnya masih berjalan. Kalau Muse tidur, bot mencoba membangunkannya. Draf yang sudah ada tetap utuh.
-- Muse → Telegram: teruskan teks baru yang terlihat selama bot aktif, termasuk progres dan hasil yang menyusul. Perbarui jawaban yang bertambah dan bagi teks panjang sesuai batas Telegram. Tidak perlu penanda, ID pesan Muse, nomor bagian atau hubungan Reply.
+- **Sedang mengetik:** Setelah pesanmu terkirim ke Muse dan Muse mulai merespons, Telegram menampilkan indikator sampai teks pertama muncul atau respons berhenti.
+- Muse → Telegram: teruskan teks baru yang terlihat selama bot aktif, termasuk progres dan hasil yang menyusul. Perbarui jawaban yang bertambah. Kamu nggak perlu menulis penanda atau memakai Reply.
+- **Jawaban panjang:** Kalau perlu tiga kiriman, baris terakhir masing-masing berisi `[1/3]`, `[2/3]`, `[3/3]`. Bot memperbarui label kalau jumlah bagian berubah. Jawaban yang muat dalam satu kiriman tidak diberi label.
+- Kalau Telegram sudah menerima balasan, kamu bisa membacanya saat HP kembali online. Kalau kiriman pasti gagal sebelum sampai ke Telegram, bot mencoba sekali lagi selama masih aktif. Kalau hasilnya belum pasti, bot tidak mengulang kiriman.
 - Saat mulai atau restart, bot melewati riwayat yang sudah terlihat. Bot tidak mengejar hasil yang terlewat, mengantrekan prompt atau mengirim ulang pesan lama. Kamu tetap bisa membaca hasilnya di Muse.
 - Kalau bot memastikan pesan belum terkirim, bot membalas **⚠️ Muse not ready. Silakan coba lagi nanti.** Kalau hasilnya belum pasti, bot memberi tahu tanpa meminta kamu mengirim ulang.
 
-**Kriteria selesai:** Jalur aplikasi yang dipakai sehari-hari berjalan terus, meneruskan teks tanpa mengulang riwayat, dan tetap merespons kalau Muse belum siap sejak startup. Setelah Muse siap, satu pesan baru harus sampai ke Muse dan jawabannya kembali ke Telegram tanpa restart.
+**Kriteria selesai:** Jalur aplikasi harian berjalan tanpa batas 30 menit, meneruskan teks tanpa mengulang riwayat, menampilkan indikator mengetik dan memberi label pada setiap bagian jawaban panjang. Bot tetap merespons kalau Muse belum siap sejak startup. Setelah Muse siap, satu pesan baru harus sampai ke Muse dan jawabannya kembali ke Telegram tanpa restart.
 
 **Kebutuhan pendukung:** Bot privat khusus Owner dan profil `01` yang sudah login ke Muse.
 
@@ -290,7 +293,7 @@ Saat membuka Telegram lagi, Owner bisa mengunduh laporan itu. Muse tidak perlu m
 
 **Yang perlu dibuktikan saat integrasi, bukan pertanyaan untuk Owner:**
 
-- **FT01:** Verifikasi di jalur aplikasi harian bahwa bot tetap merespons saat Muse belum siap sejak startup, lalu meneruskan pesan baru dan balasannya setelah Muse pulih tanpa restart. Bandingkan hasilnya dengan skrip uji yang sudah berhasil.
+- **FT01:** Uji indikator mengetik, label bagian dan pemulihan tanpa restart di jalur aplikasi harian. Bandingkan penerusan teks dengan skrip uji yang sudah berhasil.
 - **FT02–FT04:** Tombol di Telegram (FT02), format media (FT03), serta topik dan judul bot pribadi (FT04) perlu diuji. BridgeMuse tidak menjanjikan semua jenis pembuatan atau penyuntingan video.
 - **FT05:** Pemberitahuan otomatis tidak sama dengan sesi Agent Hermes yang otomatis aktif kembali. Kelanjutan sesi asal, transfer file privat dan dukungan pembatalan perlu diuji. Sesi baru tidak dihitung sebagai kelanjutan sesi lama.
 - **FT06–FT08:** Jumlah tugas serentak, waktu sampai hasil terdeteksi dan langkah manual setelah server dimulai ulang belum diketahui. Pesan “tugas sudah didelegasikan” atau jeda mengetik bukan bukti tugas selesai.
