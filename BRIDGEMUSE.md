@@ -19,7 +19,7 @@ Agent Hermes          ↔  BridgeMuse  ↔  Chat khusus Agent Hermes di Muse
 - **Hasil tetap tersimpan.** Gangguan pengiriman tidak menghapus hasil atau memicu pembuatan ulang.
 - **Login manual.** Owner login saat profil dijeda. BridgeMuse tidak meminta sandi atau menimpa draf. Pengiriman ke Muse memerlukan profil yang tepat, sesi login terkonfirmasi dan editor siap. Bot Telegram tetap dapat memberi tahu Owner saat Muse belum siap.
 
-**Saat ini:** VPS masih memakai penerus pesan versi sebelum desain ulang FT01. Pembukaan profil `01`, kesiapan Muse dan chat dua arah lewat Telegram pernah berhasil dalam uji terbatas. Versi ini belum siap dipakai sehari-hari. Katalog berikut menjelaskan hasil yang diinginkan, bukan daftar fitur yang sudah dirilis.
+**Saat ini:** Skrip uji relay teks tanpa database berhasil dalam uji nyata. Versi harian tanpa batas 30 menit belum tersedia. Katalog berikut menjelaskan target fitur, bukan daftar rilis.
 
 ## Peta fitur
 
@@ -27,7 +27,7 @@ Agent Hermes          ↔  BridgeMuse  ↔  Chat khusus Agent Hermes di Muse
 
 | Kode | Fitur | Status |
 |---|---|---|
-| FT01 | [Chat Telegram](#ft01) | Desain disetujui · integrasi tertahan · versi lama masih terpasang |
+| FT01 | [Chat Telegram](#ft01) | Relay teks lulus uji · [versi harian belum siap](https://github.com/milyarderpro/bridgemuse/issues/15) |
 | FT02 | [Interaksi dan Pilihan](#ft02) | Direncanakan |
 | FT03 | [File dan Media](#ft03) | Direncanakan |
 | FT04 | [Manajemen Percakapan](#ft04) | Direncanakan |
@@ -48,17 +48,11 @@ Setiap fitur diawali dengan contoh penggunaan. Percakapan dan nama bot hanya ilu
 <details>
 <summary><strong>FT01 · Chat Telegram</strong> — Owner mengirim pesan teks ke Muse dan membaca balasannya langsung di Telegram.</summary>
 
-**Desain disetujui:** Telegram mencerminkan percakapan Muse. BridgeMuse menyinkronkan setiap pesan berdasarkan identitasnya. Muse mengelola pekerjaan internalnya sendiri.
+**Keputusan Owner, 3 Januari 2027:** Relay harian meneruskan teks dua arah tanpa membuka SQLite. Kamu bisa mengobrol dengan Muse memakai bahasa sehari-hari, termasuk saat riset berjalan. **Hasil yang muncul saat bot mati boleh terlewat di Telegram.**
 
-**Status:** Perbaikan kesiapan bot (#2) sudah masuk ke cabang integrasi, belum terpasang di VPS. Aturan dan contoh di bawah adalah target desain baru. Pada versi yang terpasang, tugas lama masih bisa menahan pesan baru meski editor siap. Pesan spontan atau hasil yang datang belakangan bisa terlewat. Stabilitas dan pemulihan pesan belum terbukti.
+**Hasil uji:** Relay meneruskan obrolan biasa dan laporan 12.997 karakter dalam empat bagian. Dalam uji terpisah, bot membangunkan Muse dari idle. Saat riset berjalan, Muse juga menerima pertanyaan baru dan menjawabnya sebelum hasil riset menyusul. [Skrip pembanding](https://github.com/milyarderpro/bridgemuse/tree/60742e7/research/spikes/007-text-relay) berjalan selama 30 menit per sesi.
 
-**Hasil uji dan batas integrasi**
-
-- **Respons bot:** Dalam uji nyata dengan pengendali browser yang terpasang, bot menolak satu pesan saat ada draf dan mempertahankan draf itu. Setelah Owner menghapus draf, satu pesan baru masuk ke Muse dan balasannya sampai ke Telegram tanpa restart. Pesan yang ditolak tidak terkirim.
-- **Koneksi browser:** Dalam uji terpisah dengan pengendali baru, Muse nyata dan Telegram simulasi, koneksi BridgeMuse ke browser diputus. Pesan pertama ditolak karena koneksi lama sudah tidak berlaku. Pesan berikutnya memulihkan koneksi ke editor yang sama tanpa restart. Uji berhenti sebelum mengirim teks ke Muse.
-- **Pemulihan balasan:** Dalam simulasi SQLite, jika bot sempat mencatat pembatalan sebelum menghubungi Telegram, bot mengirim balasan penolakan sekali setelah restart. Jika proses terputus setelah bot mencatat rencana pengiriman dan hasilnya tidak diketahui, bot tidak mengulang balasan. Owner mungkin tidak menerima balasan itu. Pesan aman berikutnya tetap diproses.
-- **Penautan:** Muse menampilkan ID pesan, tetapi belum ada bukti yang mengikat identitas chat utama dengan batas awal riwayatnya. Penautan, pencerminan dan pengiriman lewat desain baru masih ditahan agar riwayat lama tidak ikut tersalin dan pesan tidak salah tujuan.
-- **Akhir pesan:** Dalam uji nyata, teks masih bertambah setelah penanda streaming berubah menjadi `false` dan kedua tombol Stop hilang. Verifikasi ditahan sampai ada bukti baru tentang akhir tiap pesan atau contoh pekerjaan latar yang bisa diulang. Kesiapan editor saat pekerjaan itu berlangsung belum terbukti. Mode pratinjau tidak disetujui.
+**Status:** Perbaikan kesiapan bot [#2](https://github.com/milyarderpro/bridgemuse/issues/2) sudah dipasang di VPS uji. Setelah restart, riwayat lama sempat menahan pesan baru. [#15](https://github.com/milyarderpro/bridgemuse/issues/15) menggantikan tiket desain lama #3–#11. Versi harian belum dipasang.
 
 **Contoh penggunaan**
 
@@ -76,45 +70,23 @@ Dalam chat yang sama, Muse memahami bahwa “ide kedua” merujuk pada bisnis ma
 
 **Cakupan FT01:** Satu Owner, satu bot Telegram privat dan satu profil Muse. General terhubung ke chat utama Muse untuk percakapan teks. Tombol dan pilihan masuk FT02, transfer media FT03, pengelolaan percakapan FT04, akses Agent Hermes melalui MCP FT05 dan multiakun FT07.
 
-**Aturan sinkronisasi yang disepakati**
+**Cara kerja yang disepakati**
 
-- General di Telegram mencerminkan chat utama Muse sejak pertama kali ditautkan. Riwayat sebelumnya tetap di Muse. Setelah restart, BridgeMuse melanjutkan sinkronisasi dan mengejar pesan yang terlewat tanpa mengulang kiriman yang sudah diterima.
-- Owner bisa mengirim teks begitu editor siap, meski pekerjaan sebelumnya masih berjalan.
-- Jika asal pesan terbukti dari desktop Muse, bot menampilkan teks dengan awalan `Owner:`. Jika terbukti dari Telegram, bot tidak memantulkannya. Jika asalnya belum terbukti tetapi identitas pesan baru itu stabil, bot menampilkan teks biasa tanpa penanda Owner satu kali per identitas. Prompt bisa terlihat dua kali di Telegram, tetapi bot tidak mengirimnya lagi ke Muse. Kesamaan teks, waktu atau urutan tidak membuktikan asal pesan.
-- Selama BridgeMuse berjalan dan chat terhubung, BridgeMuse tetap memantau pesan baru dengan penggunaan sumber daya yang rendah saat sepi. Tidak perlu ada pesan pembuka dari Owner atau pekerjaan aktif.
-- Setiap pesan teks baru Muse muncul di Telegram, termasuk pesan spontan, progres, jawaban dan hasil pekerjaan lama. Identitas pesan menentukan apakah pesan itu baru, tanpa menafsirkan isinya. Dua pesan berbeda tetap terpisah meski teksnya sama.
-- Telegram menampilkan “sedang mengetik” hanya saat Muse menunjukkan aktivitas merespons sebelum teks pertama muncul. BridgeMuse tidak menebak aktivitas dari waktu tunggu, isi pesan atau pekerjaan latar.
-- Begitu teks pertama muncul, BridgeMuse berhenti memperbarui indikator dan menampilkan teks. Selama Muse menulis satu pesan secara bertahap (*streaming*), BridgeMuse memperbarui pesan Telegram yang sama secara berkala. Saat streaming selesai, pesan itu final. BridgeMuse tidak memantau perubahan isi pesan final.
-- Jika satu pesan Muse melebihi batas Telegram, bot membaginya tanpa menghilangkan isi, mengubah urutan atau menghentikan streaming. Selama streaming, setiap bagian tampil tanpa label. Setelah pesan final, bot menambahkan nomor bagian dan jumlah bagian di baris terakhir setiap kiriman, misalnya `[1/3]`, `[2/3]`, `[3/3]`. Pesan yang muat dalam satu kiriman tetap tanpa label.
-- BridgeMuse mempertahankan hubungan Reply hanya jika sumbernya menunjukkan hubungan itu secara eksplisit dan pesan tujuan dapat dikenali. Tanpa bukti tersebut, pesan tetap muncul sebagai pesan biasa.
+- Telegram → Muse: kirim teks saat editor siap, meski pekerjaan sebelumnya masih berjalan. Kalau Muse tidur, bot mencoba membangunkannya. Draf yang sudah ada tetap utuh.
+- **Sedang mengetik:** Setelah pesanmu terkirim ke Muse dan Muse mulai merespons, Telegram menampilkan indikator sampai teks pertama muncul atau respons berhenti.
+- Muse → Telegram: teruskan teks baru yang terlihat selama bot aktif, termasuk progres dan hasil yang menyusul. Perbarui jawaban yang bertambah. Kamu nggak perlu menulis penanda atau memakai Reply.
+- **Jawaban panjang:** Kalau perlu tiga kiriman, baris terakhir masing-masing berisi `[1/3]`, `[2/3]`, `[3/3]`. Bot memperbarui label kalau jumlah bagian berubah. Jawaban yang muat dalam satu kiriman tidak diberi label.
+- Kalau Telegram sudah menerima balasan, kamu bisa membacanya saat HP kembali online. Kalau kiriman pasti gagal sebelum sampai ke Telegram, bot mencoba sekali lagi selama masih aktif. Kalau hasilnya belum pasti, bot tidak mengulang kiriman.
+- Saat mulai atau restart, bot melewati riwayat yang sudah terlihat. Bot tidak mengejar hasil yang terlewat, mengantrekan prompt atau mengirim ulang pesan lama. Kamu tetap bisa membaca hasilnya di Muse.
+- Kalau bot memastikan pesan belum terkirim, bot membalas **⚠️ Muse not ready. Silakan coba lagi nanti.** Kalau hasilnya belum pasti, bot memberi tahu tanpa meminta kamu mengirim ulang.
 
-**Pengiriman dari Telegram: kirim sekarang atau beri tahu Owner**
-
-Selama BridgeMuse aktif dan Telegram terhubung, bot tetap merespons Owner meski Muse belum siap. Jika Muse siap, bot langsung meneruskan pesan baru tanpa perlu restart. Jika pesan tidak dapat diteruskan dan dipastikan belum terkirim, apa pun penyebabnya, bot cukup membalas:
-
-> ⚠️ Muse not ready. Silakan coba lagi nanti.
-
-Penyebabnya hanya dicatat di log internal. Jika draf berubah sebelum klik dan terbukti tombol Kirim belum ditekan, bot mempertahankan draf dan memakai balasan standar ini. Bot tidak mengantrekan pesan atau meneruskan otomatis pesan dari masa offline setelah restart.
-
-**Jika bukti pengiriman balasan penolakan hilang** dan bot tidak bisa memastikan apakah balasan itu sampai, bot tetap menyimpan keputusan penolakan setelah restart. Bot tidak mengulang balasan tersebut dan tetap memproses pesan serta pembaruan lain yang aman. Owner mungkin tidak melihat satu balasan itu. Pesan yang ditolak tetap tidak diteruskan ke Muse.
-
-**Jika pengiriman pesan ke Muse sudah dicoba tetapi hasilnya belum pasti**, bot memeriksa bukti pengiriman secara singkat. Percobaan ulang terbatas hanya boleh dilakukan jika terbukti aman tanpa risiko duplikasi. Jika hasil tetap tidak pasti, bot memberi tahu Owner tentang ketidakpastian itu tanpa memakai balasan penolakan, mengirim ulang atau menyarankan kirim ulang. Komunikasi lain yang aman tetap berjalan.
-
-**Pemulihan dan batas sinkronisasi**
-
-- Setelah koneksi Telegram pulih, BridgeMuse otomatis menyinkronkan pesan Muse yang belum sampai jika pengiriman aman. Bot memeriksa bukti pengiriman yang tersimpan untuk mencegah duplikasi. Jika hasil pengiriman tetap tidak pasti, bot menyimpan pesan dan memberi tahu Owner tanpa mengirim ulang secara otomatis.
-- Jika BridgeMuse berhenti saat streaming, setelah restart bot memperbarui pesan Telegram yang sama dengan isi terbaru dari pesan Muse tersebut. Bot tidak mengirim ulang prompt atau memutar ulang streaming dari awal.
-- Muse bisa memuat riwayat sedikit demi sedikit. BridgeMuse mencari pesan yang terlewat berdasarkan identitasnya dengan upaya terbatas, tanpa mengimpor riwayat sebelum penautan. Jika ada celah yang tidak dapat dipulihkan, Owner diberi tahu sekali untuk celah itu. Komunikasi baru yang aman tetap berjalan.
-- FT01 tidak menyinkronkan penghapusan. Pesan yang hilang dari tampilan Muse bisa saja berada di bagian riwayat yang belum dimuat.
-- Mengedit pesan Telegram tidak mengubah pesan di Muse atau mengirim prompt baru. Bot memberi tahu: “Suntingan tidak diteruskan ke Muse. Kirim pesan baru untuk mengoreksi.”
-
-**Pemberitahuan layanan:** Bot hanya memberi tahu Owner jika pesan terdampak, sinkronisasi kehilangan pesan atau Owner perlu bertindak. Gangguan sementara yang pulih tanpa dampak tidak memicu pemberitahuan. Detail teknis cukup dicatat di log internal.
-
-**Kriteria selesai:** Teks panjang, bahasa, baris dan urutan pesan terjaga. Pesan yang ditolak tidak dikirim belakangan. Setelah aplikasi dimulai ulang, chat bisa dilanjutkan tanpa mengulang jawaban lama. Pemberitahuan layanan dibedakan dari pesan Muse.
+**Kriteria selesai:** Jalur aplikasi harian berjalan tanpa batas 30 menit, meneruskan teks tanpa mengulang riwayat, menampilkan indikator mengetik dan memberi label pada setiap bagian jawaban panjang. Bot tetap merespons kalau Muse belum siap sejak startup. Setelah Muse siap, satu pesan baru harus sampai ke Muse dan jawabannya kembali ke Telegram tanpa restart.
 
 **Kebutuhan pendukung:** Bot privat khusus Owner dan profil `01` yang sudah login ke Muse.
 
-**Operasi di VPS saat ini** (instalasi uji sebelum desain ulang)
+**Versi #2 di VPS uji** (sebelum relay harian)
+
+Bot uji sedang berhenti. Versi #2 masih membuka database lama saat dijalankan. [Pemasangan #2](https://github.com/milyarderpro/bridgemuse/issues/2#issuecomment-8308772843) memperbarui database dari v15 ke v17 setelah cadangan v15 diverifikasi. Versi lama tidak bisa membuka v17.
 
 ```sh
 cd /home/admin/Workspace/Projects/bridgemuse
@@ -122,7 +94,7 @@ export PATH="$PWD/.tools/node24/bin:$PATH"
 BRIDGEMUSE_PREFLIGHT=1 npm start
 ```
 
-- Tunggu `UI ready` dan `ready to poll`, lalu gunakan chat privat bot. Perintah ini langsung menerima pesan, bukan sekadar pemeriksaan. Jangan jalankan dua salinan atau `open-profile` bersamaan.
+- Tunggu `Telegram admission ready (startup queue empty)` dan `UI ready` sebelum mengirim pesan ke bot privat. Urutannya bisa berbeda. Bot mulai menerima pesan selama pemeriksaan dan bisa menolak pesan yang masuk sebelum siap. Jangan jalankan dua salinan atau `open-profile` bersamaan.
 - Untuk berhenti, tekan `Ctrl+C` sekali dan tunggu proses selesai. Untuk restart, jalankan perintah yang sama. Biarkan tab Muse terbuka; jangan logout atau mengirim ulang tugas lama.
 - Jika diminta login, lakukan sendiri di profil `01`, bukan lewat Telegram. Bila pemulihan belum selesai, jangan kirim pesan baru. Jika proses sudah berhenti, mulai lagi setelah sesi siap.
 - Kalau pengiriman tidak pasti, cek percakapan asal dan bukti pengiriman sebelum mencoba lagi. Bila masih tertahan, laporkan tahap terakhir tanpa kredensial atau isi percakapan. Jangan hapus database, draf atau lock.
@@ -323,7 +295,7 @@ Saat membuka Telegram lagi, Owner bisa mengunduh laporan itu. Muse tidak perlu m
 
 **Yang perlu dibuktikan saat integrasi, bukan pertanyaan untuk Owner:**
 
-- **FT01:** Pastikan bot tetap merespons saat Muse tidak tersedia dan menerima pesan baru saat Muse pulih tanpa restart. Uji kesiapan editor saat pekerjaan lain berjalan, pesan spontan saat sepi, hasil terlambat tanpa Reply, indikator mengetik, akhir streaming per pesan dan label pesan panjang. Verifikasi identitas pesan dan pemulihan tanpa duplikasi setelah restart di tengah streaming atau saat riwayat dimuat sebagian. Ukur penggunaan sumber daya saat sepi dan uji perubahan status login tanpa memuat ulang halaman.
+- **FT01:** Uji indikator mengetik, label bagian dan pemulihan tanpa restart di jalur aplikasi harian. Bandingkan penerusan teks dengan skrip uji yang sudah berhasil.
 - **FT02–FT04:** Tombol di Telegram (FT02), format media (FT03), serta topik dan judul bot pribadi (FT04) perlu diuji. BridgeMuse tidak menjanjikan semua jenis pembuatan atau penyuntingan video.
 - **FT05:** Pemberitahuan otomatis tidak sama dengan sesi Agent Hermes yang otomatis aktif kembali. Kelanjutan sesi asal, transfer file privat dan dukungan pembatalan perlu diuji. Sesi baru tidak dihitung sebagai kelanjutan sesi lama.
 - **FT06–FT08:** Jumlah tugas serentak, waktu sampai hasil terdeteksi dan langkah manual setelah server dimulai ulang belum diketahui. Pesan “tugas sudah didelegasikan” atau jeda mengetik bukan bukti tugas selesai.

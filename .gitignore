@@ -27,6 +27,8 @@ coverage/
 !/research/spikes/*/README.md
 !/research/spikes/*/*.cjs
 !/research/spikes/003-windows/live-launch-smoke.mjs
+!/research/spikes/007-text-relay/text-relay.mjs
+!/research/spikes/007-text-relay/serialize-browser-access.mjs
 !/research/spikes/*/*.py
 /research/spikes/001-session/sdk/
 !/research/spikes/002-sidechat/csv-LxwXHP/
