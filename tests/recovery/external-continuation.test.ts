@@ -118,7 +118,10 @@ for (const mode of ['safe', 'operator'] as const) test(`explicit continuation ($
   const f = fixture(directory.path, mode);
   for (const path of [f.primaryPath, f.evidencePath]) {
     using database = new DatabaseSync(path);
-    database.exec('DROP TABLE general_late_replies; DROP TABLE general_external_successors; PRAGMA user_version = 12');
+    database.exec(`ALTER TABLE telegram_updates DROP COLUMN notice_state;
+      ALTER TABLE telegram_updates DROP COLUMN notice_attempt;
+      ALTER TABLE telegram_updates DROP COLUMN notice_retry_at_ms;
+      DROP TABLE telegram_edits; DROP TABLE general_late_replies; DROP TABLE general_external_successors; PRAGMA user_version = 12`);
   }
   const signal = new AbortController().signal;
   using store = openBridgeStore(f.primaryPath, access, { readOnly: true });

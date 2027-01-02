@@ -48,7 +48,7 @@ test('upgrade preserves existing route and outstanding prompt claim', context =>
   database.exec(`DROP TABLE general_late_replies; DROP TABLE general_external_successors; DROP TABLE general_hold_notices; DROP TABLE general_operator_probes; DROP TABLE general_slot_releases;
     ALTER TABLE deliveries DROP COLUMN telegram_text_part;
     ALTER TABLE messages DROP COLUMN conversation_only;
-    DROP TABLE telegram_updates; PRAGMA user_version = 6`);
+    DROP TABLE telegram_edits; DROP TABLE telegram_updates; PRAGMA user_version = 6`);
   database.close();
   using migrated = openBridgeStore(path, trustedAccess());
   assert.deepEqual(migrated.findTelegramRoute(principal), route);
@@ -59,6 +59,31 @@ test('upgrade preserves existing route and outstanding prompt claim', context =>
   assert.equal(migrated.admitGeneral(principal, {
     conversationId: 'general', updateId: 1, messageId: 2, text: 'sample',
   }).decision, 'busy');
+});
+
+test('an old durable rejection cannot acquire a notice claim without prior delivery evidence', context => {
+  const path = databaseFile(context);
+  const principal = owner('bot-a', { kind: 'main' });
+  const input = { conversationId: 'general', updateId: 3, messageId: 7, text: 'Synthetic rejected text' };
+  {
+    using store = openBridgeStore(path, trustedAccess());
+    store.saveRoute(principal, { conversationId: input.conversationId, profileId: 'profile-a', title: 'General' });
+    assert.equal(store.admitGeneral(principal, input, true).decision, 'held');
+  }
+  {
+    using database = new DatabaseSync(path);
+    database.exec(`ALTER TABLE telegram_updates DROP COLUMN notice_state;
+      ALTER TABLE telegram_updates DROP COLUMN notice_attempt;
+      ALTER TABLE telegram_updates DROP COLUMN notice_retry_at_ms;
+      PRAGMA user_version = 16`);
+  }
+  using migrated = openBridgeStore(path, trustedAccess());
+  const replay = migrated.admitGeneral(principal, input);
+  assert.equal(replay.decision, 'duplicate');
+  assert.ok(replay.notice);
+  assert.equal(migrated.readGeneralRejectionNotice(principal, replay.notice).state, 'in-flight');
+  assert.equal(migrated.claimGeneralRejectionNotice(principal, replay.notice, 0, Date.now()), false);
+  assert.deepEqual(migrated.listTasks(principal, input.conversationId), []);
 });
 
 for (const operator of [false, true]) test(`reconcile only the original observed prompt (${operator ? 'probe' : 'owner'})`, () => {

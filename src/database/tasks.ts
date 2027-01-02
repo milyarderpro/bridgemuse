@@ -24,6 +24,11 @@ type Destination = { kind: 'agent'; agentId: string } & AgentOrigin
 
 export type TaskStatus = 'queued' | 'running' | 'waiting-input' | 'completed' | 'failed' | 'cancelled';
 
+export interface GeneralRejectionNotice {
+  conversationId: string;
+  updateId: number;
+}
+
 // Correlated with the task row; an ID prefix alone cannot grant General execution rights.
 const GENERAL_TEXT_ORIGIN = `(EXISTS (SELECT 1 FROM telegram_updates WHERE task_id = tasks.task_id
   AND conversation_id = tasks.conversation_id) OR EXISTS (SELECT 1 FROM general_operator_probes WHERE task_id = tasks.task_id))`;
@@ -56,6 +61,7 @@ export const GENERAL_PROMPT_SLOT_RELEASED = `(${GENERAL_CHAT_RELEASED}) OR (${GE
 const CANCELLED_WITHOUT_PROMPT_EFFECT = `status = 'cancelled' AND NOT EXISTS (
   SELECT 1 FROM action_claims WHERE task_id = tasks.task_id AND NOT (kind = 'prompt' AND status = 'failed'
     AND (evidence IS 'muse-logout-before-send' OR evidence IS 'held-transcript-changed-before-send'
+      OR evidence IS 'muse-draft-mismatch' OR evidence IS 'muse-send-disabled' OR evidence IS 'muse-send-missing' OR evidence IS 'muse-control-lost-before-send'
       OR evidence IS 'muse-rejected-before-insert' OR evidence IS 'idle-rollover-before-insert')))
   AND NOT EXISTS (SELECT 1 FROM message_versions WHERE task_id = tasks.task_id)
   AND NOT EXISTS (SELECT 1 FROM deliveries WHERE task_id = tasks.task_id)
@@ -243,18 +249,26 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
   /** A null task is a durable rejection, never a queue entry. Only the inserter can start work. */
   function admitGeneral(principal: TelegramPrincipal, input: {
     conversationId: string; updateId: number; messageId: number; text: string;
-  }, holdForLogin = false): { decision: 'busy' | 'held' | 'duplicate' } | { decision: 'accepted'; task: Task } {
+  }, holdForLogin = false): { decision: 'busy' | 'held' | 'duplicate'; notice?: GeneralRejectionNotice } | { decision: 'accepted'; task: Task } {
     const { conversationId, updateId, messageId } = input;
     requireInteger(updateId, 1);
     requireInteger(messageId, 1);
     if (principal.kind !== 'telegram' || routes.getRoute(principal, conversationId).navigation.kind !== 'main') denied();
     return transaction(database, () => {
-      const previous = database.prepare(`SELECT 1 FROM telegram_updates WHERE (bot_id = ? AND update_id = ?)
+      const previous = database.prepare(`SELECT CASE WHEN task_id IS NULL AND conversation_id = ? AND bot_id = ?
+          THEN update_id END AS notice_update_id FROM telegram_updates WHERE (bot_id = ? AND update_id = ?)
         OR (conversation_id = ? AND message_id = ?)
-        UNION ALL SELECT 1 FROM general_external_successors JOIN tasks USING (task_id)
+        UNION ALL SELECT NULL FROM telegram_edits WHERE bot_id = ? AND update_id = ?
+        UNION ALL SELECT NULL FROM general_external_successors JOIN tasks USING (task_id)
         WHERE conversation_id = ? AND (source_update_id = ? OR source_message_id = ?)`)
-        .get(principal.botId, updateId, conversationId, messageId, conversationId, updateId, messageId);
-      if (previous) return { decision: 'duplicate' };
+        .all(conversationId, principal.botId, principal.botId, updateId, conversationId, messageId,
+          principal.botId, updateId, conversationId, updateId, messageId);
+      if (previous.length) {
+        const rejected = previous.filter(row => row.notice_update_id !== null);
+        if (rejected.length > 1) conflict();
+        const [row] = rejected;
+        return row ? { decision: 'duplicate', notice: { conversationId, updateId: integer(row, 'notice_update_id') } } : { decision: 'duplicate' };
+      }
       const active = occupiedGeneralSlot(conversationId, 'all');
       const taskId = `telegram:${principal.botId}:${updateId}`;
       const request: TaskInput = { taskId, conversationId, requestId: `message:${messageId}`,
@@ -262,11 +276,21 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
       validateTask(principal, request);
       const task = active || holdForLogin ? undefined : insertTask(principal, request);
       if (task && task.taskId !== taskId) conflict();
-      database.prepare(`INSERT INTO telegram_updates (bot_id, update_id, conversation_id, message_id, task_id)
-        VALUES (?, ?, ?, ?, ?)`).run(principal.botId, updateId, conversationId, messageId, task?.taskId ?? null);
-      if (!task) return { decision: holdForLogin || active?.problem_code || active?.uncertain ? 'held' : 'busy' };
+      database.prepare(`INSERT INTO telegram_updates (bot_id, update_id, conversation_id, message_id, task_id, notice_state)
+        VALUES (?, ?, ?, ?, ?, ?)`).run(principal.botId, updateId, conversationId, messageId, task?.taskId ?? null, task ? null : 'pending');
+      if (!task) return { decision: holdForLogin || active?.problem_code || active?.uncertain ? 'held' : 'busy',
+        notice: { conversationId, updateId } };
       return { decision: 'accepted', task };
     });
+  }
+
+  /** Claim the correction hint, without persisting chat text or admitting a prompt. */
+  function claimTelegramEdit(principal: TelegramPrincipal, conversationId: string, updateId: number): boolean {
+    requireInteger(updateId, 1);
+    if (principal.kind !== 'telegram' || routes.getRoute(principal, conversationId).navigation.kind !== 'main') denied();
+    return database.prepare(`INSERT INTO telegram_edits (bot_id, update_id)
+      SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM telegram_updates WHERE bot_id = ? AND update_id = ?)
+      ON CONFLICT DO NOTHING`).run(principal.botId, updateId, principal.botId, updateId).changes === 1;
   }
 
   /** Record a terminal outcome only after it is supported by the Muse observation. */
@@ -313,7 +337,7 @@ export function taskRecords(database: DatabaseSync, routes: ReturnType<typeof co
     return getTask(principal, taskId);
   }
 
-  return { admitGeneral, admitGeneralOperatorProbe, enqueueTask, getTask, listTasks, listQueue, listActiveGeneralTasks, isCancelledUnsentPrompt,
+  return { admitGeneral, claimTelegramEdit, admitGeneralOperatorProbe, enqueueTask, getTask, listTasks, listQueue, listActiveGeneralTasks, isCancelledUnsentPrompt,
     isGeneralTextTask, isGeneralSlotReleased, isHeldDeliverySlotReleased, isProvenanceSlotReleased, latestGeneralTurn, finishTask, recordTaskCheckpoint,
     writeTaskCheckpoint, writeTaskOutcome };
 }

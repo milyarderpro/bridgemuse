@@ -15,6 +15,8 @@ export class LocalBrowserControl<Page> implements BrowserProcessControl<Page> {
   private readonly options: LocalBrowserOptions<Page>;
   private readonly profiles: ReadonlySet<string>;
   private generation?: OwnedBrowserGeneration<Page>;
+  private reconnecting?: Promise<OwnedBrowserGeneration<Page>>;
+  private hasHeldReconnect = false;
   private launchUnresolved = false;
 
   constructor(options: LocalBrowserOptions<Page>) {
@@ -29,6 +31,7 @@ export class LocalBrowserControl<Page> implements BrowserProcessControl<Page> {
   async start(): Promise<void> {
     if (this.generation) throw new Error('Local browser was already started');
     if (await this.reconnectIfOccupied()) return;
+    if (this.hasHeldReconnect) throw new Error('Prior occupied workspace cannot be replaced');
     await this.launch();
   }
 
@@ -42,14 +45,26 @@ export class LocalBrowserControl<Page> implements BrowserProcessControl<Page> {
       this.options.reportStage?.('startup-directory-unverified');
       throw new Error('Local browser directory status is unverified');
     }
-    this.launchUnresolved = true;
-    const { browser, page, workspace } = await this.options.platform.reconnect();
+    this.hasHeldReconnect = true;
+    await this.reattach(this.options.platform.reconnect);
+    return true;
+  }
+
+  /** Attaching verifies an existing process without launching it, so an unavailable connection can be tried again. */
+  private reattach(reconnect: NonNullable<LocalBrowserOptions<Page>['platform']['reconnect']>) {
+    return this.reconnecting ??= this.restoreGeneration(reconnect).finally(() => { this.reconnecting = undefined; });
+  }
+
+  private async restoreGeneration(reconnect: NonNullable<LocalBrowserOptions<Page>['platform']['reconnect']>) {
+    const previous = this.generation;
+    const { browser, page, workspace } = await reconnect();
     try {
+      if (previous && !previous.matchesWorkspace(workspace)) throw new Error('Reconnect workspace identity changed');
       const generation = new OwnedBrowserGeneration(browser, this.profiles, this.options.prepareMuse, this.options.reportStage);
       await generation.restoreWorkspace(page, workspace);
+      await previous?.disconnect();
       this.generation = generation;
-      this.launchUnresolved = false;
-      return true;
+      return generation;
     } catch (error) {
       await browser.disconnect?.();
       throw error;
@@ -60,7 +75,7 @@ export class LocalBrowserControl<Page> implements BrowserProcessControl<Page> {
     if (!isLocalDesktop(location) || !this.profiles.has(profileId) || this.launchUnresolved) {
       return { status: 'unknown' };
     }
-    const generation = this.generation;
+    let generation = this.generation;
     if (!generation) {
       const status = this.options.platform.directoryStatus();
       return { status: status === 'free' ? 'unknown' : status };
@@ -71,7 +86,15 @@ export class LocalBrowserControl<Page> implements BrowserProcessControl<Page> {
       return { status: 'owned-dead', processId: generation.id, directory: directory === 'foreign' ? 'locked' : directory };
     }
     if (status !== 'owned') return { status: 'unknown' };
-    if (!generation.isConnected()) return { status: 'owned-disconnected' };
+    if (!generation.isConnected()) {
+      const reconnect = this.options.platform.reconnect;
+      if (!reconnect || this.options.platform.directoryStatus() !== 'locked') return { status: 'owned-disconnected' };
+      try {
+        generation = await this.reattach(reconnect);
+      } catch {
+        return { status: 'owned-disconnected' };
+      }
+    }
     const observed = await generation.observe(profileId);
     if (this.generation !== generation || this.launchUnresolved || !generation.isConnected()) {
       return { status: 'unknown' };
@@ -113,6 +136,8 @@ export class LocalBrowserControl<Page> implements BrowserProcessControl<Page> {
 
   /** Release automation control without closing the window or process. */
   async disconnect(): Promise<void> {
+    // A caller releasing control must also release a connection that published while it was stopping.
+    await this.reconnecting?.catch(() => undefined);
     await this.generation?.disconnect();
   }
 

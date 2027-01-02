@@ -105,6 +105,11 @@ export class OwnedBrowserGeneration<Page> {
     if (!this.isConnected()) throw new Error('Owned browser control is unavailable');
   }
 
+  matchesWorkspace({ profileId, targetId, windowId, xWindow }: WorkspaceIdentity): boolean {
+    const record = this.pages.get(profileId);
+    return record !== undefined && record.page.targetId === targetId && record.windowId === windowId && record.xWindow === xWindow;
+  }
+
   async restoreWorkspace(page: ProfilePage<Page>, { profileId, targetId, windowId, xWindow }: WorkspaceIdentity): Promise<void> {
     this.restored = true;
     this.reportStage?.('startup-reconnect-target');

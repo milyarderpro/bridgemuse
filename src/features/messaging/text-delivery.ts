@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { TelegramTextPart } from '../../database/deliveries.ts';
 import type { Task } from '../../database/tasks.ts';
-import { TelegramDeliveryFailure, TelegramRateLimited, type TextPartChange } from '../../telegram/delivery.ts';
+import { isTelegramSendRejection, telegramDeliveryRetryDelayMs, TelegramDeliveryFailure, TelegramRateLimited, type TextPartChange } from '../../telegram/delivery.ts';
 import type { PromptContext } from './prompt.ts';
 
 export type DeliverText = (destination: Task['destination'], text: string, change?: TextPartChange, replyToMessageId?: number) => Promise<string>;
@@ -11,7 +11,6 @@ type Delivery = ReturnType<PromptContext['store']['getDelivery']>;
 const TEXT_PART_LIMIT = 4096;
 const DELETED = 'deleted';
 const MAX_DELIVERY_ATTEMPTS = 2;
-const CONNECTION_RETRY_DELAY_MS = 250;
 export class DeliveryCoolingDown extends Error {
   constructor() { super('Delivery retry pending'); }
 }
@@ -154,16 +153,12 @@ export async function deliverPart(context: PromptContext, delivery: Delivery, op
   } catch (error) {
     const failure = error instanceof TelegramDeliveryFailure ? error : new TelegramDeliveryFailure('unexpected');
     const { code, apiCode } = failure;
-    let retry: { reason: string; delayMs: bigint } | undefined;
-    if (error instanceof TelegramRateLimited) {
-      retry = { reason: 'rate-limited', delayMs: BigInt(error.retryAfterSeconds) * 1_000n };
-    } else if (code === 'transport-before-send') {
-      retry = { reason: code, delayMs: BigInt(CONNECTION_RETRY_DELAY_MS) };
-    }
-    if (retry) {
-      const retryAt = BigInt(Date.now()) + retry.delayMs;
-      store.recordOutcome(principal, action.actionId, claimToken, 'failed', `telegram-${retry.reason}.${retryAt}`);
-      context.report?.(`messaging: Telegram delivery ${retry.reason}`);
+    const retryDelayMs = telegramDeliveryRetryDelayMs(error);
+    if (retryDelayMs !== undefined) {
+      const reason = error instanceof TelegramRateLimited ? 'rate-limited' : code;
+      const retryAt = BigInt(Date.now()) + retryDelayMs;
+      store.recordOutcome(principal, action.actionId, claimToken, 'failed', `telegram-${reason}.${retryAt}`);
+      context.report?.(`messaging: Telegram delivery ${reason}`);
       if (action.attempt < MAX_DELIVERY_ATTEMPTS) throw new DeliveryCoolingDown();
       throw new Error('Delivery rejected');
     }
@@ -171,8 +166,7 @@ export async function deliverPart(context: PromptContext, delivery: Delivery, op
     // Only an explicit rejection of a new message rules out delivery here. An edit can
     // be rejected even when the destination already contains the desired text.
     const rejected = code === 'destination-mismatch' || code === 'mapping-invalid' ||
-      (operation.kind === 'send' && code === 'api-rejected' &&
-        (apiCode === 400 || apiCode === 401 || apiCode === 403 || apiCode === 404 || apiCode === 429));
+      (operation.kind === 'send' && isTelegramSendRejection(error));
     store.recordOutcome(principal, action.actionId, claimToken, rejected ? 'failed' : 'uncertain', `telegram-${diagnostic}`);
     context.report?.(`messaging: Telegram delivery ${diagnostic}`);
     throw new Error(rejected ? 'Delivery rejected' : 'Delivery unconfirmed');

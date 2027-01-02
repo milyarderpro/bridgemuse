@@ -571,10 +571,9 @@ export function createLinuxBrowserControl(options: Pick<LocalBrowserOptions<Page
       reconnect: allowRestart ? async () => {
         options.reportStage?.('startup-reconnect-provenance');
         const provenance = readBrowserProvenance();
-        if (linuxLaunchClaimed || process.platform !== 'linux' || !provenance || provenance.profileId !== options.profileIds[0]) {
+        if (process.platform !== 'linux' || !provenance || provenance.profileId !== options.profileIds[0]) {
           throw new Error('No matching managed browser launch provenance');
         }
-        linuxLaunchClaimed = true;
         let connection: LinuxBrowserConnection | undefined;
         try {
           connection = await reconnectLinuxBrowserProcess(provenance, options.reportStage);

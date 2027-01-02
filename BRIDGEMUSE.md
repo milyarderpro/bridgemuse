@@ -50,11 +50,13 @@ Setiap fitur diawali dengan contoh penggunaan. Percakapan dan nama bot hanya ilu
 
 **Desain disetujui:** Telegram mencerminkan percakapan Muse. BridgeMuse menyinkronkan setiap pesan berdasarkan identitasnya. Muse mengelola pekerjaan internalnya sendiri.
 
-**Status:** Perubahan dari cabang tiket belum digabung. Aturan dan contoh di bawah adalah target desain baru. Pada versi yang terpasang, tugas lama masih bisa menahan pesan baru meski editor siap. Pesan spontan atau hasil yang datang belakangan bisa terlewat. Stabilitas dan pemulihan belum terbukti.
+**Status:** Perbaikan kesiapan bot (#2) sudah masuk ke cabang integrasi, belum terpasang di VPS. Aturan dan contoh di bawah adalah target desain baru. Pada versi yang terpasang, tugas lama masih bisa menahan pesan baru meski editor siap. Pesan spontan atau hasil yang datang belakangan bisa terlewat. Stabilitas dan pemulihan pesan belum terbukti.
 
-**Batas yang menahan integrasi**
+**Hasil uji dan batas integrasi**
 
-- **Respons bot:** Dalam uji nyata kandidat #2 dengan pengendali browser yang terpasang, bot menolak satu pesan saat ada draf dan mempertahankan draf itu. Setelah Owner menghapus draf, satu pesan baru masuk ke Muse dan balasannya sampai ke Telegram tanpa restart. Pesan yang ditolak tidak terkirim. Dalam simulasi, bot hanya mencatat balasan sebagai terkirim setelah menerima bukti dari Telegram. Jika proses terputus setelah bot mencatat rencana pengiriman dan hasilnya tidak diketahui, Owner mungkin tidak menerima balasan itu. Kandidat belum digabung. Pemulihan koneksi dengan pengendali browser kandidat masih perlu diuji terpisah.
+- **Respons bot:** Dalam uji nyata dengan pengendali browser yang terpasang, bot menolak satu pesan saat ada draf dan mempertahankan draf itu. Setelah Owner menghapus draf, satu pesan baru masuk ke Muse dan balasannya sampai ke Telegram tanpa restart. Pesan yang ditolak tidak terkirim.
+- **Koneksi browser:** Dalam uji terpisah dengan pengendali baru, Muse nyata dan Telegram simulasi, koneksi BridgeMuse ke browser diputus. Pesan pertama ditolak karena koneksi lama sudah tidak berlaku. Pesan berikutnya memulihkan koneksi ke editor yang sama tanpa restart. Uji berhenti sebelum mengirim teks ke Muse.
+- **Pemulihan balasan:** Dalam simulasi SQLite, jika bot sempat mencatat pembatalan sebelum menghubungi Telegram, bot mengirim balasan penolakan sekali setelah restart. Jika proses terputus setelah bot mencatat rencana pengiriman dan hasilnya tidak diketahui, bot tidak mengulang balasan. Owner mungkin tidak menerima balasan itu. Pesan aman berikutnya tetap diproses.
 - **Penautan:** Muse menampilkan ID pesan, tetapi belum ada bukti yang mengikat identitas chat utama dengan batas awal riwayatnya. Penautan, pencerminan dan pengiriman lewat desain baru masih ditahan agar riwayat lama tidak ikut tersalin dan pesan tidak salah tujuan.
 - **Akhir pesan:** Dalam uji nyata, teks masih bertambah setelah penanda streaming berubah menjadi `false` dan kedua tombol Stop hilang. Verifikasi ditahan sampai ada bukti baru tentang akhir tiap pesan atau contoh pekerjaan latar yang bisa diulang. Kesiapan editor saat pekerjaan itu berlangsung belum terbukti. Mode pratinjau tidak disetujui.
 

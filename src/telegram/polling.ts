@@ -5,6 +5,11 @@ import { retryAfterSeconds, waitForTelegramRetry } from './request-failure.ts';
 
 const MAX_POLL_RETRIES = 2;
 const MAX_POLL_RETRY_DELAY_MS = 30_000;
+const STARTUP_BATCH_SIZE = 10;
+const MAX_STARTUP_BATCHES = 4;
+
+class StartupBacklogRemaining extends Error {}
+class InvalidUpdateBatch extends Error {}
 
 export interface TelegramApi extends Pick<Api, 'getUpdates'> {
   getMe(signal: AbortSignal): Promise<{ id: number; is_bot: boolean }>;
@@ -18,6 +23,8 @@ export interface TelegramApi extends Pick<Api, 'getUpdates'> {
 }
 
 export function classifyPollingFailure(error: unknown) {
+  if (error instanceof StartupBacklogRemaining) return 'startup-backlog-remaining';
+  if (error instanceof InvalidUpdateBatch) return 'invalid-update-batch';
   if (error instanceof HttpError) return 'transport';
   if (!(error instanceof GrammyError)) return 'unexpected';
   if (error.error_code === 429) return 'rate-limited';
@@ -26,15 +33,34 @@ export function classifyPollingFailure(error: unknown) {
   return 'api-rejected';
 }
 
-/** Advance the offset only after the receiver has persisted its decision. */
+function nextBatchOffset(updates: unknown, offset: number): number {
+  if (!Array.isArray(updates)) throw new InvalidUpdateBatch();
+  let nextOffset = offset;
+  for (const update of updates) {
+    if (!update || typeof update !== 'object' || Array.isArray(update) || !('update_id' in update)) {
+      throw new InvalidUpdateBatch();
+    }
+    const id: unknown = update.update_id;
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(id + 1)) {
+      throw new InvalidUpdateBatch();
+    }
+    nextOffset = Math.max(nextOffset, id + 1);
+  }
+  return nextOffset;
+}
+
+/** Validate the entire batch first, and acknowledge it only after every decision is durable. */
 export async function pollTelegram(api: TelegramApi, signal: AbortSignal,
-  receive: (update: Update) => Promise<void>): Promise<void> {
+  receive: (update: Update, isStartupBacklog: boolean) => Promise<void>, onAdmissionReady?: () => void): Promise<void> {
   let offset = 0;
   let failures = 0;
+  let isCatchingUp = true;
+  let startupBatches = 0;
   while (!signal.aborted) {
     let updates: Update[];
     try {
-      updates = await api.getUpdates({ offset, timeout: 25, allowed_updates: ['message'] }, signal);
+      updates = await api.getUpdates({ offset, timeout: isCatchingUp ? 0 : 25,
+        ...(isCatchingUp && { limit: STARTUP_BATCH_SIZE }), allowed_updates: ['message', 'edited_message'] }, signal);
     } catch (error) {
       if (signal.aborted) return;
       if (failures >= MAX_POLL_RETRIES) throw error;
@@ -50,10 +76,20 @@ export async function pollTelegram(api: TelegramApi, signal: AbortSignal,
       continue;
     }
     failures = 0;
+    if (signal.aborted) return;
+    const nextOffset = nextBatchOffset(updates, offset);
+    if (isCatchingUp && updates.length === 0) {
+      // Only a successful empty response at the current offset establishes the admission boundary.
+      isCatchingUp = false;
+      onAdmissionReady?.();
+    } else if (isCatchingUp) {
+      if (startupBatches >= MAX_STARTUP_BATCHES) throw new StartupBacklogRemaining();
+      startupBatches++;
+    }
     for (const update of updates) {
       if (signal.aborted) return;
-      await receive(update);
-      offset = update.update_id + 1;
+      await receive(update, isCatchingUp);
     }
+    offset = nextOffset;
   }
 }
