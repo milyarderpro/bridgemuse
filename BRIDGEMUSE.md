@@ -54,7 +54,7 @@ Setiap fitur diawali dengan contoh penggunaan. Percakapan dan nama bot hanya ilu
 
 **Batas yang menahan integrasi**
 
-- **Respons bot:** Kandidat #2 belum digabung. Dalam simulasi dengan SQLite, penghentian sebelum bot mengirim balasan penolakan menyisakan balasan untuk dikirim sekali setelah restart. Jika bukti pengiriman hilang, bot tidak mengulang balasan dan tetap memproses pesan aman berikutnya. Draf yang berubah sebelum klik tetap utuh dan mendapat balasan standar. Review independen masih diperlukan. Respons bot nyata saat Muse belum siap belum terbukti.
+- **Respons bot:** Kandidat #2 belum digabung. Dalam simulasi dengan SQLite, jika bot sempat mencatat bahwa pengiriman balasan penolakan dibatalkan sebelum menghubungi Telegram, bot mengirim balasan itu sekali setelah restart. Jika proses terputus setelah bot mencatat rencana pengiriman tetapi sebelum hasilnya diketahui, atau jika bukti pengiriman hilang, bot tidak mengulang balasan. Owner mungkin tidak menerima balasan itu. Pesan aman berikutnya tetap diproses. Draf yang berubah sebelum klik tetap utuh dan mendapat balasan standar. Respons bot nyata saat Muse belum siap belum terbukti.
 - **Penautan:** Muse menampilkan ID pesan, tetapi belum ada bukti yang mengikat identitas chat utama dengan batas awal riwayatnya. Penautan, pencerminan dan pengiriman lewat desain baru masih ditahan agar riwayat lama tidak ikut tersalin dan pesan tidak salah tujuan.
 - **Akhir pesan:** Dalam uji nyata, teks masih bertambah setelah penanda streaming berubah menjadi `false` dan kedua tombol Stop hilang. Verifikasi ditahan sampai ada bukti baru tentang akhir tiap pesan atau contoh pekerjaan latar yang bisa diulang. Kesiapan editor saat pekerjaan itu berlangsung belum terbukti. Mode pratinjau tidak disetujui.
 
