@@ -59,7 +59,11 @@ export async function runApp(signal: AbortSignal, {
       if (checkOnly) report('BridgeMuse preflight: cancelled.');
       return checkOnly ? 1 : 0;
     }
-    const notify = generalNotifier(api, config.ownerTelegramUserId);
+    const sendNotice = generalNotifier(api, config.ownerTelegramUserId);
+    async function notify(text: string) {
+      if (signal.aborted) return;
+      await sendNotice(text);
+    }
     stage = 'controller';
     using controller = acquireController?.();
     let preflighting = Boolean(preflight);

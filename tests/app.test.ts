@@ -1706,6 +1706,35 @@ test('one grammY poller verifies identity and stops on shutdown', async () => {
   assert.deepEqual(calls, ['getMe', 'getUpdates']);
 });
 
+test('external shutdown suppresses a late manual login notice during polling', async () => {
+  const stop = new AbortController();
+  const notices: string[] = [];
+  const loginRequired = Promise.withResolvers<() => Promise<void>>();
+  const result = await runApp(stop.signal, {
+    readConfig: () => parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile'),
+    openStore: (_, access) => openBridgeStore(':memory:', access),
+    workspace(_, alertOwner) {
+      loginRequired.resolve(alertOwner);
+      return { async prepare() { return assert.fail('Unexpected browser'); }, async disconnect() {} };
+    },
+    transport: () => ({
+      async getMe() { return { id: 123, is_bot: true }; },
+      async getUpdates() {
+        const alertOwner = await loginRequired.promise;
+        stop.abort();
+        await alertOwner();
+        return [];
+      },
+      async sendMessage(_chatId, text) {
+        notices.push(text);
+        return { message_id: 1, chat: { id: 456, type: 'private' } };
+      },
+    }),
+  });
+  assert.equal(result, 0);
+  assert.deepEqual(notices, []);
+});
+
 for (const stage of ['polling', 'receive'] as const) test(`runtime diagnostics identify ${stage} without private data`, async () => {
   const config = parseTelegramConfig(JSON.stringify(synthetic), 'sample-profile');
   using store = openBridgeStore(':memory:', config.access);
