@@ -2703,7 +2703,7 @@ test('a split-turn answer needs a confirmed anchor, unchanged document and obser
 });
 
 for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled late row', 'changed target', 'lost receipt', 'foreign lane',
-  'pre-insert target proof lost', 'insert response lost', 'send disabled', 'send missing', 'send missing interrupted before notice',
+  'pre-insert target proof lost', 'insert response lost', 'send disabled', 'draft mismatch', 'send missing', 'send missing interrupted before notice',
   'control lost before send evaluation', 'send evaluation response lost without click', 'click response lost',
   'bounded history', 'bounded history with internal gap'] as const) {
   test(`managed app observes split-turn text in the original General (${mode})`, { timeout: 5000 }, async () => {
@@ -2836,6 +2836,7 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
         receipt = inspect(operation);
         if (mode === 'insert response lost') throw new Error('Synthetic insert response lost after the setter');
         if (mode === 'send disabled') send.enabled = false;
+        if (mode === 'draft mismatch') editor.draft = 'Owner replacement draft';
         if (mode === 'send missing' || mode === 'send missing interrupted before notice') send.visible = false;
         if (mode === 'control lost before send evaluation') targetId = 'replacement-target';
         return { async evaluate(readReceipt) { return readReceipt(receipt); }, async dispose() {} };
@@ -2908,17 +2909,17 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
     assert.equal(foreignBodyReads, 0);
     assert.equal(oldBodyReads, 0);
     if (mode === 'pre-insert target proof lost' || mode === 'insert response lost' || mode === 'send disabled' ||
-        mode === 'send missing' || interruptedNotice || mode === 'control lost before send evaluation' ||
+        mode === 'draft mismatch' || mode === 'send missing' || interruptedNotice || mode === 'control lost before send evaluation' ||
         mode === 'send evaluation response lost without click' || mode === 'click response lost') {
       const isPreInsert = mode === 'pre-insert target proof lost';
       const missingSend = mode === 'send missing' || interruptedNotice;
-      const preClickProof = mode === 'send disabled' || missingSend || mode === 'control lost before send evaluation';
+      const preClickProof = mode === 'send disabled' || mode === 'draft mismatch' || missingSend || mode === 'control lost before send evaluation';
       const isProvenUnsent = isPreInsert || preClickProof;
       assert.deepEqual(messages, [isProvenUnsent ? unsent : held]);
       assert.deepEqual(effects, { writes: Number(!isPreInsert), inputs: Number(!isPreInsert), clicks: Number(mode === 'click response lost') });
-      if (preClickProof) assert.equal(editor.value, instruction);
+      if (preClickProof) assert.equal(editor.value, mode === 'draft mismatch' ? 'Owner replacement draft' : instruction);
       if (mode === 'control lost before send evaluation') assert.equal(sendEvaluations, 0);
-      if (missingSend || mode === 'send evaluation response lost without click') assert.equal(sendEvaluations, 1);
+      if (missingSend || mode === 'draft mismatch' || mode === 'send evaluation response lost without click') assert.equal(sendEvaluations, 1);
       using store = openBridgeStore(database, config.access);
       const route = store.findTelegramRoute(principal);
       assert.ok(route);
@@ -2927,8 +2928,10 @@ for (const mode of ['already present', 'held on restart', 'delayed', 'relabeled 
       const [action] = store.listTaskActions(principal, task.taskId);
       assert.equal(action.status, isProvenUnsent ? 'failed' : 'uncertain');
       if (preClickProof) {
-        assert.equal(action.evidence, mode === 'send disabled' ? 'muse-send-disabled' :
-          missingSend ? 'muse-send-missing' : 'muse-control-lost-before-send');
+        const evidence = { 'send disabled': 'muse-send-disabled', 'draft mismatch': 'muse-draft-mismatch',
+          'send missing': 'muse-send-missing', 'send missing interrupted before notice': 'muse-send-missing',
+          'control lost before send evaluation': 'muse-control-lost-before-send' };
+        assert.equal(action.evidence, evidence[mode]);
         assert.equal(store.latestGeneralTurn(principal, route.conversationId), undefined);
         assert.equal(store.readGeneralRejectionNotice(principal, { conversationId: route.conversationId, updateId: 1 }).state, 'confirmed');
       }

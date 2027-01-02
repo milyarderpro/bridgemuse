@@ -61,7 +61,7 @@ export const GENERAL_PROMPT_SLOT_RELEASED = `(${GENERAL_CHAT_RELEASED}) OR (${GE
 const CANCELLED_WITHOUT_PROMPT_EFFECT = `status = 'cancelled' AND NOT EXISTS (
   SELECT 1 FROM action_claims WHERE task_id = tasks.task_id AND NOT (kind = 'prompt' AND status = 'failed'
     AND (evidence IS 'muse-logout-before-send' OR evidence IS 'held-transcript-changed-before-send'
-      OR evidence IS 'muse-send-disabled' OR evidence IS 'muse-send-missing' OR evidence IS 'muse-control-lost-before-send'
+      OR evidence IS 'muse-draft-mismatch' OR evidence IS 'muse-send-disabled' OR evidence IS 'muse-send-missing' OR evidence IS 'muse-control-lost-before-send'
       OR evidence IS 'muse-rejected-before-insert' OR evidence IS 'idle-rollover-before-insert')))
   AND NOT EXISTS (SELECT 1 FROM message_versions WHERE task_id = tasks.task_id)
   AND NOT EXISTS (SELECT 1 FROM deliveries WHERE task_id = tasks.task_id)

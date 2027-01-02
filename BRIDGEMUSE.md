@@ -124,7 +124,7 @@ BRIDGEMUSE_PREFLIGHT=1 npm start
 - Untuk berhenti, tekan `Ctrl+C` sekali dan tunggu proses selesai. Untuk restart, jalankan perintah yang sama. Biarkan tab Muse terbuka; jangan logout atau mengirim ulang tugas lama.
 - Jika diminta login, lakukan sendiri di profil `01`, bukan lewat Telegram. Bila pemulihan belum selesai, jangan kirim pesan baru. Jika proses sudah berhenti, mulai lagi setelah sesi siap.
 - Kalau pengiriman tidak pasti, cek percakapan asal dan bukti pengiriman sebelum mencoba lagi. Bila masih tertahan, laporkan tahap terakhir tanpa kredensial atau isi percakapan. Jangan hapus database, draf atau lock.
-- Jika log menampilkan `rejection notice unconfirmed`, pemberitahuan mungkin sudah terkirim. BridgeMuse tidak mengirimnya ulang. Jika pesan ditolak sebelum menjadi tugas, polling berhenti tanpa mengakui pembaruan itu; periksa chat privat dan laporkan tahap tersebut.
+- Jika log menampilkan `rejection notice unconfirmed`, pemberitahuan mungkin sudah terkirim. BridgeMuse tidak mengirimnya ulang dan tetap memproses pembaruan lain yang aman. Periksa chat privat dan laporkan tahap tersebut.
 
 </details>
 

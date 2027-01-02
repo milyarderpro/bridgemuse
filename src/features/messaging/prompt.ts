@@ -245,7 +245,8 @@ export async function submitPrompt(context: PromptContext, muse: ManagedChat, se
       }
       if (error instanceof SendBlockedBeforeClick) {
         store.cancelUnsentPrompt(principal, action.actionId, claimToken,
-          error.reason === 'send-missing' || error.reason === 'send-disabled' ? `muse-${error.reason}` : 'muse-control-lost-before-send');
+          error.reason === 'draft-mismatch' || error.reason === 'send-missing' || error.reason === 'send-disabled'
+            ? `muse-${error.reason}` : 'muse-control-lost-before-send');
         throw error;
       }
       if (error instanceof PromptNotDispatched || error instanceof HeldTranscriptChanged || error instanceof PromptRejectedBeforeInsert) {

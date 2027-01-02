@@ -119,7 +119,7 @@ export class PromptNotDispatched extends WorkspaceBlocked {
 
 /** The DOM returned before click. The inserted draft still belongs to the Owner. */
 export class SendBlockedBeforeClick extends Error {
-  readonly reason: 'send-disabled' | 'send-missing' | 'workspace-changed' | 'workspace-unverified' | BlockReason;
+  readonly reason: 'draft-mismatch' | 'send-disabled' | 'send-missing' | 'workspace-changed' | 'workspace-unverified' | BlockReason;
 
   constructor(reason: SendBlockedBeforeClick['reason'], options?: ErrorOptions) {
     super(`Send blocked: ${reason}`, options);
@@ -1341,7 +1341,7 @@ export function bindMainChat(session: Pick<Session, 'recheckReadyPage' | 'rechec
         if (conversationOnly && (status === 'conversation-busy' || typeof status === 'object')) {
           await releaseAfterAppend(status);
         }
-        if (status === 'send-disabled' || status === 'send-missing') {
+        if (status === 'draft-mismatch' || status === 'send-disabled' || status === 'send-missing') {
           reportSendProblem?.(status);
           throw new SendBlockedBeforeClick(status);
         }

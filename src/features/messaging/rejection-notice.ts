@@ -22,7 +22,8 @@ export async function deliverRejectionNotice({ store, notify, signal, report }: 
   while (!signal.aborted) {
     const { state, attempts, retryAtMs } = store.readGeneralRejectionNotice(principal, notice);
     if (state === 'confirmed') return;
-    if (state === 'in-flight') hold('unconfirmed');
+    // The rejection is durable. Only this notice is held, not the Telegram queue.
+    if (state === 'in-flight') return report('messaging: rejection notice unconfirmed');
     if (state === 'rejected' || attempts >= MAX_NOTICE_ATTEMPTS) hold('rejected');
     const nowMs = Date.now();
     if (retryAtMs !== undefined && retryAtMs > nowMs) {
@@ -32,6 +33,7 @@ export async function deliverRejectionNotice({ store, notify, signal, report }: 
     }
     // A crash after this claim is indistinguishable from losing the Bot API response.
     if (!store.claimGeneralRejectionNotice(principal, notice, attempts, nowMs)) hold('claim changed');
+    if (signal.aborted) return;
     const attempt = attempts + 1;
     try {
       await notify(MUSE_NOT_READY);
@@ -44,7 +46,7 @@ export async function deliverRejectionNotice({ store, notify, signal, report }: 
           continue;
         }
       } else if (!isTelegramSendRejection(error)) {
-        hold('unconfirmed');
+        return report('messaging: rejection notice unconfirmed');
       }
       store.finishGeneralRejectionNotice(principal, notice, attempt, 'rejected');
       hold('rejected');
