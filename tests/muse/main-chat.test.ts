@@ -905,6 +905,59 @@ test('composer Stop proves active text while Stop task alone neither types nor p
   assert.equal(effects.writes, 0);
 });
 
+test('the Muse adaptor still reads body growth after the streaming marker becomes false and older rows leave the window', async () => {
+  const clipped = { id: 'old-first', turn: 'old-request', role: 'user' } as const;
+  const retained = { id: 'old-reply', turn: 'old-response', role: 'assistant' } as const;
+  const outgoing = { id: 'new-prompt', turn: 'new-request', role: 'user' } as const;
+  const response = { id: 'new-reply', turn: 'new-response', role: 'assistant' } as const;
+  const history = [clipped, retained];
+  const prompt = 'Write two short lines.';
+  const rows = [...history.map(({ id, turn, role }) => message(id, role, turn)),
+    message(outgoing.id, outgoing.role, outgoing.turn, prompt)];
+  const responseRow = message(response.id, response.role, response.turn);
+  responseRow.additionalSelectors.push('[data-message-item]');
+  const body = new MessageElement('div[data-hatch-assistant-message-body]');
+  body.additionalSelectors.push('div');
+  responseRow.childNodes.push(body);
+  rows.push(responseRow);
+  const { inspect, backgroundDom, effects } = composer(true, rows);
+  const page: ChatPage = {
+    async evaluate(probe, operation) {
+      assert.equal(probe, inspectMainChat);
+      assert.ok(operation && typeof operation === 'object' && 'kind' in operation && operation.kind === 'read');
+      return inspect(operation);
+    },
+    async evaluateHandle() { assert.fail('Reading must leave the composer untouched'); },
+  };
+  const workspace = { page, profileId: 'profile', targetId: 'main' };
+  const recheck = async () => ({ status: 'ready' as const, page: workspace });
+  const adaptor = bindMainChat({ recheckReadyPage: recheck, recheckDraftPage: recheck }, workspace, () => true);
+  const chat = await adaptor.resume(prompt, outgoing);
+  const initial = await chat.read(history, outgoing);
+  assert.deepEqual(structuredClone(initial.messages.at(-1)), response);
+
+  let renderedText = 'First line.';
+  const markdown = new MessageElement('[data-hatch-markdown-streaming]');
+  markdown.additionalSelectors.push('div[dir][data-hatch-markdown-streaming]', '[data-hatch-markdown-streaming="true"]');
+  Object.defineProperty(markdown, 'innerText', { get: () => renderedText });
+  markdown.closest = selector => selector === '[data-message-role="assistant"]' ? responseRow : null;
+  body.childNodes.push(markdown);
+  backgroundDom.set('[data-hatch-markdown-streaming="true"]', [markdown]);
+  const readResponse = async () => structuredClone((await chat.read(history, outgoing, [response])).messages.at(-1));
+  assert.deepEqual(await readResponse(), { ...response, text: 'First line.' });
+
+  markdown.additionalSelectors = ['div[dir][data-hatch-markdown-streaming]', '[data-hatch-markdown-streaming="false"]'];
+  backgroundDom.delete('[data-hatch-markdown-streaming="true"]');
+  assert.deepEqual(await readResponse(), { ...response, text: 'First line.' });
+
+  renderedText = 'First line.\nSecond line.';
+  assert.deepEqual(await readResponse(), { ...response, text: 'First line.\nSecond line.' });
+  rows.shift();
+  renderedText = 'First line.\nSecond line.\nThird line.';
+  assert.deepEqual(await readResponse(), { ...response, text: 'First line.\nSecond line.\nThird line.' });
+  assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
+});
+
 test('observed timeline and committed split-turn progress permit only a verified background insert and Send', async () => {
   const taskSelector = '[aria-label="Stop task"], [data-pel-click="status_activity_stop_click"]';
   const foregroundSelector = '[aria-label="Stop"], [data-hatch-composer-action="stop"], [data-pel-click="chat_stop_response"], [data-hatch-markdown-streaming="true"]';
@@ -1080,6 +1133,22 @@ test('page probe rejects side chats, foreign drafts and disabled or duplicated e
   editors.push(editor);
   assert.equal(execute('read'), undefined);
   editors.pop();
+});
+
+test('the marked Muse composer protects an existing draft even after its Send button becomes actionable', () => {
+  const { execute, editor, send, buttons, effects } = composer(true);
+  assert.equal(execute('preflight'), 'ready'); // The marked empty composer has no Send button.
+
+  editor.draft = 'Existing owner draft';
+  buttons.push(send);
+  send.visible = false;
+  assert.equal(execute('preflight'), 'editor-unsafe');
+
+  send.visible = true;
+  assert.equal(execute('preflight'), 'editor-unsafe');
+  assert.equal(execute('insert'), 'editor-unsafe');
+  assert.equal(editor.value, 'Existing owner draft');
+  assert.deepEqual(effects, { writes: 0, inputs: 0, clicks: 0 });
 });
 
 test('preflight reports the same Send guards as insertion and click without reading message text or changing the page', () => {
